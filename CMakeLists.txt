@@ -73,3 +73,28 @@ endfunction()
 dendron_add_dialect_test(test_passes tests/test_passes.cpp)
 dendron_add_dialect_test(test_engine tests/test_engine.cpp)
 dendron_add_dialect_test(test_zero_alloc tests/test_zero_alloc.cpp)
+
+set(LITE3CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../lib/lite3-cpp" CACHE PATH "Path to lite3-cpp")
+add_subdirectory(${LITE3CPP_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lite3-cpp EXCLUDE_FROM_ALL)
+
+add_library(dendron_codec_lite3 STATIC
+    src/codec_lite3/codec_lite3.cpp
+)
+
+target_link_libraries(dendron_codec_lite3 PUBLIC dendron_core lite3-cpp)
+
+target_compile_options(dendron_codec_lite3 PRIVATE
+    -fno-rtti
+    -Wall
+    -Wextra
+)
+
+add_executable(test_codec_lite3 tests/test_codec_lite3.cpp)
+target_link_libraries(test_codec_lite3 PRIVATE dendron_codec_lite3 dendron_dialects)
+target_include_directories(test_codec_lite3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_compile_options(test_codec_lite3 PRIVATE
+    -fno-rtti
+    -Wall
+    -Wextra
+)
+add_test(NAME test_codec_lite3 COMMAND test_codec_lite3)
