@@ -1,5 +1,9 @@
 #include "dendron/dialects.hpp"
+#include "dendron/engine.hpp"
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <string>
 
 namespace dendron {
@@ -248,6 +252,581 @@ void register_all_core_dialects(SchemaRegistry& reg) {
     register_core_cmp(reg);
     register_core_arith(reg);
     register_core_control(reg);
+}
+
+namespace {
+
+inline constexpr uint32_t kHashValue = djb2_hash("value");
+inline constexpr uint32_t kHashSet = djb2_hash("set");
+inline constexpr uint32_t kHashDelayMs = djb2_hash("delay_ms");
+
+bool checked_add_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+    if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) return false;
+    if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) return false;
+    out = a + b;
+    return true;
+}
+
+bool checked_sub_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+    if (b < 0 && a > std::numeric_limits<int64_t>::max() + b) return false;
+    if (b > 0 && a < std::numeric_limits<int64_t>::min() + b) return false;
+    out = a - b;
+    return true;
+}
+
+bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+    if (a == 0 || b == 0) {
+        out = 0;
+        return true;
+    }
+    if (a == -1 && b == std::numeric_limits<int64_t>::min()) return false;
+    if (b == -1 && a == std::numeric_limits<int64_t>::min()) return false;
+    if (a > 0) {
+        if (b > 0) {
+            if (a > std::numeric_limits<int64_t>::max() / b) return false;
+        } else {
+            if (b < std::numeric_limits<int64_t>::min() / a) return false;
+        }
+    } else {
+        if (b > 0) {
+            if (a < std::numeric_limits<int64_t>::min() / b) return false;
+        } else {
+            if (a < std::numeric_limits<int64_t>::max() / b) return false;
+        }
+    }
+    out = a * b;
+    return true;
+}
+
+double to_f64(const Value& v) noexcept {
+    return v.type_id() == kTypeFloat64 ? v.as_f64() : static_cast<double>(v.as_i64());
+}
+
+enum class CmpKind : uint8_t { Eq, Neq, Lt, Lte, Gt, Gte };
+
+bool compare_values(const Value& lhs, const Value& rhs, CmpKind kind) noexcept {
+    const TypeId ta = lhs.type_id();
+    const TypeId tb = rhs.type_id();
+
+    const bool numeric_a = (ta == kTypeInt64 || ta == kTypeFloat64);
+    const bool numeric_b = (tb == kTypeInt64 || tb == kTypeFloat64);
+
+    if (numeric_a && numeric_b && (ta == kTypeFloat64 || tb == kTypeFloat64)) {
+        const double a = to_f64(lhs);
+        const double b = to_f64(rhs);
+        switch (kind) {
+            case CmpKind::Eq:  return a == b;
+            case CmpKind::Neq: return a != b;
+            case CmpKind::Lt:  return a < b;
+            case CmpKind::Lte: return a <= b;
+            case CmpKind::Gt:  return a > b;
+            case CmpKind::Gte: return a >= b;
+        }
+        return false;
+    }
+
+    const int cmp = Value::compare(lhs, rhs);
+    switch (kind) {
+        case CmpKind::Eq:  return cmp == 0;
+        case CmpKind::Neq: return cmp != 0;
+        case CmpKind::Lt:  return cmp < 0;
+        case CmpKind::Lte: return cmp <= 0;
+        case CmpKind::Gt:  return cmp > 0;
+        case CmpKind::Gte: return cmp >= 0;
+    }
+    return false;
+}
+
+// ============================================================================
+// core.literal handlers
+// ============================================================================
+
+Value handle_literal_null(ExecContext& /*ctx*/, NodeView /*node*/) {
+    return Value::null();
+}
+
+Value handle_literal_value(ExecContext& ctx, NodeView node) {
+    const AttrEntry* attr = node.find_attr_hashed(kHashValue, "value");
+    if (attr == nullptr) {
+        ctx.set_error(ErrorCode::MissingRequiredAttr, node.id());
+        return Value::null();
+    }
+    return attr->value;
+}
+
+// ============================================================================
+// core.logic handlers
+// ============================================================================
+
+Value handle_logic_all_of(ExecContext& ctx, NodeView node) {
+    for (NodeId cid : node.children()) {
+        const Value v = ctx.eval_expr(cid);
+        if (ctx.has_error()) {
+            return Value::null();
+        }
+        if (!v.as_bool()) {
+            return Value::from_bool(false);
+        }
+    }
+    return Value::from_bool(true);
+}
+
+Value handle_logic_any_of(ExecContext& ctx, NodeView node) {
+    for (NodeId cid : node.children()) {
+        const Value v = ctx.eval_expr(cid);
+        if (ctx.has_error()) {
+            return Value::null();
+        }
+        if (v.as_bool()) {
+            return Value::from_bool(true);
+        }
+    }
+    return Value::from_bool(false);
+}
+
+Value handle_logic_not(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.empty()) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return Value::null();
+    }
+    const Value v = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    return Value::from_bool(!v.as_bool());
+}
+
+// ============================================================================
+// core.cmp handlers
+// ============================================================================
+
+template <CmpKind Kind>
+Value handle_cmp_binary(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.size() < 2) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return Value::null();
+    }
+    const Value lhs = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    const Value rhs = ctx.eval_expr(children[1]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    return Value::from_bool(compare_values(lhs, rhs, Kind));
+}
+
+Value handle_cmp_in(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.empty()) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return Value::null();
+    }
+    const Value lhs = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+
+    const AttrEntry* set_attr = node.find_attr_hashed(kHashSet, "set");
+    if (set_attr != nullptr && !set_attr->value.is_null()) {
+        const ValueList& list = set_attr->value.as_list();
+        if (!list || list->empty()) {
+            return Value::from_bool(false);
+        }
+        if (list->size() <= 8) {
+            for (const Value& elem : *list) {
+                if (compare_values(lhs, elem, CmpKind::Eq)) {
+                    return Value::from_bool(true);
+                }
+            }
+            return Value::from_bool(false);
+        }
+        const auto it = std::lower_bound(
+            list->begin(), list->end(), lhs,
+            [](const Value& elem, const Value& target) {
+                return Value::compare(elem, target) < 0;
+            });
+        return Value::from_bool(it != list->end() && Value::compare(*it, lhs) == 0);
+    }
+
+    if (children.size() >= 2) {
+        const Value rhs = ctx.eval_expr(children[1]);
+        if (ctx.has_error()) {
+            return Value::null();
+        }
+        const ValueList& list = rhs.as_list();
+        if (!list || list->empty()) {
+            return Value::from_bool(false);
+        }
+        for (const Value& elem : *list) {
+            if (compare_values(lhs, elem, CmpKind::Eq)) {
+                return Value::from_bool(true);
+            }
+        }
+        return Value::from_bool(false);
+    }
+
+    ctx.set_error(ErrorCode::DomainValidationFailed, node.id());
+    return Value::null();
+}
+
+Value handle_cmp_prefix(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.size() < 2) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return Value::null();
+    }
+    const Value str = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    const Value prefix = ctx.eval_expr(children[1]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    return Value::from_bool(str.as_string_view().starts_with(prefix.as_string_view()));
+}
+
+Value handle_cmp_between(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.size() < 3) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return Value::null();
+    }
+    const Value val = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    const Value lo = ctx.eval_expr(children[1]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    const Value hi = ctx.eval_expr(children[2]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    return Value::from_bool(compare_values(lo, val, CmpKind::Lte) &&
+                            compare_values(val, hi, CmpKind::Lte));
+}
+
+// ============================================================================
+// core.arith handlers
+// ============================================================================
+
+enum class ArithKind : uint8_t { Add, Sub, Mul, Div };
+
+template <ArithKind Kind>
+Value handle_arith_binary(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.size() < 2) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return Value::null();
+    }
+    const Value lhs = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    const Value rhs = ctx.eval_expr(children[1]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+
+    const TypeId ta = lhs.type_id();
+    const TypeId tb = rhs.type_id();
+    if ((ta != kTypeInt64 && ta != kTypeFloat64) ||
+        (tb != kTypeInt64 && tb != kTypeFloat64)) {
+        ctx.set_error(ErrorCode::TypeMismatch, node.id());
+        return Value::null();
+    }
+
+    if (ta == kTypeInt64 && tb == kTypeInt64) {
+        const int64_t a = lhs.as_i64();
+        const int64_t b = rhs.as_i64();
+        int64_t out = 0;
+        if constexpr (Kind == ArithKind::Add) {
+            if (!checked_add_i64(a, b, out)) {
+                ctx.set_error(ErrorCode::DomainValidationFailed, node.id());
+                return Value::null();
+            }
+            return Value::from_i64(out);
+        } else if constexpr (Kind == ArithKind::Sub) {
+            if (!checked_sub_i64(a, b, out)) {
+                ctx.set_error(ErrorCode::DomainValidationFailed, node.id());
+                return Value::null();
+            }
+            return Value::from_i64(out);
+        } else if constexpr (Kind == ArithKind::Mul) {
+            if (!checked_mul_i64(a, b, out)) {
+                ctx.set_error(ErrorCode::DomainValidationFailed, node.id());
+                return Value::null();
+            }
+            return Value::from_i64(out);
+        } else if constexpr (Kind == ArithKind::Div) {
+            if (b == 0 || (a == std::numeric_limits<int64_t>::min() && b == -1)) {
+                ctx.set_error(ErrorCode::DomainValidationFailed, node.id());
+                return Value::null();
+            }
+            return Value::from_i64(a / b);
+        }
+    }
+
+    const double a = to_f64(lhs);
+    const double b = to_f64(rhs);
+    if constexpr (Kind == ArithKind::Add) {
+        return Value::from_f64(a + b);
+    } else if constexpr (Kind == ArithKind::Sub) {
+        return Value::from_f64(a - b);
+    } else if constexpr (Kind == ArithKind::Mul) {
+        return Value::from_f64(a * b);
+    } else if constexpr (Kind == ArithKind::Div) {
+        if (b == 0.0) {
+            ctx.set_error(ErrorCode::DomainValidationFailed, node.id());
+            return Value::null();
+        }
+        return Value::from_f64(a / b);
+    }
+}
+
+Value handle_arith_neg(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.empty()) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return Value::null();
+    }
+    const Value v = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    const TypeId t = v.type_id();
+    if (t == kTypeInt64) {
+        const int64_t a = v.as_i64();
+        if (a == std::numeric_limits<int64_t>::min()) {
+            ctx.set_error(ErrorCode::DomainValidationFailed, node.id());
+            return Value::null();
+        }
+        return Value::from_i64(-a);
+    }
+    if (t == kTypeFloat64) {
+        return Value::from_f64(-v.as_f64());
+    }
+    ctx.set_error(ErrorCode::TypeMismatch, node.id());
+    return Value::null();
+}
+
+// ============================================================================
+// core.control handlers
+// ============================================================================
+
+ExecSignal handle_control_seq(ExecContext& ctx, NodeView node) {
+    for (NodeId cid : node.children()) {
+        const ExecSignal sig = ctx.exec_stmt(cid);
+        if (sig != ExecSignal::Continue) {
+            return sig;
+        }
+    }
+    return ExecSignal::Continue;
+}
+
+ExecSignal handle_control_if(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.size() < 2) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return ExecSignal::Error;
+    }
+    const Value cond = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return ExecSignal::Error;
+    }
+    if (cond.as_bool()) {
+        return ctx.exec_stmt(children[1]);
+    }
+    if (children.size() >= 3) {
+        return ctx.exec_stmt(children[2]);
+    }
+    return ExecSignal::Continue;
+}
+
+ExecSignal handle_control_let(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.empty()) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return ExecSignal::Error;
+    }
+    const uint16_t slot = node.local_slot();
+    if (slot == kInvalidSlot) {
+        ctx.set_error(ErrorCode::UnboundVariable, node.id());
+        return ExecSignal::Error;
+    }
+    Value init = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return ExecSignal::Error;
+    }
+    ctx.frame().slot(slot) = std::move(init);
+    return ExecSignal::Continue;
+}
+
+Value handle_control_var(ExecContext& ctx, NodeView node) {
+    const uint16_t slot = node.local_slot();
+    if (slot == kInvalidSlot) {
+        ctx.set_error(ErrorCode::UnboundVariable, node.id());
+        return Value::null();
+    }
+    const EvalFrame& cframe = ctx.frame();
+    return cframe.slot(slot);
+}
+
+ExecSignal handle_control_for_each(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.size() < 2) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return ExecSignal::Error;
+    }
+    const uint16_t slot = node.local_slot();
+    if (slot == kInvalidSlot) {
+        ctx.set_error(ErrorCode::UnboundVariable, node.id());
+        return ExecSignal::Error;
+    }
+    const Value iterable = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return ExecSignal::Error;
+    }
+    const ValueList& list = iterable.as_list();
+    if (!list) {
+        return ExecSignal::Continue;
+    }
+
+    const uint32_t max_iters = ctx.limits().max_loop_iterations;
+    uint32_t iterations = 0;
+    for (const Value& elem : *list) {
+        if (iterations >= max_iters) {
+            ctx.set_error(ErrorCode::ExecLoopLimitExceeded, node.id());
+            return ExecSignal::Error;
+        }
+        ++iterations;
+        ctx.frame().slot(slot) = elem;
+        const ExecSignal sig = ctx.exec_stmt(children[1]);
+        if (sig == ExecSignal::Break) {
+            break;
+        }
+        if (sig != ExecSignal::Continue) {
+            return sig;
+        }
+    }
+    return ExecSignal::Continue;
+}
+
+ExecSignal handle_control_return(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (!children.empty()) {
+        Value v = ctx.eval_expr(children[0]);
+        if (ctx.has_error()) {
+            return ExecSignal::Error;
+        }
+        ctx.set_return_value(std::move(v));
+    } else {
+        ctx.set_return_value(Value::null());
+    }
+    return ExecSignal::Return;
+}
+
+ExecSignal handle_control_break(ExecContext& /*ctx*/, NodeView /*node*/) {
+    return ExecSignal::Break;
+}
+
+ExecSignal handle_control_halt(ExecContext& /*ctx*/, NodeView /*node*/) {
+    return ExecSignal::Halt;
+}
+
+ExecSignal handle_control_delay(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.empty()) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return ExecSignal::Error;
+    }
+    const AttrEntry* delay_attr = node.find_attr_hashed(kHashDelayMs, "delay_ms");
+    if (delay_attr == nullptr) {
+        ctx.set_error(ErrorCode::MissingRequiredAttr, node.id());
+        return ExecSignal::Error;
+    }
+    const AsyncScheduler* sched = ctx.scheduler();
+    if (sched == nullptr || !sched->valid()) {
+        ctx.set_error(ErrorCode::MissingHandler, node.id());
+        return ExecSignal::Error;
+    }
+    const int64_t raw_ms = delay_attr->value.as_i64();
+    const uint64_t delay_ms = raw_ms > 0 ? static_cast<uint64_t>(raw_ms) : 0ULL;
+    AsyncTask task{ctx.module_shared(), children[0], ctx.frame().materialize()};
+    sched->schedule(sched->user_data, delay_ms, std::move(task));
+    return ExecSignal::Continue;
+}
+
+void bind_expr_if_present(ExecutionEngine& engine,
+                          const Schema& schema,
+                          std::string_view op_name,
+                          ExprHandler fn) {
+    if (auto id = schema.find_op(op_name)) {
+        engine.bind_expr(*id, fn);
+    }
+}
+
+void bind_stmt_if_present(ExecutionEngine& engine,
+                          const Schema& schema,
+                          std::string_view op_name,
+                          StmtHandler fn) {
+    if (auto id = schema.find_op(op_name)) {
+        engine.bind_stmt(*id, fn);
+    }
+}
+
+}  // namespace
+
+void register_core_handlers(ExecutionEngine& engine, const Schema& schema) {
+    // core.literal (8 ops)
+    bind_expr_if_present(engine, schema, "core.literal.null", &handle_literal_null);
+    bind_expr_if_present(engine, schema, "core.literal.bool", &handle_literal_value);
+    bind_expr_if_present(engine, schema, "core.literal.i64", &handle_literal_value);
+    bind_expr_if_present(engine, schema, "core.literal.f64", &handle_literal_value);
+    bind_expr_if_present(engine, schema, "core.literal.str", &handle_literal_value);
+    bind_expr_if_present(engine, schema, "core.literal.bytes", &handle_literal_value);
+    bind_expr_if_present(engine, schema, "core.literal.list", &handle_literal_value);
+    bind_expr_if_present(engine, schema, "core.literal.map", &handle_literal_value);
+
+    // core.logic (3 ops)
+    bind_expr_if_present(engine, schema, "core.logic.all_of", &handle_logic_all_of);
+    bind_expr_if_present(engine, schema, "core.logic.any_of", &handle_logic_any_of);
+    bind_expr_if_present(engine, schema, "core.logic.not", &handle_logic_not);
+
+    // core.cmp (9 ops)
+    bind_expr_if_present(engine, schema, "core.cmp.eq", &handle_cmp_binary<CmpKind::Eq>);
+    bind_expr_if_present(engine, schema, "core.cmp.neq", &handle_cmp_binary<CmpKind::Neq>);
+    bind_expr_if_present(engine, schema, "core.cmp.lt", &handle_cmp_binary<CmpKind::Lt>);
+    bind_expr_if_present(engine, schema, "core.cmp.lte", &handle_cmp_binary<CmpKind::Lte>);
+    bind_expr_if_present(engine, schema, "core.cmp.gt", &handle_cmp_binary<CmpKind::Gt>);
+    bind_expr_if_present(engine, schema, "core.cmp.gte", &handle_cmp_binary<CmpKind::Gte>);
+    bind_expr_if_present(engine, schema, "core.cmp.in", &handle_cmp_in);
+    bind_expr_if_present(engine, schema, "core.cmp.prefix", &handle_cmp_prefix);
+    bind_expr_if_present(engine, schema, "core.cmp.between", &handle_cmp_between);
+
+    // core.arith (5 ops)
+    bind_expr_if_present(engine, schema, "core.arith.add", &handle_arith_binary<ArithKind::Add>);
+    bind_expr_if_present(engine, schema, "core.arith.sub", &handle_arith_binary<ArithKind::Sub>);
+    bind_expr_if_present(engine, schema, "core.arith.mul", &handle_arith_binary<ArithKind::Mul>);
+    bind_expr_if_present(engine, schema, "core.arith.div", &handle_arith_binary<ArithKind::Div>);
+    bind_expr_if_present(engine, schema, "core.arith.neg", &handle_arith_neg);
+
+    // core.control (9 ops)
+    bind_stmt_if_present(engine, schema, "core.control.seq", &handle_control_seq);
+    bind_stmt_if_present(engine, schema, "core.control.if", &handle_control_if);
+    bind_stmt_if_present(engine, schema, "core.control.let", &handle_control_let);
+    bind_expr_if_present(engine, schema, "core.control.var", &handle_control_var);
+    bind_stmt_if_present(engine, schema, "core.control.for_each", &handle_control_for_each);
+    bind_stmt_if_present(engine, schema, "core.control.return", &handle_control_return);
+    bind_stmt_if_present(engine, schema, "core.control.break", &handle_control_break);
+    bind_stmt_if_present(engine, schema, "core.control.halt", &handle_control_halt);
+    bind_stmt_if_present(engine, schema, "core.control.delay", &handle_control_delay);
 }
 
 }  // namespace dendron

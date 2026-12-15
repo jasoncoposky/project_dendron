@@ -13,6 +13,7 @@ add_library(dendron_core STATIC
     src/core/schema.cpp
     src/core/validator.cpp
     src/core/pass.cpp
+    src/core/engine.cpp
 )
 
 target_include_directories(dendron_core PUBLIC
@@ -56,13 +57,19 @@ dendron_add_core_test(test_value_and_ir tests/test_value_and_ir.cpp)
 dendron_add_core_test(test_schema tests/test_schema.cpp)
 dendron_add_core_test(test_validator tests/test_validator.cpp)
 
-add_executable(test_passes tests/test_passes.cpp)
-target_link_libraries(test_passes PRIVATE dendron_dialects)
-target_include_directories(test_passes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-target_compile_options(test_passes PRIVATE
-    -fno-rtti
-    -fno-exceptions
-    -Wall
-    -Wextra
-)
-add_test(NAME test_passes COMMAND test_passes)
+function(dendron_add_dialect_test target_name source_file)
+    add_executable(${target_name} ${source_file})
+    target_link_libraries(${target_name} PRIVATE dendron_dialects)
+    target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_options(${target_name} PRIVATE
+        -fno-rtti
+        -fno-exceptions
+        -Wall
+        -Wextra
+    )
+    add_test(NAME ${target_name} COMMAND ${target_name})
+endfunction()
+
+dendron_add_dialect_test(test_passes tests/test_passes.cpp)
+dendron_add_dialect_test(test_engine tests/test_engine.cpp)
+dendron_add_dialect_test(test_zero_alloc tests/test_zero_alloc.cpp)
