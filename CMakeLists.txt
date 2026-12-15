@@ -11,6 +11,7 @@ add_library(dendron_core STATIC
     src/core/value.cpp
     src/core/ast.cpp
     src/core/schema.cpp
+    src/core/validator.cpp
 )
 
 target_include_directories(dendron_core PUBLIC
@@ -39,3 +40,4 @@ endfunction()
 
 dendron_add_core_test(test_value_and_ir tests/test_value_and_ir.cpp)
 dendron_add_core_test(test_schema tests/test_schema.cpp)
+dendron_add_core_test(test_validator tests/test_validator.cpp)
