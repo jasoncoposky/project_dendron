@@ -10,6 +10,7 @@ enable_testing()
 add_library(dendron_core STATIC
     src/core/value.cpp
     src/core/ast.cpp
+    src/core/schema.cpp
 )
 
 target_include_directories(dendron_core PUBLIC
@@ -37,3 +38,4 @@ function(dendron_add_core_test target_name source_file)
 endfunction()
 
 dendron_add_core_test(test_value_and_ir tests/test_value_and_ir.cpp)
+dendron_add_core_test(test_schema tests/test_schema.cpp)
