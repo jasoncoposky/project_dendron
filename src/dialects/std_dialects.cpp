@@ -2,6 +2,7 @@
 #include "dendron/engine.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -364,6 +365,10 @@ Value handle_logic_all_of(ExecContext& ctx, NodeView node) {
         if (ctx.has_error()) {
             return Value::null();
         }
+        if (v.type_id() != kTypeBool) {
+            ctx.set_error(ErrorCode::TypeMismatch, node.id());
+            return Value::null();
+        }
         if (!v.as_bool()) {
             return Value::from_bool(false);
         }
@@ -375,6 +380,10 @@ Value handle_logic_any_of(ExecContext& ctx, NodeView node) {
     for (NodeId cid : node.children()) {
         const Value v = ctx.eval_expr(cid);
         if (ctx.has_error()) {
+            return Value::null();
+        }
+        if (v.type_id() != kTypeBool) {
+            ctx.set_error(ErrorCode::TypeMismatch, node.id());
             return Value::null();
         }
         if (v.as_bool()) {
@@ -392,6 +401,10 @@ Value handle_logic_not(ExecContext& ctx, NodeView node) {
     }
     const Value v = ctx.eval_expr(children[0]);
     if (ctx.has_error()) {
+        return Value::null();
+    }
+    if (v.type_id() != kTypeBool) {
+        ctx.set_error(ErrorCode::TypeMismatch, node.id());
         return Value::null();
     }
     return Value::from_bool(!v.as_bool());
@@ -419,6 +432,15 @@ Value handle_cmp_binary(ExecContext& ctx, NodeView node) {
     return Value::from_bool(compare_values(lhs, rhs, Kind));
 }
 
+bool binary_search_exact(const ValueListEntries& entries, const Value& target) noexcept {
+    const auto it = std::lower_bound(
+        entries.begin(), entries.end(), target,
+        [](const Value& elem, const Value& key) {
+            return Value::compare(elem, key) < 0;
+        });
+    return it != entries.end() && Value::compare(*it, target) == 0;
+}
+
 Value handle_cmp_in(ExecContext& ctx, NodeView node) {
     const auto children = node.children();
     if (children.empty()) {
@@ -432,8 +454,15 @@ Value handle_cmp_in(ExecContext& ctx, NodeView node) {
 
     const AttrEntry* set_attr = node.find_attr_hashed(kHashSet, "set");
     if (set_attr != nullptr && !set_attr->value.is_null()) {
+        if (set_attr->value.type_id() != kTypeList) {
+            ctx.set_error(ErrorCode::TypeMismatch, node.id());
+            return Value::null();
+        }
         const ValueList& list = set_attr->value.as_list();
         if (!list || list->empty()) {
+            return Value::from_bool(false);
+        }
+        if (lhs.type_id() == kTypeFloat64 && std::isnan(lhs.as_f64())) {
             return Value::from_bool(false);
         }
         if (list->size() <= 8) {
@@ -444,17 +473,40 @@ Value handle_cmp_in(ExecContext& ctx, NodeView node) {
             }
             return Value::from_bool(false);
         }
-        const auto it = std::lower_bound(
-            list->begin(), list->end(), lhs,
-            [](const Value& elem, const Value& target) {
-                return Value::compare(elem, target) < 0;
-            });
-        return Value::from_bool(it != list->end() && Value::compare(*it, lhs) == 0);
+        if (binary_search_exact(*list, lhs)) {
+            return Value::from_bool(true);
+        }
+        if (lhs.type_id() == kTypeInt64) {
+            const Value as_f = Value::from_f64(static_cast<double>(lhs.as_i64()));
+            const auto it = std::lower_bound(
+                list->begin(), list->end(), as_f,
+                [](const Value& elem, const Value& key) {
+                    return Value::compare(elem, key) < 0;
+                });
+            if (it != list->end() && Value::compare(*it, as_f) == 0 &&
+                compare_values(lhs, *it, CmpKind::Eq)) {
+                return Value::from_bool(true);
+            }
+        } else if (lhs.type_id() == kTypeFloat64) {
+            const double d = lhs.as_f64();
+            if (std::isfinite(d) && std::trunc(d) == d &&
+                d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
+                const Value as_i = Value::from_i64(static_cast<int64_t>(d));
+                if (binary_search_exact(*list, as_i)) {
+                    return Value::from_bool(true);
+                }
+            }
+        }
+        return Value::from_bool(false);
     }
 
     if (children.size() >= 2) {
         const Value rhs = ctx.eval_expr(children[1]);
         if (ctx.has_error()) {
+            return Value::null();
+        }
+        if (rhs.type_id() != kTypeList) {
+            ctx.set_error(ErrorCode::TypeMismatch, node.id());
             return Value::null();
         }
         const ValueList& list = rhs.as_list();
@@ -485,6 +537,10 @@ Value handle_cmp_prefix(ExecContext& ctx, NodeView node) {
     }
     const Value prefix = ctx.eval_expr(children[1]);
     if (ctx.has_error()) {
+        return Value::null();
+    }
+    if (str.type_id() != kTypeString || prefix.type_id() != kTypeString) {
+        ctx.set_error(ErrorCode::TypeMismatch, node.id());
         return Value::null();
     }
     return Value::from_bool(str.as_string_view().starts_with(prefix.as_string_view()));
@@ -640,6 +696,10 @@ ExecSignal handle_control_if(ExecContext& ctx, NodeView node) {
     if (ctx.has_error()) {
         return ExecSignal::Error;
     }
+    if (cond.type_id() != kTypeBool) {
+        ctx.set_error(ErrorCode::TypeMismatch, node.id());
+        return ExecSignal::Error;
+    }
     if (cond.as_bool()) {
         return ctx.exec_stmt(children[1]);
     }
@@ -691,6 +751,10 @@ ExecSignal handle_control_for_each(ExecContext& ctx, NodeView node) {
     }
     const Value iterable = ctx.eval_expr(children[0]);
     if (ctx.has_error()) {
+        return ExecSignal::Error;
+    }
+    if (iterable.type_id() != kTypeList) {
+        ctx.set_error(ErrorCode::TypeMismatch, node.id());
         return ExecSignal::Error;
     }
     const ValueList& list = iterable.as_list();
@@ -751,14 +815,23 @@ ExecSignal handle_control_delay(ExecContext& ctx, NodeView node) {
         ctx.set_error(ErrorCode::MissingRequiredAttr, node.id());
         return ExecSignal::Error;
     }
+    if (delay_attr->value.type_id() != kTypeInt64) {
+        ctx.set_error(ErrorCode::TypeMismatch, node.id());
+        return ExecSignal::Error;
+    }
     const AsyncScheduler* sched = ctx.scheduler();
     if (sched == nullptr || !sched->valid()) {
         ctx.set_error(ErrorCode::MissingHandler, node.id());
         return ExecSignal::Error;
     }
+    auto mod_sp = ctx.module_shared();
+    if (!mod_sp) {
+        ctx.set_error(ErrorCode::DomainValidationFailed, node.id());
+        return ExecSignal::Error;
+    }
     const int64_t raw_ms = delay_attr->value.as_i64();
     const uint64_t delay_ms = raw_ms > 0 ? static_cast<uint64_t>(raw_ms) : 0ULL;
-    AsyncTask task{ctx.module_shared(), children[0], ctx.frame().materialize()};
+    AsyncTask task{std::move(mod_sp), children[0], ctx.frame().materialize()};
     sched->schedule(sched->user_data, delay_ms, std::move(task));
     return ExecSignal::Continue;
 }

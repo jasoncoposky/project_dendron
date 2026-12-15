@@ -717,3 +717,243 @@ TEST(eval_frame_overflow_slots_and_reset) {
     ASSERT_TRUE(cframe.slot(0).is_null());
     ASSERT_TRUE(cframe.slot(20).is_null());
 }
+
+TEST(core_cmp_in_large_set_nan_and_mixed_numeric) {
+    auto schema = make_core_schema();
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+
+    const OpId op_i64 = op_of(*schema, "core.literal.i64");
+    const OpId op_f64 = op_of(*schema, "core.literal.f64");
+    const OpId op_in = op_of(*schema, "core.cmp.in");
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+
+    // Large set (> 8 elements) containing i64s, f64s, and NaN
+    ValueListEntries mixed_set;
+    for (int64_t i = 1; i <= 10; ++i) {
+        mixed_set.push_back(Value::from_i64(i * 10));  // 10, 20, ..., 100
+    }
+    mixed_set.push_back(Value::from_f64(25.0));
+    mixed_set.push_back(Value::from_f64(3.5));
+    mixed_set.push_back(Value::from_f64(qnan));
+
+    AstBuilder b;
+    NodeId lit_nan = b.node(op_f64, NodeCategory::Expr).attr("value", Value::from_f64(qnan)).build();
+    NodeId lit_i25 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(25)).build();
+    NodeId lit_f30 = b.node(op_f64, NodeCategory::Expr).attr("value", Value::from_f64(30.0)).build();
+    NodeId lit_f30_5 = b.node(op_f64, NodeCategory::Expr).attr("value", Value::from_f64(30.5)).build();
+
+    NodeId in_nan = b.node(op_in, NodeCategory::Expr)
+                        .child(lit_nan)
+                        .attr("set", Value::from_list(mixed_set))
+                        .build();
+    NodeId in_i25_hits_f25 = b.node(op_in, NodeCategory::Expr)
+                                 .child(lit_i25)
+                                 .attr("set", Value::from_list(mixed_set))
+                                 .build();
+    NodeId in_f30_hits_i30 = b.node(op_in, NodeCategory::Expr)
+                                 .child(lit_f30)
+                                 .attr("set", Value::from_list(mixed_set))
+                                 .build();
+    NodeId in_f30_5_miss = b.node(op_in, NodeCategory::Expr)
+                               .child(lit_f30_5)
+                               .attr("set", Value::from_list(mixed_set))
+                               .build();
+
+    b.add_root(in_nan);
+    b.add_root(in_i25_hits_f25);
+    b.add_root(in_f30_hits_i30);
+    b.add_root(in_f30_5_miss);
+
+    auto mod = compile_module(b.build_mutable(), *schema, /*normalize_sets=*/true);
+    EvalFrame frame;
+    HostContext host;
+
+    // NaN in large set containing NaN -> false (IEEE-754)
+    auto r0 = engine.eval(*mod, mod->roots[0], frame, host);
+    ASSERT_TRUE(r0.ok());
+    ASSERT_EQ(r0.value.as_bool(), false);
+
+    // i64(25) matches f64(25.0) in large set -> true
+    auto r1 = engine.eval(*mod, mod->roots[1], frame, host);
+    ASSERT_TRUE(r1.ok());
+    ASSERT_EQ(r1.value.as_bool(), true);
+
+    // f64(30.0) matches i64(30) in large set -> true
+    auto r2 = engine.eval(*mod, mod->roots[2], frame, host);
+    ASSERT_TRUE(r2.ok());
+    ASSERT_EQ(r2.value.as_bool(), true);
+
+    // f64(30.5) misses -> false
+    auto r3 = engine.eval(*mod, mod->roots[3], frame, host);
+    ASSERT_TRUE(r3.ok());
+    ASSERT_EQ(r3.value.as_bool(), false);
+}
+
+TEST(core_control_delay_with_raw_module_ref_fails) {
+    auto schema = make_core_schema();
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+
+    const OpId op_seq = op_of(*schema, "core.control.seq");
+    const OpId op_delay = op_of(*schema, "core.control.delay");
+
+    AstBuilder b;
+    NodeId body = b.node(op_seq, NodeCategory::Stmt).build();
+    NodeId delay_node = b.node(op_delay, NodeCategory::Stmt)
+                            .attr("delay_ms", Value::from_i64(10))
+                            .child(body)
+                            .build();
+    b.add_root(delay_node);
+    auto mod = compile_module(b.build_mutable(), *schema);
+
+    int calls = 0;
+    AsyncScheduler sched;
+    sched.user_data = &calls;
+    sched.schedule = [](void* ud, uint64_t, AsyncTask) {
+        ++(*static_cast<int*>(ud));
+    };
+
+    EvalFrame frame;
+    HostContext host;
+    // Invoke via const AstModule& (not shared_ptr) -> module_shared() is null -> DomainValidationFailed
+    auto res = engine.exec(*mod, mod->roots[0], frame, host, {}, &sched);
+    ASSERT_FALSE(res.ok());
+    ASSERT_EQ(res.signal, ExecSignal::Error);
+    ASSERT_EQ(res.error, ErrorCode::DomainValidationFailed);
+    ASSERT_EQ(calls, 0);
+}
+
+TEST(runtime_type_mismatch_via_any_locals) {
+    auto schema = make_core_schema();
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+
+    const OpId op_i64 = op_of(*schema, "core.literal.i64");
+    const OpId op_str = op_of(*schema, "core.literal.str");
+    const OpId op_all = op_of(*schema, "core.logic.all_of");
+    const OpId op_not = op_of(*schema, "core.logic.not");
+    const OpId op_prefix = op_of(*schema, "core.cmp.prefix");
+    const OpId op_in = op_of(*schema, "core.cmp.in");
+    const OpId op_seq = op_of(*schema, "core.control.seq");
+    const OpId op_if = op_of(*schema, "core.control.if");
+    const OpId op_let = op_of(*schema, "core.control.let");
+    const OpId op_var = op_of(*schema, "core.control.var");
+    const OpId op_for = op_of(*schema, "core.control.for_each");
+    const OpId op_ret = op_of(*schema, "core.control.return");
+
+    // 1. int64 local passed as `if` condition -> TypeMismatch
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId let_x = b.node(op_let, NodeCategory::Stmt).attr("name", Value::from_string("x")).child(n1).build();
+        NodeId var_x = b.node(op_var, NodeCategory::Expr).attr("name", Value::from_string("x")).build();
+        NodeId empty = b.node(op_seq, NodeCategory::Stmt).build();
+        NodeId if_stmt = b.node(op_if, NodeCategory::Stmt).child(var_x).child(empty).build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt).child(let_x).child(if_stmt).build();
+        b.add_root(root);
+
+        auto mod = compile_module(b.build_mutable(), *schema);
+        EvalFrame frame;
+        HostContext host;
+        auto res = engine.exec(mod, mod->roots[0], frame, host);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.error, ErrorCode::TypeMismatch);
+    }
+
+    // 2. int64 local passed to `core.cmp.prefix` -> TypeMismatch
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId let_x = b.node(op_let, NodeCategory::Stmt).attr("name", Value::from_string("x")).child(n1).build();
+        NodeId var_x = b.node(op_var, NodeCategory::Expr).attr("name", Value::from_string("x")).build();
+        NodeId pfx = b.node(op_str, NodeCategory::Expr).attr("value", Value::from_string("a")).build();
+        NodeId cmp = b.node(op_prefix, NodeCategory::Expr).child(var_x).child(pfx).build();
+        NodeId ret = b.node(op_ret, NodeCategory::Stmt).child(cmp).build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt).child(let_x).child(ret).build();
+        b.add_root(root);
+
+        auto mod = compile_module(b.build_mutable(), *schema);
+        EvalFrame frame;
+        HostContext host;
+        auto res = engine.exec(mod, mod->roots[0], frame, host);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.error, ErrorCode::TypeMismatch);
+    }
+
+    // 3. int64 local passed to `core.control.for_each` -> TypeMismatch
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId let_x = b.node(op_let, NodeCategory::Stmt).attr("name", Value::from_string("x")).child(n1).build();
+        NodeId var_x = b.node(op_var, NodeCategory::Expr).attr("name", Value::from_string("x")).build();
+        NodeId body = b.node(op_seq, NodeCategory::Stmt).build();
+        NodeId loop = b.node(op_for, NodeCategory::Stmt)
+                          .attr("var", Value::from_string("it"))
+                          .child(var_x)
+                          .child(body)
+                          .build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt).child(let_x).child(loop).build();
+        b.add_root(root);
+
+        auto mod = compile_module(b.build_mutable(), *schema);
+        EvalFrame frame;
+        HostContext host;
+        auto res = engine.exec(mod, mod->roots[0], frame, host);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.error, ErrorCode::TypeMismatch);
+    }
+
+    // 4. int64 local passed to `core.logic.all_of`, `core.logic.not`, and dynamic `core.cmp.in` RHS -> TypeMismatch
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId let_x = b.node(op_let, NodeCategory::Stmt).attr("name", Value::from_string("x")).child(n1).build();
+        NodeId var_x = b.node(op_var, NodeCategory::Expr).attr("name", Value::from_string("x")).build();
+        NodeId all_expr = b.node(op_all, NodeCategory::Expr).child(var_x).build();
+        NodeId ret = b.node(op_ret, NodeCategory::Stmt).child(all_expr).build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt).child(let_x).child(ret).build();
+        b.add_root(root);
+
+        auto mod = compile_module(b.build_mutable(), *schema);
+        EvalFrame frame;
+        HostContext host;
+        auto res = engine.exec(mod, mod->roots[0], frame, host);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.error, ErrorCode::TypeMismatch);
+    }
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId let_x = b.node(op_let, NodeCategory::Stmt).attr("name", Value::from_string("x")).child(n1).build();
+        NodeId var_x = b.node(op_var, NodeCategory::Expr).attr("name", Value::from_string("x")).build();
+        NodeId not_expr = b.node(op_not, NodeCategory::Expr).child(var_x).build();
+        NodeId ret = b.node(op_ret, NodeCategory::Stmt).child(not_expr).build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt).child(let_x).child(ret).build();
+        b.add_root(root);
+
+        auto mod = compile_module(b.build_mutable(), *schema);
+        EvalFrame frame;
+        HostContext host;
+        auto res = engine.exec(mod, mod->roots[0], frame, host);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.error, ErrorCode::TypeMismatch);
+    }
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId let_x = b.node(op_let, NodeCategory::Stmt).attr("name", Value::from_string("x")).child(n1).build();
+        NodeId var_x = b.node(op_var, NodeCategory::Expr).attr("name", Value::from_string("x")).build();
+        NodeId in_expr = b.node(op_in, NodeCategory::Expr).child(n1).child(var_x).build();
+        NodeId ret = b.node(op_ret, NodeCategory::Stmt).child(in_expr).build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt).child(let_x).child(ret).build();
+        b.add_root(root);
+
+        auto mod = compile_module(b.build_mutable(), *schema);
+        EvalFrame frame;
+        HostContext host;
+        auto res = engine.exec(mod, mod->roots[0], frame, host);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.error, ErrorCode::TypeMismatch);
+    }
+}
