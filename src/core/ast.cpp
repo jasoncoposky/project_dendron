@@ -1,7 +1,8 @@
 #include "dendron/ast.hpp"
 
-#include <algorithm>
 #include <cassert>
+#include <limits>
+#include <variant>
 
 namespace dendron {
 
@@ -10,14 +11,17 @@ AstBuilder::NodeBuilder& AstBuilder::NodeBuilder::attr(std::string_view key, Val
     pa.key_hash = djb2_hash(key);
     pa.key_slice = owner_.intern_string(key);
 
-    const TypeId tid = val.type_id();
-    if (tid == kTypeString) {
+    const auto& storage = val.storage();
+    if (std::holds_alternative<std::string_view>(storage) ||
+        std::holds_alternative<std::string>(storage)) {
         pa.patch_kind = ValuePatchKind::StringPool;
         pa.value_slice = owner_.intern_string(val.as_string_view());
-    } else if (tid == kTypeBytes) {
+    } else if (std::holds_alternative<BytesView>(storage) ||
+               std::holds_alternative<std::vector<uint8_t>>(storage)) {
         pa.patch_kind = ValuePatchKind::BytePool;
         pa.value_slice = owner_.intern_bytes(val.as_bytes_view());
-    } else if (tid == kTypeList || tid == kTypeMap) {
+    } else if (std::holds_alternative<ValueList>(storage) ||
+               std::holds_alternative<ValueMap>(storage)) {
         pa.value = val.materialize();
     } else {
         pa.value = std::move(val);
@@ -42,18 +46,26 @@ NodeId AstBuilder::NodeBuilder::build() {
 }
 
 AstBuilder::PoolSlice AstBuilder::intern_string(std::string_view s) {
+    assert(string_pool_.size() <= std::numeric_limits<uint32_t>::max());
     const auto offset = static_cast<uint32_t>(string_pool_.size());
+    if (s.empty() || s.data() == nullptr) {
+        return PoolSlice{offset, 0};
+    }
+    assert(s.size() <= std::numeric_limits<uint32_t>::max() - string_pool_.size());
     const auto length = static_cast<uint32_t>(s.size());
-    string_pool_.append(s.data(), s.size());
+    string_pool_.insert(string_pool_.end(), s.data(), s.data() + s.size());
     return PoolSlice{offset, length};
 }
 
 AstBuilder::PoolSlice AstBuilder::intern_bytes(BytesView b) {
+    assert(byte_pool_.size() <= std::numeric_limits<uint32_t>::max());
     const auto offset = static_cast<uint32_t>(byte_pool_.size());
-    const auto length = static_cast<uint32_t>(b.size);
-    if (b.size > 0 && b.data != nullptr) {
-        byte_pool_.insert(byte_pool_.end(), b.data, b.data + b.size);
+    if (b.size == 0 || b.data == nullptr) {
+        return PoolSlice{offset, 0};
     }
+    assert(b.size <= std::numeric_limits<uint32_t>::max() - byte_pool_.size());
+    const auto length = static_cast<uint32_t>(b.size);
+    byte_pool_.insert(byte_pool_.end(), b.data, b.data + b.size);
     return PoolSlice{offset, length};
 }
 
@@ -62,6 +74,12 @@ NodeId AstBuilder::commit_node(OpId op,
                                std::vector<NodeId>& node_children,
                                std::vector<PendingAttr>& node_attrs,
                                std::optional<SourceSpan>& node_span) {
+    assert(children_.size() <= std::numeric_limits<uint32_t>::max());
+    assert(node_children.size() <= std::numeric_limits<uint16_t>::max());
+    assert(pending_attrs_.size() <= std::numeric_limits<uint32_t>::max());
+    assert(node_attrs.size() <= std::numeric_limits<uint16_t>::max());
+    assert(nodes_.size() < kInvalidNode);
+
     Node n;
     n.op = op;
     n.category = cat;
@@ -76,6 +94,7 @@ NodeId AstBuilder::commit_node(OpId op,
     }
 
     if (node_span.has_value()) {
+        assert(spans_.size() < kInvalidSpan);
         n.span_idx = static_cast<uint32_t>(spans_.size());
         spans_.push_back(std::move(*node_span));
     } else {
@@ -95,15 +114,6 @@ void AstBuilder::build_into(AstModule& mod) {
     mod.spans = std::move(spans_);
     mod.roots = std::move(roots_);
     mod.schema_fingerprint = schema_fingerprint_;
-
-    // Ensure string_pool is heap-allocated (outside SSO) before taking string_views,
-    // so moving AstModule preserves all string_view pointers into string_pool.
-    if (!mod.string_pool.empty()) {
-        constexpr size_t kMinHeapCapacity = 64;
-        if (mod.string_pool.capacity() < kMinHeapCapacity) {
-            mod.string_pool.reserve(kMinHeapCapacity);
-        }
-    }
 
     mod.attrs.clear();
     mod.attrs.reserve(pending_attrs_.size());

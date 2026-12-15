@@ -34,10 +34,16 @@ struct AttrEntry {
 };
 
 struct AstModule {
+    AstModule() = default;
+    AstModule(const AstModule&) = delete;
+    AstModule& operator=(const AstModule&) = delete;
+    AstModule(AstModule&&) noexcept = default;
+    AstModule& operator=(AstModule&&) noexcept = default;
+
     std::vector<Node> nodes;
     std::vector<NodeId> children;
     std::vector<AttrEntry> attrs;
-    std::string string_pool;
+    std::vector<char> string_pool;
     std::vector<uint8_t> byte_pool;
     std::vector<SourceSpan> spans;
     std::vector<NodeId> roots;
@@ -167,7 +173,7 @@ private:
     std::vector<Node> nodes_;
     std::vector<NodeId> children_;
     std::vector<PendingAttr> pending_attrs_;
-    std::string string_pool_;
+    std::vector<char> string_pool_;
     std::vector<uint8_t> byte_pool_;
     std::vector<SourceSpan> spans_;
     std::vector<NodeId> roots_;

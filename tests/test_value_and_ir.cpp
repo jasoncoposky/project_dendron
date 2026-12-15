@@ -9,9 +9,16 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace dendron;
+
+static_assert(!std::is_copy_constructible_v<dendron::AstModule> &&
+                  !std::is_copy_assignable_v<dendron::AstModule> &&
+                  std::is_move_constructible_v<dendron::AstModule> &&
+                  std::is_move_assignable_v<dendron::AstModule>,
+              "AstModule must be move-only");
 
 TEST(djb2_hash_constexpr_and_runtime) {
     constexpr uint32_t h_empty = djb2_hash("");
@@ -317,4 +324,134 @@ TEST(ast_builder_nested_node_builders) {
     ASSERT_EQ(sum_v.children().size(), size_t{2});
     ASSERT_EQ(NodeView(mod.get(), sum_v.children()[0]).find_attr("val")->value.as_i64(), 3);
     ASSERT_EQ(NodeView(mod.get(), sum_v.children()[1]).find_attr("val")->value.as_i64(), 4);
+}
+
+TEST(ast_builder_materializes_list_and_map_attrs) {
+    std::string borrowed_str = "ephemeral_item";
+    std::vector<uint8_t> borrowed_bytes = {0x11, 0x22, 0x33};
+
+    ValueListEntries list_entries;
+    list_entries.push_back(Value::from_string_view(borrowed_str));
+    list_entries.push_back(
+        Value::from_bytes_view(BytesView{borrowed_bytes.data(), borrowed_bytes.size()}));
+
+    ValueMapEntries map_entries;
+    map_entries.emplace_back("str", Value::from_string_view(borrowed_str));
+    map_entries.emplace_back(
+        "bytes", Value::from_bytes_view(BytesView{borrowed_bytes.data(), borrowed_bytes.size()}));
+
+    AstBuilder b;
+    NodeId id = b.node(5, NodeCategory::Expr)
+                    .attr("list", Value::from_list(std::move(list_entries)))
+                    .attr("map", Value::from_map(std::move(map_entries)))
+                    .build();
+    b.add_root(id);
+
+    auto mod = b.finish();
+
+    // Mutate original backing storage after finish().
+    std::fill(borrowed_str.begin(), borrowed_str.end(), 'Z');
+    std::fill(borrowed_bytes.begin(), borrowed_bytes.end(), uint8_t{0x00});
+
+    NodeView nv(mod.get(), id);
+    const AttrEntry* list_attr = nv.find_attr("list");
+    ASSERT_TRUE(list_attr != nullptr);
+    ASSERT_EQ(list_attr->value.as_list()->size(), size_t{2});
+    ASSERT_EQ((*list_attr->value.as_list())[0].as_string_view(), "ephemeral_item");
+    const std::array<uint8_t, 3> expected_bytes = {0x11, 0x22, 0x33};
+    ASSERT_EQ((*list_attr->value.as_list())[1].as_bytes_view(),
+              (BytesView{expected_bytes.data(), expected_bytes.size()}));
+
+    const AttrEntry* map_attr = nv.find_attr("map");
+    ASSERT_TRUE(map_attr != nullptr);
+    const Value* ms = map_attr->value.map_get("str");
+    ASSERT_TRUE(ms != nullptr);
+    ASSERT_EQ(ms->as_string_view(), "ephemeral_item");
+    const Value* mb = map_attr->value.map_get("bytes");
+    ASSERT_TRUE(mb != nullptr);
+    ASSERT_EQ(mb->as_bytes_view(), (BytesView{expected_bytes.data(), expected_bytes.size()}));
+}
+
+TEST(ast_builder_empty_string_and_bytes_and_opaque_attrs) {
+    int opaque_target = 7;
+    AstBuilder b;
+    NodeId id = b.node(2, NodeCategory::Expr)
+                    .attr("empty_sv", Value::from_string_view(std::string_view{}))
+                    .attr("empty_str", Value::from_string(""))
+                    .attr("empty_bv", Value::from_bytes_view(BytesView{nullptr, 0}))
+                    .attr("null_nonzero_bv", Value::from_bytes_view(BytesView{nullptr, 10}))
+                    .attr("empty_bytes", Value::from_bytes({}))
+                    .attr("opaque_with_builtin_tid", Value::from_opaque(kTypeString, &opaque_target))
+                    .build();
+    b.add_root(id);
+
+    auto mod = b.finish();
+    NodeView nv(mod.get(), id);
+
+    ASSERT_EQ(nv.find_attr("empty_sv")->value.as_string_view(), "");
+    ASSERT_EQ(nv.find_attr("empty_str")->value.as_string_view(), "");
+    ASSERT_EQ(nv.find_attr("empty_bv")->value.as_bytes_view().size, size_t{0});
+    ASSERT_EQ(nv.find_attr("empty_bv")->value.as_bytes_view().data, nullptr);
+    ASSERT_EQ(nv.find_attr("null_nonzero_bv")->value.as_bytes_view().size, size_t{0});
+    ASSERT_EQ(nv.find_attr("null_nonzero_bv")->value.as_bytes_view().data, nullptr);
+    ASSERT_EQ(nv.find_attr("empty_bytes")->value.as_bytes_view().size, size_t{0});
+
+    const AttrEntry* opq = nv.find_attr("opaque_with_builtin_tid");
+    ASSERT_TRUE(opq != nullptr);
+    ASSERT_TRUE(std::holds_alternative<OpaqueHandle>(opq->value.storage()));
+    ASSERT_EQ(opq->value.as_opaque().ptr, static_cast<const void*>(&opaque_target));
+}
+
+TEST(node_view_invalid_states) {
+    NodeView default_nv;
+    ASSERT_FALSE(default_nv.valid());
+
+    AstBuilder b;
+    NodeId id = b.node(1, NodeCategory::Expr).build();
+    auto mod = b.finish();
+
+    ASSERT_TRUE(NodeView(mod.get(), id).valid());
+    ASSERT_FALSE(NodeView(mod.get(), kInvalidNode).valid());
+    ASSERT_FALSE(NodeView(mod.get(), 42).valid());
+    ASSERT_FALSE(NodeView(nullptr, id).valid());
+}
+
+TEST(value_empty_and_null_list_and_map_compare_and_materialize) {
+    Value null_list = Value::from_list(ValueList{});
+    Value empty_list = Value::from_list(ValueListEntries{});
+    Value nonempty_list = Value::from_list(ValueListEntries{Value::from_i64(1)});
+
+    ASSERT_EQ(Value::compare(null_list, empty_list), 0);
+    ASSERT_EQ(null_list, empty_list);
+    ASSERT_LT(Value::compare(null_list, nonempty_list), 0);
+    ASSERT_GT(Value::compare(nonempty_list, empty_list), 0);
+
+    Value mat_null_list = null_list.materialize();
+    ASSERT_EQ(mat_null_list.type_id(), kTypeList);
+    ASSERT_EQ(mat_null_list, empty_list);
+
+    Value mat_empty_list = empty_list.materialize();
+    ASSERT_EQ(mat_empty_list.type_id(), kTypeList);
+    ASSERT_TRUE(mat_empty_list.as_list() != nullptr);
+    ASSERT_TRUE(mat_empty_list.as_list()->empty());
+
+    Value null_map = Value::from_map(ValueMap{});
+    Value empty_map = Value::from_map(ValueMapEntries{});
+    Value nonempty_map = Value::from_map(ValueMapEntries{{"a", Value::from_i64(1)}});
+
+    ASSERT_EQ(Value::compare(null_map, empty_map), 0);
+    ASSERT_EQ(null_map, empty_map);
+    ASSERT_LT(Value::compare(null_map, nonempty_map), 0);
+    ASSERT_GT(Value::compare(nonempty_map, empty_map), 0);
+    ASSERT_TRUE(null_map.map_get("a") == nullptr);
+    ASSERT_TRUE(empty_map.map_get("a") == nullptr);
+
+    Value mat_null_map = null_map.materialize();
+    ASSERT_EQ(mat_null_map.type_id(), kTypeMap);
+    ASSERT_EQ(mat_null_map, empty_map);
+
+    Value mat_empty_map = empty_map.materialize();
+    ASSERT_EQ(mat_empty_map.type_id(), kTypeMap);
+    ASSERT_TRUE(mat_empty_map.as_map() != nullptr);
+    ASSERT_TRUE(mat_empty_map.as_map()->empty());
 }
