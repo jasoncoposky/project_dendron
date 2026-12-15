@@ -680,3 +680,430 @@ TEST(pass_manager_chains_transforms_validation_and_bind_locals) {
     ASSERT_EQ(res2.value()->schema_fingerprint, schema->fingerprint());
     ASSERT_EQ(NodeView(res2.value().get(), res2.value()->roots[0]).find_attr("value")->value.as_string_view(), "ok");
 }
+
+TEST(constant_fold_if_with_let_branch_preserves_outer_scope) {
+    auto schema = make_core_schema();
+    const OpId op_i64 = op_of(*schema, "core.literal.i64");
+    const OpId op_bool = op_of(*schema, "core.literal.bool");
+    const OpId op_seq = op_of(*schema, "core.control.seq");
+    const OpId op_if = op_of(*schema, "core.control.if");
+    const OpId op_let = op_of(*schema, "core.control.let");
+    const OpId op_var = op_of(*schema, "core.control.var");
+    const OpId op_ret = op_of(*schema, "core.control.return");
+
+    // seq {
+    //   let x = 1
+    //   if (true) { let x = 2 }
+    //   return x    // MUST still bind to outer x (slot 0), NOT inner x (slot 1)!
+    // }
+    AstBuilder b;
+    NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+    NodeId let1 = b.node(op_let, NodeCategory::Stmt)
+                      .attr("name", Value::from_string("x"))
+                      .child(n1)
+                      .build();
+
+    NodeId t = b.node(op_bool, NodeCategory::Expr).attr("value", Value::from_bool(true)).build();
+    NodeId n2 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(2)).build();
+    NodeId let2 = b.node(op_let, NodeCategory::Stmt)
+                      .attr("name", Value::from_string("x"))
+                      .child(n2)
+                      .build();
+    NodeId if_stmt = b.node(op_if, NodeCategory::Stmt).child(t).child(let2).build();
+
+    NodeId var_x = b.node(op_var, NodeCategory::Expr).attr("name", Value::from_string("x")).build();
+    NodeId ret = b.node(op_ret, NodeCategory::Stmt).child(var_x).build();
+
+    NodeId root = b.node(op_seq, NodeCategory::Stmt)
+                      .child(let1)
+                      .child(if_stmt)
+                      .child(ret)
+                      .build();
+    b.add_root(root);
+
+    AstModule input = b.build_mutable();
+
+    PassManager pm;
+    pm.add_transform(&constant_fold);
+    pm.enable_bind_locals(true);
+
+    auto res = pm.run(input, *schema);
+    ASSERT_TRUE(res.ok());
+    const AstModule& sealed = *res.value();
+
+    NodeView root_v(&sealed, sealed.roots[0]);
+    ASSERT_EQ(root_v.op(), op_seq);
+    ASSERT_EQ(root_v.children().size(), 3u);
+
+    NodeView outer_let_v(&sealed, root_v.children()[0]);
+    ASSERT_EQ(outer_let_v.op(), op_let);
+    ASSERT_EQ(outer_let_v.local_slot(), 0u);
+
+    // Folded if(true, let x = 2) must be wrapped in a 1-child seq!
+    NodeView wrapped_seq_v(&sealed, root_v.children()[1]);
+    ASSERT_EQ(wrapped_seq_v.op(), op_seq);
+    ASSERT_EQ(wrapped_seq_v.children().size(), 1u);
+    NodeView inner_let_v(&sealed, wrapped_seq_v.children()[0]);
+    ASSERT_EQ(inner_let_v.op(), op_let);
+    ASSERT_EQ(inner_let_v.local_slot(), 1u);
+
+    // return x must resolve to outer x (slot 0)
+    NodeView ret_v(&sealed, root_v.children()[2]);
+    NodeView var_v(&sealed, ret_v.children()[0]);
+    ASSERT_EQ(var_v.op(), op_var);
+    ASSERT_EQ(var_v.local_slot(), 0u);
+}
+
+TEST(constant_fold_compacts_nodes_guards_overflow_and_cmp_semantics) {
+    auto schema = make_core_schema();
+    const OpId op_i64 = op_of(*schema, "core.literal.i64");
+    const OpId op_f64 = op_of(*schema, "core.literal.f64");
+    const OpId op_bool = op_of(*schema, "core.literal.bool");
+    const OpId op_str = op_of(*schema, "core.literal.str");
+    const OpId op_add = op_of(*schema, "core.arith.add");
+    const OpId op_sub = op_of(*schema, "core.arith.sub");
+    const OpId op_mul = op_of(*schema, "core.arith.mul");
+    const OpId op_eq = op_of(*schema, "core.cmp.eq");
+    const OpId op_neq = op_of(*schema, "core.cmp.neq");
+    const OpId op_lt = op_of(*schema, "core.cmp.lt");
+    const OpId op_lte = op_of(*schema, "core.cmp.lte");
+    const OpId op_gt = op_of(*schema, "core.cmp.gt");
+    const OpId op_gte = op_of(*schema, "core.cmp.gte");
+
+    // 1. add(2, 3) compacts to exactly 1 node
+    {
+        AstBuilder b;
+        NodeId n2 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(2)).build();
+        NodeId n3 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(3)).build();
+        NodeId add = b.node(op_add, NodeCategory::Expr).child(n2).child(n3).build();
+        b.add_root(add);
+        AstModule mod = b.build_mutable();
+        ASSERT_EQ(mod.nodes.size(), 3u);
+
+        auto folded = constant_fold(mod, *schema);
+        ASSERT_TRUE(folded.ok());
+        ASSERT_EQ(folded.value().nodes.size(), 1u);
+        ASSERT_EQ(NodeView(&folded.value(), folded.value().roots[0]).op(), op_i64);
+        ASSERT_EQ(NodeView(&folded.value(), folded.value().roots[0]).find_attr("value")->value.as_i64(), 5);
+    }
+
+    // 2. i64 overflow guards: INT64_MAX + 1, INT64_MIN - 1, INT64_MAX * 2 stay unfolded
+    {
+        AstBuilder b;
+        NodeId imax = b.node(op_i64, NodeCategory::Expr)
+                          .attr("value", Value::from_i64(std::numeric_limits<int64_t>::max()))
+                          .build();
+        NodeId imin = b.node(op_i64, NodeCategory::Expr)
+                          .attr("value", Value::from_i64(std::numeric_limits<int64_t>::min()))
+                          .build();
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId n2 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(2)).build();
+
+        NodeId add_ovf = b.node(op_add, NodeCategory::Expr).child(imax).child(n1).build();
+        NodeId sub_ovf = b.node(op_sub, NodeCategory::Expr).child(imin).child(n1).build();
+        NodeId mul_ovf = b.node(op_mul, NodeCategory::Expr).child(imax).child(n2).build();
+        b.add_root(add_ovf);
+        b.add_root(sub_ovf);
+        b.add_root(mul_ovf);
+
+        AstModule mod = b.build_mutable();
+        auto folded = constant_fold(mod, *schema);
+        ASSERT_TRUE(folded.ok());
+        const AstModule& out = folded.value();
+        ASSERT_EQ(NodeView(&out, out.roots[0]).op(), op_add);
+        ASSERT_EQ(NodeView(&out, out.roots[1]).op(), op_sub);
+        ASSERT_EQ(NodeView(&out, out.roots[2]).op(), op_mul);
+    }
+
+    // 3. Mixed i64/f64 promotion, IEEE-754 NaN comparisons, and mismatched non-numeric types
+    {
+        AstBuilder b;
+        const double nan_val = std::numeric_limits<double>::quiet_NaN();
+        NodeId i2 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(2)).build();
+        NodeId f2 = b.node(op_f64, NodeCategory::Expr).attr("value", Value::from_f64(2.0)).build();
+        NodeId f25 = b.node(op_f64, NodeCategory::Expr).attr("value", Value::from_f64(2.5)).build();
+        NodeId fnan = b.node(op_f64, NodeCategory::Expr).attr("value", Value::from_f64(nan_val)).build();
+        NodeId s2 = b.node(op_str, NodeCategory::Expr).attr("value", Value::from_string("2")).build();
+
+        NodeId eq_mixed = b.node(op_eq, NodeCategory::Expr).child(i2).child(f2).build();
+        NodeId lt_mixed = b.node(op_lt, NodeCategory::Expr).child(i2).child(f25).build();
+        NodeId nan_eq = b.node(op_eq, NodeCategory::Expr).child(fnan).child(fnan).build();
+        NodeId nan_neq = b.node(op_neq, NodeCategory::Expr).child(fnan).child(fnan).build();
+        NodeId nan_lt = b.node(op_lt, NodeCategory::Expr).child(fnan).child(f2).build();
+        NodeId nan_lte = b.node(op_lte, NodeCategory::Expr).child(fnan).child(f2).build();
+        NodeId nan_gt = b.node(op_gt, NodeCategory::Expr).child(fnan).child(f2).build();
+        NodeId nan_gte = b.node(op_gte, NodeCategory::Expr).child(fnan).child(f2).build();
+        NodeId eq_mismatch = b.node(op_eq, NodeCategory::Expr).child(i2).child(s2).build();
+
+        b.add_root(eq_mixed);
+        b.add_root(lt_mixed);
+        b.add_root(nan_eq);
+        b.add_root(nan_neq);
+        b.add_root(nan_lt);
+        b.add_root(nan_lte);
+        b.add_root(nan_gt);
+        b.add_root(nan_gte);
+        b.add_root(eq_mismatch);
+
+        AstModule mod = b.build_mutable();
+        auto folded = constant_fold(mod, *schema);
+        ASSERT_TRUE(folded.ok());
+        const AstModule& out = folded.value();
+
+        ASSERT_EQ(NodeView(&out, out.roots[0]).op(), op_bool);
+        ASSERT_EQ(NodeView(&out, out.roots[0]).find_attr("value")->value.as_bool(), true);
+
+        ASSERT_EQ(NodeView(&out, out.roots[1]).op(), op_bool);
+        ASSERT_EQ(NodeView(&out, out.roots[1]).find_attr("value")->value.as_bool(), true);
+
+        ASSERT_EQ(NodeView(&out, out.roots[2]).op(), op_bool);
+        ASSERT_EQ(NodeView(&out, out.roots[2]).find_attr("value")->value.as_bool(), false);
+
+        ASSERT_EQ(NodeView(&out, out.roots[3]).op(), op_bool);
+        ASSERT_EQ(NodeView(&out, out.roots[3]).find_attr("value")->value.as_bool(), true);
+
+        ASSERT_EQ(NodeView(&out, out.roots[4]).op(), op_bool);
+        ASSERT_EQ(NodeView(&out, out.roots[4]).find_attr("value")->value.as_bool(), false);
+
+        ASSERT_EQ(NodeView(&out, out.roots[5]).op(), op_bool);
+        ASSERT_EQ(NodeView(&out, out.roots[5]).find_attr("value")->value.as_bool(), false);
+
+        ASSERT_EQ(NodeView(&out, out.roots[6]).op(), op_bool);
+        ASSERT_EQ(NodeView(&out, out.roots[6]).find_attr("value")->value.as_bool(), false);
+
+        ASSERT_EQ(NodeView(&out, out.roots[7]).op(), op_bool);
+        ASSERT_EQ(NodeView(&out, out.roots[7]).find_attr("value")->value.as_bool(), false);
+
+        // Mismatched non-numeric types (i64 vs string) are not folded
+        ASSERT_EQ(NodeView(&out, out.roots[8]).op(), op_eq);
+    }
+}
+
+TEST(pass_manager_validates_before_transforms_and_propagates_bind_errors) {
+    auto schema = make_core_schema();
+    const OpId op_i64 = op_of(*schema, "core.literal.i64");
+    const OpId op_bool = op_of(*schema, "core.literal.bool");
+    const OpId op_add = op_of(*schema, "core.arith.add");
+    const OpId op_if = op_of(*schema, "core.control.if");
+    const OpId op_ret = op_of(*schema, "core.control.return");
+    const OpId op_var = op_of(*schema, "core.control.var");
+
+    // 1. Dead-branch type error inside if(false, bad_then) MUST be rejected before constant_fold drops it
+    {
+        AstBuilder b;
+        NodeId f = b.node(op_bool, NodeCategory::Expr).attr("value", Value::from_bool(false)).build();
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId bad_add = b.node(op_add, NodeCategory::Expr).child(n1).child(f).build();
+        NodeId bad_then = b.node(op_ret, NodeCategory::Stmt).child(bad_add).build();
+        NodeId if_stmt = b.node(op_if, NodeCategory::Stmt).child(f).child(bad_then).build();
+        b.add_root(if_stmt);
+        AstModule input = b.build_mutable();
+
+        PassManager pm;
+        pm.add_transform(&constant_fold);
+        auto res = pm.run(input, *schema);
+        ASSERT_FALSE(res.ok());
+        ASSERT_TRUE(has_error(res.diagnostics(), ErrorCode::TypeMismatch));
+    }
+
+    // 2. Depth limit exceeded MUST be rejected before transforms run
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId n2 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(2)).build();
+        NodeId add = b.node(op_add, NodeCategory::Expr).child(n1).child(n2).build();
+        b.add_root(add);
+        AstModule input = b.build_mutable();
+
+        PassManager pm;
+        pm.add_transform(&constant_fold);
+        ValidationLimits tight_limits;
+        tight_limits.max_depth = 1;
+        auto res = pm.run(input, *schema, tight_limits);
+        ASSERT_FALSE(res.ok());
+        ASSERT_TRUE(has_error(res.diagnostics(), ErrorCode::DepthLimitExceeded));
+    }
+
+    // 3. PassManager propagates bind_locals UnboundVariable error
+    {
+        AstBuilder b;
+        NodeId v = b.node(op_var, NodeCategory::Expr).attr("name", Value::from_string("missing")).build();
+        b.add_root(v);
+        AstModule input = b.build_mutable();
+
+        PassManager pm;
+        pm.enable_bind_locals(true);
+        auto res = pm.run(input, *schema);
+        ASSERT_FALSE(res.ok());
+        ASSERT_TRUE(has_error(res.diagnostics(), ErrorCode::UnboundVariable));
+    }
+}
+
+TEST(bind_locals_for_each_outer_iterable_delay_per_root_and_dag_conflicts) {
+    auto schema = make_core_schema();
+    const OpId op_i64 = op_of(*schema, "core.literal.i64");
+    const OpId op_list = op_of(*schema, "core.literal.list");
+    const OpId op_seq = op_of(*schema, "core.control.seq");
+    const OpId op_let = op_of(*schema, "core.control.let");
+    const OpId op_var = op_of(*schema, "core.control.var");
+    const OpId op_for = op_of(*schema, "core.control.for_each");
+    const OpId op_delay = op_of(*schema, "core.control.delay");
+    const OpId op_ret = op_of(*schema, "core.control.return");
+
+    // 1. for_each x in x { return x } evaluates iterable `x` in outer scope, body `x` in loop scope
+    {
+        AstBuilder b;
+        NodeId lst = b.node(op_list, NodeCategory::Expr)
+                         .attr("value", Value::from_list({Value::from_i64(1)}))
+                         .build();
+        NodeId let_x = b.node(op_let, NodeCategory::Stmt)
+                           .attr("name", Value::from_string("x"))
+                           .child(lst)
+                           .build();
+        NodeId iter_x = b.node(op_var, NodeCategory::Expr)
+                            .attr("name", Value::from_string("x"))
+                            .build();
+        NodeId body_x = b.node(op_var, NodeCategory::Expr)
+                            .attr("name", Value::from_string("x"))
+                            .build();
+        NodeId ret_body = b.node(op_ret, NodeCategory::Stmt).child(body_x).build();
+        NodeId loop = b.node(op_for, NodeCategory::Stmt)
+                          .attr("var", Value::from_string("x"))
+                          .child(iter_x)
+                          .child(ret_body)
+                          .build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt).child(let_x).child(loop).build();
+        b.add_root(root);
+
+        AstModule mod = b.build_mutable();
+        ASSERT_TRUE(Validator::validate(mod, *schema).ok());
+        ASSERT_TRUE(bind_locals(mod, *schema).ok());
+        ASSERT_EQ(mod.nodes[let_x].local_slot, 0u);
+        ASSERT_EQ(mod.nodes[iter_x].local_slot, 0u);
+        ASSERT_EQ(mod.nodes[loop].local_slot, 1u);
+        ASSERT_EQ(mod.nodes[body_x].local_slot, 1u);
+    }
+
+    // 2. delay body has its own lexical scope
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId let_d = b.node(op_let, NodeCategory::Stmt)
+                           .attr("name", Value::from_string("d"))
+                           .child(n1)
+                           .build();
+        NodeId delay = b.node(op_delay, NodeCategory::Stmt)
+                           .attr("delay_ms", Value::from_i64(100))
+                           .child(let_d)
+                           .build();
+        NodeId var_d = b.node(op_var, NodeCategory::Expr)
+                           .attr("name", Value::from_string("d"))
+                           .build();
+        NodeId ret = b.node(op_ret, NodeCategory::Stmt).child(var_d).build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt).child(delay).child(ret).build();
+        b.add_root(root);
+
+        AstModule mod = b.build_mutable();
+        ASSERT_TRUE(Validator::validate(mod, *schema).ok());
+        auto res = bind_locals(mod, *schema);
+        ASSERT_FALSE(res.ok());
+        ASSERT_TRUE(has_error(res.diagnostics, ErrorCode::UnboundVariable));
+    }
+
+    // 3. Per-root scoping: let in root 0 does NOT leak into root 1
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId let_r = b.node(op_let, NodeCategory::Stmt)
+                           .attr("name", Value::from_string("r"))
+                           .child(n1)
+                           .build();
+        NodeId var_r = b.node(op_var, NodeCategory::Expr)
+                           .attr("name", Value::from_string("r"))
+                           .build();
+        b.add_root(let_r);
+        b.add_root(var_r);
+
+        AstModule mod = b.build_mutable();
+        ASSERT_TRUE(Validator::validate(mod, *schema).ok());
+        auto res = bind_locals(mod, *schema);
+        ASSERT_FALSE(res.ok());
+        ASSERT_TRUE(has_error(res.diagnostics, ErrorCode::UnboundVariable));
+    }
+
+    // 4. DAG-shared var resolving to two different slots emits a diagnostic
+    {
+        AstBuilder b;
+        NodeId n1 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+        NodeId n2 = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(2)).build();
+        NodeId shared_var = b.node(op_var, NodeCategory::Expr)
+                                .attr("name", Value::from_string("x"))
+                                .build();
+        NodeId let1 = b.node(op_let, NodeCategory::Stmt)
+                          .attr("name", Value::from_string("x"))
+                          .child(n1)
+                          .build();
+        NodeId ret1 = b.node(op_ret, NodeCategory::Stmt).child(shared_var).build();
+        NodeId let2 = b.node(op_let, NodeCategory::Stmt)
+                          .attr("name", Value::from_string("x"))
+                          .child(n2)
+                          .build();
+        NodeId ret2 = b.node(op_ret, NodeCategory::Stmt).child(shared_var).build();
+        NodeId root = b.node(op_seq, NodeCategory::Stmt)
+                          .child(let1)
+                          .child(ret1)
+                          .child(let2)
+                          .child(ret2)
+                          .build();
+        b.add_root(root);
+
+        AstModule mod = b.build_mutable();
+        ASSERT_TRUE(Validator::validate(mod, *schema).ok());
+        auto res = bind_locals(mod, *schema);
+        ASSERT_FALSE(res.ok());
+        ASSERT_TRUE(has_error(res.diagnostics, ErrorCode::DomainValidationFailed));
+    }
+}
+
+TEST(normalize_in_sets_empty_and_rhs_only_edge_cases) {
+    auto schema = make_core_schema();
+    const OpId op_str = op_of(*schema, "core.literal.str");
+    const OpId op_list = op_of(*schema, "core.literal.list");
+    const OpId op_in = op_of(*schema, "core.cmp.in");
+
+    // Empty set attribute stays empty without crashing
+    {
+        AstBuilder b;
+        NodeId lhs = b.node(op_str, NodeCategory::Expr).attr("value", Value::from_string("a")).build();
+        NodeId in_empty = b.node(op_in, NodeCategory::Expr)
+                              .child(lhs)
+                              .attr("set", Value::from_list(ValueListEntries{}))
+                              .build();
+        b.add_root(in_empty);
+        AstModule mod = b.build_mutable();
+        auto res = normalize_in_sets(mod, *schema);
+        ASSERT_TRUE(res.ok());
+        NodeView nv(&res.value(), res.value().roots[0]);
+        const ValueList& list = nv.find_attr("set")->value.as_list();
+        ASSERT_TRUE(list != nullptr);
+        ASSERT_EQ(list->size(), 0u);
+    }
+
+    // rhs-only core.cmp.in (no set attr) passes through untouched
+    {
+        AstBuilder b;
+        NodeId lhs = b.node(op_str, NodeCategory::Expr).attr("value", Value::from_string("a")).build();
+        NodeId rhs = b.node(op_list, NodeCategory::Expr)
+                         .attr("value", Value::from_list({Value::from_string("z"), Value::from_string("a")}))
+                         .build();
+        NodeId in_rhs = b.node(op_in, NodeCategory::Expr).child(lhs).child(rhs).build();
+        b.add_root(in_rhs);
+        AstModule mod = b.build_mutable();
+        auto res = normalize_in_sets(mod, *schema);
+        ASSERT_TRUE(res.ok());
+        NodeView nv(&res.value(), res.value().roots[0]);
+        ASSERT_EQ(nv.op(), op_in);
+        ASSERT_TRUE(nv.find_attr("set") == nullptr);
+        ASSERT_EQ(nv.children().size(), 2u);
+    }
+}
