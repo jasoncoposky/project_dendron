@@ -111,6 +111,7 @@ struct TestSchema {
     OpId named_stmt = kInvalidOp;
     OpId warn_stmt = kInvalidOp;
     OpId mode_expr = kInvalidOp;
+    OpId sum_expr = kInvalidOp;
 };
 
 TestSchema make_test_schema() {
@@ -160,6 +161,10 @@ TestSchema make_test_schema() {
               {Value::from_string("fast"), Value::from_string("safe")})
         .returns(kTypeString);
 
+    d.op("test.sum", NodeCategory::Expr)
+        .variadic_children(1, 8, NodeCategory::Expr, kTypeInt64)
+        .returns(kTypeInt64);
+
     auto frozen = reg.freeze();
     TestSchema ts;
     ts.schema = frozen.value();
@@ -172,6 +177,7 @@ TestSchema make_test_schema() {
     ts.named_stmt = *ts.schema->find_op("test.named");
     ts.warn_stmt = *ts.schema->find_op("test.warn");
     ts.mode_expr = *ts.schema->find_op("test.mode");
+    ts.sum_expr = *ts.schema->find_op("test.sum");
     return ts;
 }
 
@@ -648,4 +654,128 @@ TEST(Tier3_DomainValidatorsAndWarnings) {
         ASSERT_EQ(res.diagnostics[0].span, sp);
         ASSERT_EQ(mod.schema_fingerprint, ts.schema->fingerprint());
     }
+}
+
+TEST(EdgeCase_SharedDagValidAndDepthViolation) {
+    auto ts = make_test_schema();
+
+    // Shared subtree: shared_top -> leaf (height = 2)
+    // Root `add`:
+    //   lhs = shared_top (depth 2 -> leaf at depth 3; marks shared_top Black with height 2)
+    //   rhs = add(lit, shared_top) (rhs at depth 2, so shared_top via rhs reaches depth 4!)
+    AstBuilder b;
+    NodeId leaf = b.node(ts.lit, NodeCategory::Expr).attr("value", Value::from_i64(1)).build();
+    NodeId shared_top = b.node(ts.sum_expr, NodeCategory::Expr).child(leaf).build();
+    NodeId other = b.node(ts.lit, NodeCategory::Expr).attr("value", Value::from_i64(2)).build();
+    NodeId deeper = b.node(ts.add, NodeCategory::Expr).child(other).child(shared_top).build();
+    NodeId root = b.node(ts.add, NodeCategory::Expr).child(shared_top).child(deeper).build();
+    b.add_root(root);
+
+    AstModule mod = b.build_mutable();
+
+    // Valid reuse when max_depth >= 4
+    ValidationLimits lim_ok;
+    lim_ok.max_depth = 4;
+    ValidationResult res_ok = Validator::validate(mod, *ts.schema, lim_ok);
+    ASSERT_TRUE(res_ok.ok());
+    ASSERT_EQ(mod.nodes[root].resolved_type, kTypeInt64);
+
+    // Depth violation via deeper path to already-Black shared_top when max_depth == 3
+    ValidationLimits lim_fail;
+    lim_fail.max_depth = 3;
+    ValidationResult res_fail = Validator::validate(mod, *ts.schema, lim_fail);
+    ASSERT_FALSE(res_fail.ok());
+    ASSERT_TRUE(has_error(res_fail, ErrorCode::DepthLimitExceeded));
+}
+
+TEST(EdgeCase_SelfLoopCycle) {
+    auto ts = make_test_schema();
+
+    AstBuilder b;
+    NodeId n0 = b.node(ts.not_op, NodeCategory::Expr).child(0).build();
+    b.add_root(n0);
+
+    AstModule mod = b.build_mutable();
+    ValidationResult res = Validator::validate(mod, *ts.schema);
+    ASSERT_FALSE(res.ok());
+    ASSERT_TRUE(has_error(res, ErrorCode::CycleDetected));
+}
+
+TEST(EdgeCase_RevalidationFailureClearsStaleFingerprint) {
+    auto ts = make_test_schema();
+
+    AstBuilder b;
+    NodeId lit = b.node(ts.lit, NodeCategory::Expr).attr("value", Value::from_i64(5)).build();
+    b.add_root(lit);
+
+    AstModule mod = b.build_mutable();
+    ValidationResult res1 = Validator::validate(mod, *ts.schema);
+    ASSERT_TRUE(res1.ok());
+    ASSERT_EQ(mod.schema_fingerprint, ts.schema->fingerprint());
+    ASSERT_NE(mod.schema_fingerprint, 0u);
+
+    // Corrupt module and re-validate (node limit failure)
+    ValidationLimits tiny;
+    tiny.max_nodes = 0;
+    ValidationResult res2 = Validator::validate(mod, *ts.schema, tiny);
+    ASSERT_FALSE(res2.ok());
+    ASSERT_EQ(mod.schema_fingerprint, 0u);
+}
+
+TEST(EdgeCase_CorruptChildAndAttrSlices) {
+    auto ts = make_test_schema();
+
+    // Out-of-bounds child_offset / child_count
+    {
+        AstModule mod;
+        Node n;
+        n.op = ts.not_op;
+        n.category = NodeCategory::Expr;
+        n.child_offset = 10;
+        n.child_count = 1;
+        mod.nodes.push_back(n);
+        mod.roots.push_back(0);
+
+        ValidationResult res = Validator::validate(mod, *ts.schema);
+        ASSERT_FALSE(res.ok());
+        ASSERT_TRUE(has_error(res, ErrorCode::InvalidNodeId));
+    }
+
+    // Out-of-bounds attr_offset / attr_count
+    {
+        AstModule mod;
+        Node n;
+        n.op = ts.dyn_expr;
+        n.category = NodeCategory::Expr;
+        n.attr_offset = 5;
+        n.attr_count = 2;
+        mod.nodes.push_back(n);
+        mod.roots.push_back(0);
+
+        ValidationResult res = Validator::validate(mod, *ts.schema);
+        ASSERT_FALSE(res.ok());
+        ASSERT_TRUE(has_error(res, ErrorCode::InvalidNodeId));
+    }
+}
+
+TEST(EdgeCase_VariadicChildTypeMismatch) {
+    auto ts = make_test_schema();
+
+    AstBuilder b;
+    SourceSpan sp{60, 5, "variadic_type.den"};
+    NodeId good = b.node(ts.lit, NodeCategory::Expr).attr("value", Value::from_i64(10)).build();
+    NodeId bad = b.node(ts.lit, NodeCategory::Expr)
+                     .attr("value", Value::from_string("oops"))
+                     .span(sp)
+                     .build();
+    NodeId root = b.node(ts.sum_expr, NodeCategory::Expr).child(good).child(bad).build();
+    b.add_root(root);
+
+    AstModule mod = b.build_mutable();
+    ValidationResult res = Validator::validate(mod, *ts.schema);
+    ASSERT_FALSE(res.ok());
+    const Diagnostic* diag = find_diag(res, ErrorCode::TypeMismatch);
+    ASSERT_TRUE(diag != nullptr);
+    ASSERT_EQ(diag->node_id, bad);
+    ASSERT_EQ(diag->span, sp);
 }
