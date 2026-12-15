@@ -2,11 +2,13 @@
 
 #include "json.hpp"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,6 +27,9 @@ using lite3cpp::Type;
 
 inline constexpr int64_t kWireVersion = 1;
 inline constexpr uint32_t kMaxEncodeDepth = 256;
+inline constexpr uint32_t kMaxEncodeNodes = 65536;
+inline constexpr uint32_t kMaxValueElements = 65536;
+inline constexpr uint32_t kInitialReserveCap = 256;
 
 // Pre-computed hashed keys for canonical envelope and node fields.
 inline constexpr HashedKey kKeyVersion("version");
@@ -222,6 +227,12 @@ public:
                     "/dialects"));
             }
             const uint32_t dcount = view_.arr_size(*dialects_ofs);
+            if (dcount > kMaxValueElements) {
+                return Result<AstModule>::failure(make_error(
+                    ErrorCode::WireDecodeError,
+                    "'dialects' array size exceeds limit",
+                    "/dialects"));
+            }
             for (uint32_t i = 0; i < dcount; ++i) {
                 if (!buf_.arr_try_get_str(*dialects_ofs, i).has_value()) {
                     return Result<AstModule>::failure(make_error(
@@ -244,11 +255,18 @@ public:
         const uint32_t root_count = view_.arr_size(*roots_ofs);
         for (uint32_t i = 0; i < root_count; ++i) {
             const std::string root_path = append_json_pointer_index("/roots", i);
+            if (node_count_ >= opts_.limits.max_nodes) {
+                diags_.push_back(make_error(
+                    ErrorCode::NodeLimitExceeded,
+                    "AST node count exceeds limit " + std::to_string(opts_.limits.max_nodes),
+                    root_path));
+                break;
+            }
             const auto root_node_ofs = buf_.arr_try_get_obj(*roots_ofs, i);
             if (!root_node_ofs.has_value()) {
                 diags_.push_back(make_error(
                     ErrorCode::WireDecodeError, "Root entry must be a node object", root_path));
-                continue;
+                break;
             }
             const NodeId root_id = decode_node(*root_node_ofs, 1, root_path);
             if (root_id != kInvalidNode) {
@@ -311,6 +329,7 @@ private:
         nb.span(SourceSpan{0, 0, path});
 
         // Decode optional "attrs" object.
+        uint32_t attr_count = 0;
         const Type attrs_type = buf_.get_type_noexcept(node_ofs, kKeyAttrs);
         if (attrs_type != Type::Invalid) {
             const std::string attrs_path = append_json_pointer(path, "attrs");
@@ -326,10 +345,25 @@ private:
                     for (auto it = buf_.begin(*attrs_ofs); it != buf_.end(*attrs_ofs); ++it) {
                         const std::string_view key = it->key;
                         const std::string attr_path = append_json_pointer(attrs_path, key);
+                        if (key == "ui") {
+                            diags_.push_back(make_error(
+                                ErrorCode::WireDecodeError,
+                                "Reserved 'ui' metadata must be placed at node top-level, not inside 'attrs'",
+                                attr_path));
+                            continue;
+                        }
+                        if (attr_count >= std::numeric_limits<uint16_t>::max()) {
+                            diags_.push_back(make_error(
+                                ErrorCode::WireDecodeError,
+                                "Node attribute count exceeds maximum (65535)",
+                                attr_path));
+                            break;
+                        }
                         auto val_opt = decode_obj_field(
                             *attrs_ofs, HashedKey(key), it->value_type, attr_path, 1);
                         if (val_opt.has_value()) {
                             nb.attr(key, std::move(*val_opt));
+                            ++attr_count;
                         }
                     }
                 }
@@ -343,6 +377,11 @@ private:
             if (ui_type != Type::Object) {
                 diags_.push_back(make_error(
                     ErrorCode::WireDecodeError, "'ui' must be an object", ui_path));
+            } else if (attr_count >= std::numeric_limits<uint16_t>::max()) {
+                diags_.push_back(make_error(
+                    ErrorCode::WireDecodeError,
+                    "Node attribute count exceeds maximum (65535)",
+                    ui_path));
             } else {
                 const auto ui_ofs = buf_.try_get_obj(node_ofs, kKeyUi);
                 if (!ui_ofs.has_value()) {
@@ -352,6 +391,7 @@ private:
                     auto ui_val = decode_map(*ui_ofs, ui_path, 1);
                     if (ui_val.has_value()) {
                         nb.attr("ui", std::move(*ui_val));
+                        ++attr_count;
                     }
                 }
             }
@@ -468,9 +508,18 @@ private:
             }
         }
 
+        uint32_t added_children = 0;
         for (const auto& opt_id : slot_nodes) {
             if (opt_id.has_value()) {
+                if (added_children >= std::numeric_limits<uint16_t>::max()) {
+                    diags_.push_back(make_error(
+                        ErrorCode::WireDecodeError,
+                        "Node child count exceeds maximum (65535)",
+                        children_path));
+                    break;
+                }
                 nb.child(*opt_id);
+                ++added_children;
             }
         }
     }
@@ -480,17 +529,33 @@ private:
                                const std::string& children_path,
                                AstBuilder::NodeBuilder& nb) {
         const uint32_t count = view_.arr_size(arr_ofs);
+        uint32_t child_count = 0;
         for (uint32_t i = 0; i < count; ++i) {
             const std::string child_path = append_json_pointer_index(children_path, i);
+            if (child_count >= std::numeric_limits<uint16_t>::max()) {
+                diags_.push_back(make_error(
+                    ErrorCode::WireDecodeError,
+                    "Node child count exceeds maximum (65535)",
+                    child_path));
+                break;
+            }
+            if (node_count_ >= opts_.limits.max_nodes) {
+                diags_.push_back(make_error(
+                    ErrorCode::NodeLimitExceeded,
+                    "AST node count exceeds limit " + std::to_string(opts_.limits.max_nodes),
+                    child_path));
+                break;
+            }
             const auto child_ofs = buf_.arr_try_get_obj(arr_ofs, i);
             if (!child_ofs.has_value()) {
                 diags_.push_back(make_error(
                     ErrorCode::WireDecodeError, "Child element must be a node object", child_path));
-                continue;
+                break;
             }
             const NodeId child_id = decode_node(*child_ofs, depth + 1, child_path);
             if (child_id != kInvalidNode) {
                 nb.child(child_id);
+                ++child_count;
             }
         }
     }
@@ -674,9 +739,22 @@ private:
             return std::nullopt;
         }
         const uint32_t count = view_.arr_size(arr_ofs);
+        if (count > kMaxValueElements) {
+            diags_.push_back(make_error(
+                ErrorCode::WireDecodeError, "List element count exceeds limit", path));
+            return std::nullopt;
+        }
         ValueListEntries entries;
-        entries.reserve(count);
+        entries.reserve(std::min<uint32_t>(count, kInitialReserveCap));
         for (uint32_t i = 0; i < count; ++i) {
+            if (value_elements_ >= kMaxValueElements) {
+                diags_.push_back(make_error(
+                    ErrorCode::WireDecodeError,
+                    "Total decoded collection element budget exceeded",
+                    append_json_pointer_index(path, i)));
+                return std::nullopt;
+            }
+            ++value_elements_;
             auto elem = decode_arr_elem(
                 arr_ofs, i, append_json_pointer_index(path, i), value_depth);
             if (!elem.has_value()) {
@@ -698,8 +776,17 @@ private:
         ValueMapEntries entries;
         for (auto it = buf_.begin(obj_ofs); it != buf_.end(obj_ofs); ++it) {
             const std::string_view key = it->key;
+            const std::string entry_path = append_json_pointer(path, key);
+            if (value_elements_ >= kMaxValueElements) {
+                diags_.push_back(make_error(
+                    ErrorCode::WireDecodeError,
+                    "Total decoded collection element budget exceeded",
+                    entry_path));
+                return std::nullopt;
+            }
+            ++value_elements_;
             auto val = decode_obj_field(
-                obj_ofs, HashedKey(key), it->value_type, append_json_pointer(path, key), value_depth);
+                obj_ofs, HashedKey(key), it->value_type, entry_path, value_depth);
             if (!val.has_value()) {
                 return std::nullopt;
             }
@@ -715,6 +802,7 @@ private:
     AstBuilder builder_;
     std::vector<Diagnostic> diags_;
     uint32_t node_count_ = 0;
+    uint32_t value_elements_ = 0;
 };
 
 Result<void> encode_value_into_obj(Buffer& out,
@@ -858,7 +946,15 @@ Result<void> encode_node_recursive(const AstModule& mod,
                                    Buffer& out,
                                    size_t node_ofs,
                                    std::vector<uint8_t>& visiting,
+                                   uint32_t& encoded_nodes,
                                    uint32_t depth) {
+    if (encoded_nodes >= kMaxEncodeNodes) {
+        return Result<void>::failure(make_error(
+            ErrorCode::NodeLimitExceeded,
+            "Encode AST node count exceeds limit " + std::to_string(kMaxEncodeNodes)));
+    }
+    ++encoded_nodes;
+
     if (node_id >= mod.nodes.size()) {
         return Result<void>::failure(make_error(
             ErrorCode::InvalidNodeId, "NodeId " + std::to_string(node_id) + " is out of bounds"));
@@ -945,7 +1041,7 @@ Result<void> encode_node_recursive(const AstModule& mod,
                 const size_t child_ofs =
                     out.set_obj(children_ofs, HashedKey(op_def.children.slots[i].name));
                 auto r = encode_node_recursive(
-                    mod, schema, node_children[i], out, child_ofs, visiting, depth + 1);
+                    mod, schema, node_children[i], out, child_ofs, visiting, encoded_nodes, depth + 1);
                 if (!r.ok()) {
                     visiting[node_id] = 0;
                     return r;
@@ -956,7 +1052,7 @@ Result<void> encode_node_recursive(const AstModule& mod,
             for (NodeId child_id : node_children) {
                 const size_t child_ofs = out.arr_append_obj(children_ofs);
                 auto r = encode_node_recursive(
-                    mod, schema, child_id, out, child_ofs, visiting, depth + 1);
+                    mod, schema, child_id, out, child_ofs, visiting, encoded_nodes, depth + 1);
                 if (!r.ok()) {
                     visiting[node_id] = 0;
                     return r;
@@ -983,6 +1079,9 @@ Result<AstModule> decode_lite3(const lite3cpp::Buffer& buf,
     } catch (const std::exception& e) {
         return Result<AstModule>::failure(
             make_error(ErrorCode::WireDecodeError, std::string("Decode error: ") + e.what()));
+    } catch (...) {
+        return Result<AstModule>::failure(
+            make_error(ErrorCode::WireDecodeError, "Unknown error during Lite3 decode"));
     }
 }
 
@@ -1002,21 +1101,30 @@ Result<void> encode_lite3(const AstModule& mod, const Schema& schema, lite3cpp::
 
         const size_t roots_arr = out.set_arr(0, kKeyRoots);
         std::vector<uint8_t> visiting(mod.nodes.size(), 0);
+        uint32_t encoded_nodes = 0;
         for (NodeId root_id : mod.roots) {
             const size_t root_ofs = out.arr_append_obj(roots_arr);
-            auto r = encode_node_recursive(mod, schema, root_id, out, root_ofs, visiting, 1);
+            auto r = encode_node_recursive(
+                mod, schema, root_id, out, root_ofs, visiting, encoded_nodes, 1);
             if (!r.ok()) {
+                out.clear();
                 return r;
             }
         }
 
         return Result<void>::success();
     } catch (const lite3cpp::exception& e) {
+        out.clear();
         return Result<void>::failure(
             make_error(ErrorCode::WireDecodeError, std::string("Lite3 encode error: ") + e.what()));
     } catch (const std::exception& e) {
+        out.clear();
         return Result<void>::failure(
             make_error(ErrorCode::WireDecodeError, std::string("Encode error: ") + e.what()));
+    } catch (...) {
+        out.clear();
+        return Result<void>::failure(
+            make_error(ErrorCode::WireDecodeError, "Unknown error during Lite3 encode"));
     }
 }
 
@@ -1031,6 +1139,9 @@ Result<AstModule> decode_json(std::string_view json, const Schema& schema, Decod
     } catch (const std::exception& e) {
         return Result<AstModule>::failure(
             make_error(ErrorCode::WireDecodeError, std::string("JSON decode error: ") + e.what()));
+    } catch (...) {
+        return Result<AstModule>::failure(
+            make_error(ErrorCode::WireDecodeError, "Unknown error during JSON decode"));
     }
 }
 
@@ -1048,6 +1159,9 @@ Result<std::string> encode_json(const AstModule& mod, const Schema& schema) {
     } catch (const std::exception& e) {
         return Result<std::string>::failure(
             make_error(ErrorCode::WireDecodeError, std::string("JSON encode error: ") + e.what()));
+    } catch (...) {
+        return Result<std::string>::failure(
+            make_error(ErrorCode::WireDecodeError, "Unknown error during JSON encode"));
     }
 }
 
@@ -1111,6 +1225,7 @@ Result<void> export_schema_lite3(const Schema& schema, lite3cpp::Buffer& out) {
                 if (attr.default_value.has_value()) {
                     auto r = encode_value_into_obj(out, a_ofs, kKeyDefaultValue, *attr.default_value, 1);
                     if (!r.ok()) {
+                        out.clear();
                         return r;
                     }
                 }
@@ -1119,6 +1234,7 @@ Result<void> export_schema_lite3(const Schema& schema, lite3cpp::Buffer& out) {
                     for (const Value& av : attr.allowed_values) {
                         auto r = encode_value_into_arr(out, allowed_arr, av, 1);
                         if (!r.ok()) {
+                            out.clear();
                             return r;
                         }
                     }
@@ -1135,11 +1251,17 @@ Result<void> export_schema_lite3(const Schema& schema, lite3cpp::Buffer& out) {
 
         return Result<void>::success();
     } catch (const lite3cpp::exception& e) {
+        out.clear();
         return Result<void>::failure(make_error(
             ErrorCode::WireDecodeError, std::string("Schema export error: ") + e.what()));
     } catch (const std::exception& e) {
+        out.clear();
         return Result<void>::failure(make_error(
             ErrorCode::WireDecodeError, std::string("Schema export error: ") + e.what()));
+    } catch (...) {
+        out.clear();
+        return Result<void>::failure(
+            make_error(ErrorCode::WireDecodeError, "Unknown error during schema export"));
     }
 }
 
@@ -1157,6 +1279,9 @@ Result<std::string> export_schema_json(const Schema& schema) {
     } catch (const std::exception& e) {
         return Result<std::string>::failure(make_error(
             ErrorCode::WireDecodeError, std::string("Schema JSON export error: ") + e.what()));
+    } catch (...) {
+        return Result<std::string>::failure(
+            make_error(ErrorCode::WireDecodeError, "Unknown error during schema JSON export"));
     }
 }
 

@@ -636,4 +636,186 @@ TEST(export_schema_lite3_and_json) {
     ASSERT_EQ(*direct_buf.try_get_i64(0, lite3cpp::HashedKey("version")), 1);
 }
 
+TEST(corrupt_binary_and_forged_arr_size) {
+    auto schema = build_core_schema();
+
+    // 1. Empty buffer -> WireDecodeError
+    lite3cpp::Buffer empty_buf;
+    auto empty_res = decode_lite3(empty_buf, *schema);
+    ASSERT_FALSE(empty_res.ok());
+    ASSERT_EQ(empty_res.diagnostics()[0].code, ErrorCode::WireDecodeError);
+
+    // 2. Truncated 4-byte buffer -> WireDecodeError
+    const uint8_t tiny[4] = {0x01, 0x02, 0x03, 0x04};
+    lite3cpp::Buffer trunc_buf(tiny, sizeof(tiny));
+    auto trunc_res = decode_lite3(trunc_buf, *schema);
+    ASSERT_FALSE(trunc_res.ok());
+    ASSERT_EQ(trunc_res.diagnostics()[0].code, ErrorCode::WireDecodeError);
+
+    // 3. Array-rooted buffer (non-object root) -> WireDecodeError
+    lite3cpp::Buffer arr_root;
+    arr_root.init_array();
+    arr_root.arr_append_i64(0, 1);
+    auto arr_root_res = decode_lite3(arr_root, *schema);
+    ASSERT_FALSE(arr_root_res.ok());
+    ASSERT_EQ(arr_root_res.diagnostics()[0].code, ErrorCode::WireDecodeError);
+
+    // 4. Forged huge arr_size() header on "roots" -> fast WireDecodeError (no OOM/hang)
+    {
+        lite3cpp::Buffer buf;
+        buf.init_object();
+        buf.set_i64(0, lite3cpp::HashedKey("version"), 1);
+        const size_t roots_ofs = buf.set_arr(0, lite3cpp::HashedKey("roots"));
+        std::vector<uint8_t> raw(buf.data(), buf.data() + buf.size());
+        auto* packed = reinterpret_cast<lite3cpp::PackedNodeLayout*>(raw.data() + roots_ofs);
+        lite3cpp::MutableNodeView(packed).set_size(0x00FFFFFFu);
+        lite3cpp::Buffer forged(std::move(raw));
+
+        auto forged_res = decode_lite3(forged, *schema);
+        ASSERT_FALSE(forged_res.ok());
+        ASSERT_EQ(forged_res.diagnostics()[0].code, ErrorCode::WireDecodeError);
+    }
+
+    // 5. Forged huge arr_size() header on a list attribute -> fast WireDecodeError (no OOM/hang)
+    {
+        lite3cpp::Buffer buf;
+        buf.init_object();
+        buf.set_i64(0, lite3cpp::HashedKey("version"), 1);
+        const size_t roots_ofs = buf.set_arr(0, lite3cpp::HashedKey("roots"));
+        const size_t n0 = buf.arr_append_obj(roots_ofs);
+        buf.set_str(n0, lite3cpp::HashedKey("op"), "core.literal.list");
+        const size_t attrs_ofs = buf.set_obj(n0, lite3cpp::HashedKey("attrs"));
+        const size_t list_ofs = buf.set_arr(attrs_ofs, lite3cpp::HashedKey("value"));
+
+        std::vector<uint8_t> raw(buf.data(), buf.data() + buf.size());
+        auto* packed = reinterpret_cast<lite3cpp::PackedNodeLayout*>(raw.data() + list_ofs);
+        lite3cpp::MutableNodeView(packed).set_size(0x00FFFFFFu);
+        lite3cpp::Buffer forged(std::move(raw));
+
+        auto forged_res = decode_lite3(forged, *schema);
+        ASSERT_FALSE(forged_res.ok());
+        ASSERT_EQ(forged_res.diagnostics()[0].code, ErrorCode::WireDecodeError);
+    }
+}
+
+TEST(zero_copy_buffer_from_view_decode) {
+    auto schema = build_core_schema();
+    const OpId op_add = *schema->find_op("core.arith.add");
+    const OpId op_i64 = *schema->find_op("core.literal.i64");
+
+    AstBuilder b;
+    b.set_schema_fingerprint(schema->fingerprint());
+    const NodeId lhs = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(19)).build();
+    const NodeId rhs = b.node(op_i64, NodeCategory::Expr).attr("value", Value::from_i64(23)).build();
+    const NodeId root = b.node(op_add, NodeCategory::Expr).child(lhs).child(rhs).build();
+    b.add_root(root);
+    AstModule mod = b.build_mutable();
+
+    lite3cpp::Buffer encoded;
+    ASSERT_TRUE(encode_lite3(mod, *schema, encoded).ok());
+
+    lite3cpp::Buffer view_buf = lite3cpp::Buffer::from_view(encoded.data(), encoded.size());
+    ASSERT_TRUE(view_buf.is_view());
+
+    DecodeOptions opts;
+    opts.verify_fingerprint = true;
+    auto dec = decode_lite3(view_buf, *schema, opts);
+    ASSERT_TRUE(dec.ok());
+
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+    EvalFrame frame;
+    HostContext host;
+    ExecResult res = engine.eval(dec.value(), dec.value().roots[0], frame, host);
+    ASSERT_TRUE(res.ok());
+    ASSERT_EQ(res.value.as_i64(), 42);
+}
+
+TEST(reject_ui_inside_attrs) {
+    auto schema = build_core_schema();
+
+    const std::string bad_ui_json = R"({
+        "version": 1,
+        "roots": [
+            {
+                "op": "core.literal.i64",
+                "attrs": {
+                    "value": 123,
+                    "ui": {"x": 10, "y": 20}
+                }
+            }
+        ]
+    })";
+
+    auto res = decode_json(bad_ui_json, *schema);
+    ASSERT_FALSE(res.ok());
+    ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::WireDecodeError);
+    ASSERT_EQ(res.diagnostics()[0].span.path, "/roots/0/attrs/ui");
+}
+
+TEST(encode_lite3_error_paths_clear_output) {
+    auto schema = build_core_schema();
+    const OpId op_not = *schema->find_op("core.logic.not");
+    const OpId op_i64 = *schema->find_op("core.literal.i64");
+
+    // Helper to pre-populate `out` with non-empty data before each error check.
+    auto make_populated_buffer = []() {
+        lite3cpp::Buffer out;
+        out.init_object();
+        out.set_i64(0, lite3cpp::HashedKey("sentinel"), 12345);
+        return out;
+    };
+
+    // 1. Cycle detection -> ErrorCode::CycleDetected and out.size() == 0
+    {
+        AstModule cyclic;
+        Node n;
+        n.op = op_not;
+        n.category = NodeCategory::Expr;
+        n.child_offset = 0;
+        n.child_count = 1;
+        cyclic.nodes.push_back(n);
+        cyclic.children.push_back(0);  // self-cycle
+        cyclic.roots.push_back(0);
+
+        lite3cpp::Buffer out = make_populated_buffer();
+        ASSERT_GT(out.size(), static_cast<size_t>(0));
+        auto res = encode_lite3(cyclic, *schema, out);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::CycleDetected);
+        ASSERT_EQ(out.size(), static_cast<size_t>(0));
+    }
+
+    // 2. Invalid NodeId -> ErrorCode::InvalidNodeId and out.size() == 0
+    {
+        AstModule bad_id;
+        bad_id.roots.push_back(999);
+
+        lite3cpp::Buffer out = make_populated_buffer();
+        ASSERT_GT(out.size(), static_cast<size_t>(0));
+        auto res = encode_lite3(bad_id, *schema, out);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::InvalidNodeId);
+        ASSERT_EQ(out.size(), static_cast<size_t>(0));
+    }
+
+    // 3. Opaque handle attr rejection -> ErrorCode::WireDecodeError and out.size() == 0
+    {
+        AstBuilder b;
+        int dummy = 7;
+        const NodeId n0 = b.node(op_i64, NodeCategory::Expr)
+                              .attr("value", Value::from_opaque(kFirstCustomType, &dummy))
+                              .build();
+        b.add_root(n0);
+        AstModule opaque_mod = b.build_mutable();
+
+        lite3cpp::Buffer out = make_populated_buffer();
+        ASSERT_GT(out.size(), static_cast<size_t>(0));
+        auto res = encode_lite3(opaque_mod, *schema, out);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::WireDecodeError);
+        ASSERT_EQ(out.size(), static_cast<size_t>(0));
+    }
+}
+
 }  // namespace
