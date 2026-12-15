@@ -389,3 +389,171 @@ TEST(schema_validation_rejects_errors) {
         ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::ArityMismatch);
     }
 }
+
+TEST(schema_validation_rejects_empty_names) {
+    // Empty dialect name
+    {
+        SchemaRegistry reg;
+        reg.dialect("", 1);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+
+    // Empty custom type name
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.opaque_type("");
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+
+    // Empty op name
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("", NodeCategory::Expr).returns(kTypeInt64);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+
+    // Empty attr name
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .attr("", kTypeString, true)
+            .returns(kTypeVoid);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+
+    // Empty fixed child slot name
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .child("", NodeCategory::Expr, kTypeInt64)
+            .returns(kTypeInt64);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+}
+
+TEST(schema_validation_rejects_unregistered_types_and_attr_mismatches) {
+    constexpr TypeId kBogusType = 999;
+
+    // Unregistered return_type
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr).returns(kBogusType);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::TypeMismatch);
+    }
+
+    // Unregistered fixed child slot expected_type
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .child("x", NodeCategory::Expr, kBogusType)
+            .returns(kTypeInt64);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::TypeMismatch);
+    }
+
+    // Unregistered variadic_type
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .variadic_children(0, 4, NodeCategory::Expr, kBogusType)
+            .returns(kTypeInt64);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::TypeMismatch);
+    }
+
+    // Unregistered attr expected_type
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .attr("a", kBogusType, false)
+            .returns(kTypeInt64);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::TypeMismatch);
+    }
+
+    // Mismatched attr default_value type
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .attr("count", kTypeInt64, false, Value::from_string("not_an_int"))
+            .returns(kTypeVoid);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::AttrTypeMismatch);
+    }
+
+    // Mismatched attr allowed_values entry type
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .attr("mode", kTypeString, true, std::nullopt,
+                  {Value::from_string("fast"), Value::from_i64(42)})
+            .returns(kTypeVoid);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::AttrTypeMismatch);
+    }
+
+    // default_value not a member of allowed_values
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .attr("mode", kTypeString, false, Value::from_string("turbo"),
+                  {Value::from_string("fast"), Value::from_string("safe")})
+            .returns(kTypeVoid);
+        auto res = reg.freeze();
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.diagnostics().size(), size_t{1});
+        ASSERT_EQ(res.diagnostics()[0].code, ErrorCode::EnumConstraintViolation);
+    }
+
+    // Valid: null default_value and kTypeAny attr with mixed allowed_values containing default
+    {
+        SchemaRegistry reg;
+        auto d = reg.dialect("d", 1);
+        d.op("d.op", NodeCategory::Expr)
+            .attr("opt", kTypeInt64, false, Value::null())
+            .attr("any_enum", kTypeAny, false, Value::from_i64(1),
+                  {Value::from_i64(1), Value::from_string("two")})
+            .returns(kTypeVoid);
+        auto res = reg.freeze();
+        ASSERT_TRUE(res.ok());
+    }
+}

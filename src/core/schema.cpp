@@ -468,12 +468,20 @@ DialectBuilder SchemaRegistry::dialect(std::string name, uint32_t version) {
 Result<std::shared_ptr<const Schema>> SchemaRegistry::freeze() const {
     std::vector<Diagnostic> diags;
 
-    // 1. Validate dialect names are unique
+    // 1. Validate dialect names are non-empty and unique
     {
         std::unordered_set<std::string_view> seen_dialects;
         seen_dialects.reserve(dialects_.size());
         for (const auto& d : dialects_) {
-            if (!seen_dialects.insert(d.name).second) {
+            if (d.name.empty()) {
+                diags.push_back(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::DomainValidationFailed,
+                    "Dialect name must not be empty",
+                    kInvalidNode,
+                    {},
+                });
+            } else if (!seen_dialects.insert(d.name).second) {
                 diags.push_back(Diagnostic{
                     Severity::Error,
                     ErrorCode::DuplicateDefinition,
@@ -485,7 +493,7 @@ Result<std::shared_ptr<const Schema>> SchemaRegistry::freeze() const {
         }
     }
 
-    // 2. Validate custom type count and uniqueness (including vs built-ins)
+    // 2. Validate custom type count, non-empty names, and uniqueness (including vs built-ins)
     if (next_custom_type_id_ > 0x10000u) {
         diags.push_back(Diagnostic{
             Severity::Error,
@@ -499,7 +507,15 @@ Result<std::shared_ptr<const Schema>> SchemaRegistry::freeze() const {
         std::unordered_set<std::string_view> seen_types;
         seen_types.reserve(custom_types_.size());
         for (const auto& t : custom_types_) {
-            if (is_builtin_type_name(t.name)) {
+            if (t.name.empty()) {
+                diags.push_back(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::DomainValidationFailed,
+                    "Custom type name must not be empty",
+                    kInvalidNode,
+                    {},
+                });
+            } else if (is_builtin_type_name(t.name)) {
                 diags.push_back(Diagnostic{
                     Severity::Error,
                     ErrorCode::DuplicateDefinition,
@@ -530,12 +546,20 @@ Result<std::shared_ptr<const Schema>> SchemaRegistry::freeze() const {
         });
     }
 
-    // 4. Validate ops: unique names, unique attrs, valid child specs
+    // 4. Validate ops: non-empty unique names, valid TypeIds, attrs, and child specs
     {
         std::unordered_set<std::string_view> seen_ops;
         seen_ops.reserve(ops_.size());
         for (const auto& op : ops_) {
-            if (!seen_ops.insert(op.name).second) {
+            if (op.name.empty()) {
+                diags.push_back(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::DomainValidationFailed,
+                    "Op name must not be empty",
+                    kInvalidNode,
+                    {},
+                });
+            } else if (!seen_ops.insert(op.name).second) {
                 diags.push_back(Diagnostic{
                     Severity::Error,
                     ErrorCode::DuplicateDefinition,
@@ -545,11 +569,29 @@ Result<std::shared_ptr<const Schema>> SchemaRegistry::freeze() const {
                 });
             }
 
-            // Unique attr names within op
+            if (resolve_type_name(op.return_type, custom_types_).empty()) {
+                diags.push_back(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::TypeMismatch,
+                    "Unregistered return TypeId in op: " + op.name,
+                    kInvalidNode,
+                    {},
+                });
+            }
+
+            // Attr validation: non-empty unique names, registered TypeId, value/type consistency
             std::unordered_set<std::string_view> seen_attrs;
             seen_attrs.reserve(op.attrs.size());
             for (const auto& attr : op.attrs) {
-                if (!seen_attrs.insert(attr.name).second) {
+                if (attr.name.empty()) {
+                    diags.push_back(Diagnostic{
+                        Severity::Error,
+                        ErrorCode::DomainValidationFailed,
+                        "Attr name must not be empty in op: " + op.name,
+                        kInvalidNode,
+                        {},
+                    });
+                } else if (!seen_attrs.insert(attr.name).second) {
                     diags.push_back(Diagnostic{
                         Severity::Error,
                         ErrorCode::DuplicateDefinition,
@@ -557,6 +599,55 @@ Result<std::shared_ptr<const Schema>> SchemaRegistry::freeze() const {
                         kInvalidNode,
                         {},
                     });
+                }
+
+                if (resolve_type_name(attr.expected_type, custom_types_).empty()) {
+                    diags.push_back(Diagnostic{
+                        Severity::Error,
+                        ErrorCode::TypeMismatch,
+                        "Unregistered expected TypeId for attr '" + attr.name + "' in op: " + op.name,
+                        kInvalidNode,
+                        {},
+                    });
+                }
+
+                if (attr.expected_type != kTypeAny) {
+                    if (attr.default_value.has_value() && !attr.default_value->is_null() &&
+                        attr.default_value->type_id() != attr.expected_type) {
+                        diags.push_back(Diagnostic{
+                            Severity::Error,
+                            ErrorCode::AttrTypeMismatch,
+                            "Default value type mismatch for attr '" + attr.name + "' in op: " + op.name,
+                            kInvalidNode,
+                            {},
+                        });
+                    }
+                    for (const auto& allowed : attr.allowed_values) {
+                        if (!allowed.is_null() && allowed.type_id() != attr.expected_type) {
+                            diags.push_back(Diagnostic{
+                                Severity::Error,
+                                ErrorCode::AttrTypeMismatch,
+                                "Allowed value type mismatch for attr '" + attr.name + "' in op: " + op.name,
+                                kInvalidNode,
+                                {},
+                            });
+                        }
+                    }
+                }
+
+                if (attr.default_value.has_value() && !attr.allowed_values.empty()) {
+                    const bool in_allowed = std::find(attr.allowed_values.begin(),
+                                                      attr.allowed_values.end(),
+                                                      *attr.default_value) != attr.allowed_values.end();
+                    if (!in_allowed) {
+                        diags.push_back(Diagnostic{
+                            Severity::Error,
+                            ErrorCode::EnumConstraintViolation,
+                            "Default value is not in allowed_values for attr '" + attr.name + "' in op: " + op.name,
+                            kInvalidNode,
+                            {},
+                        });
+                    }
                 }
             }
 
@@ -566,11 +657,28 @@ Result<std::shared_ptr<const Schema>> SchemaRegistry::freeze() const {
                 seen_slots.reserve(op.children.slots.size());
                 bool saw_optional = false;
                 for (const auto& slot : op.children.slots) {
-                    if (!seen_slots.insert(slot.name).second) {
+                    if (slot.name.empty()) {
+                        diags.push_back(Diagnostic{
+                            Severity::Error,
+                            ErrorCode::DomainValidationFailed,
+                            "Child slot name must not be empty in op: " + op.name,
+                            kInvalidNode,
+                            {},
+                        });
+                    } else if (!seen_slots.insert(slot.name).second) {
                         diags.push_back(Diagnostic{
                             Severity::Error,
                             ErrorCode::DuplicateDefinition,
                             "Duplicate child slot name '" + slot.name + "' in op: " + op.name,
+                            kInvalidNode,
+                            {},
+                        });
+                    }
+                    if (resolve_type_name(slot.expected_type, custom_types_).empty()) {
+                        diags.push_back(Diagnostic{
+                            Severity::Error,
+                            ErrorCode::TypeMismatch,
+                            "Unregistered expected TypeId for child slot '" + slot.name + "' in op: " + op.name,
                             kInvalidNode,
                             {},
                         });
@@ -593,6 +701,15 @@ Result<std::shared_ptr<const Schema>> SchemaRegistry::freeze() const {
                         Severity::Error,
                         ErrorCode::ArityMismatch,
                         "Variadic min_count exceeds max_count in op: " + op.name,
+                        kInvalidNode,
+                        {},
+                    });
+                }
+                if (resolve_type_name(op.children.variadic_type, custom_types_).empty()) {
+                    diags.push_back(Diagnostic{
+                        Severity::Error,
+                        ErrorCode::TypeMismatch,
+                        "Unregistered variadic TypeId in op: " + op.name,
                         kInvalidNode,
                         {},
                     });
