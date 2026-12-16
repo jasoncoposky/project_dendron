@@ -29,6 +29,7 @@ target_compile_options(dendron_core PRIVATE
 
 add_library(dendron_dialects STATIC
     src/dialects/std_dialects.cpp
+    src/dialects/bytecode.cpp
 )
 
 target_link_libraries(dendron_dialects PUBLIC dendron_core)
@@ -73,6 +74,7 @@ endfunction()
 dendron_add_dialect_test(test_passes tests/test_passes.cpp)
 dendron_add_dialect_test(test_engine tests/test_engine.cpp)
 dendron_add_dialect_test(test_zero_alloc tests/test_zero_alloc.cpp)
+dendron_add_dialect_test(test_bytecode tests/test_bytecode.cpp)
 
 set(LITE3CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../lib/lite3-cpp" CACHE PATH "Path to lite3-cpp")
 add_subdirectory(${LITE3CPP_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lite3-cpp EXCLUDE_FROM_ALL)

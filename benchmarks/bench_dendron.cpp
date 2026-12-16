@@ -1,4 +1,5 @@
 #include "dendron/ast.hpp"
+#include "dendron/bytecode.hpp"
 #include "dendron/codec_lite3.hpp"
 #include "dendron/dialects.hpp"
 #include "dendron/engine.hpp"
@@ -232,6 +233,42 @@ void bench_pep_policy() {
     std::printf("[bench_pep_policy]       %7.1f ns/eval  (%6.2f M evals/s)  allocs=%llu  ok=%llu\n",
                 ns, 1000.0 / ns, static_cast<unsigned long long>(allocs),
                 static_cast<unsigned long long>(allowed_cnt));
+
+    // BytecodeVM side-by-side
+    auto prog_res = compile_bytecode(mod, mod->roots[0], *schema, engine);
+    if (!prog_res.ok()) std::abort();
+    const BytecodeProgram& prog = *prog_res.value();
+
+    for (int i = 0; i < 10000; ++i) {
+        frame.reset();
+        pep_host.allowed = false;
+        auto res = BytecodeVM::run(prog, frame, host);
+        do_not_optimize(res);
+    }
+
+    g_alloc_count.store(0, std::memory_order_relaxed);
+    g_count_allocs.store(true, std::memory_order_relaxed);
+    t0 = Clock::now();
+    uint64_t vm_allowed_cnt = 0;
+    for (int i = 0; i < kIters; ++i) {
+        frame.reset();
+        pep_host.allowed = false;
+        auto res = BytecodeVM::run(prog, frame, host);
+        vm_allowed_cnt += (res.ok() && pep_host.allowed) ? 1u : 0u;
+    }
+    t1 = Clock::now();
+    g_count_allocs.store(false, std::memory_order_relaxed);
+    const uint64_t vm_allocs = g_alloc_count.load(std::memory_order_relaxed);
+    if (vm_allocs != 0) {
+        std::fprintf(stderr, "FATAL: bench_pep_policy_vm allocated %llu times!\n",
+                     static_cast<unsigned long long>(vm_allocs));
+        std::abort();
+    }
+
+    const double vm_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+    std::printf("[bench_pep_policy_vm]    %7.1f ns/eval  (%6.2f M evals/s)  allocs=%llu  ok=%llu\n",
+                vm_ns, 1000.0 / vm_ns, static_cast<unsigned long long>(vm_allocs),
+                static_cast<unsigned long long>(vm_allowed_cnt));
 }
 
 void bench_genquery_rows() {
@@ -306,6 +343,26 @@ void bench_genquery_rows() {
     const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(total_rows);
     std::printf("[bench_genquery_rows]    %7.1f ns/row   (%6.2f M rows/s)   matched=%llu\n",
                 ns, 1000.0 / ns, static_cast<unsigned long long>(matched));
+
+    // BytecodeVM side-by-side
+    auto prog_res = compile_bytecode(mod, mod->roots[0], *schema, engine);
+    if (!prog_res.ok()) std::abort();
+    const BytecodeProgram& prog = *prog_res.value();
+
+    t0 = Clock::now();
+    uint64_t vm_matched = 0;
+    for (int r = 0; r < kRounds; ++r) {
+        for (const auto& row : rows) {
+            host.set(kHostSlot, &row);
+            auto res = BytecodeVM::run(prog, frame, host);
+            vm_matched += (res.ok() && res.value.as_bool()) ? 1u : 0u;
+        }
+    }
+    t1 = Clock::now();
+
+    const double vm_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(total_rows);
+    std::printf("[bench_genquery_rows_vm] %7.1f ns/row   (%6.2f M rows/s)   matched=%llu\n",
+                vm_ns, 1000.0 / vm_ns, static_cast<unsigned long long>(vm_matched));
 }
 
 void bench_arith_loop() {
@@ -354,6 +411,24 @@ void bench_arith_loop() {
     const double ns_per_elem = ns_per_loop / 64.0;
     std::printf("[bench_arith_loop_64]    %7.1f ns/loop  (%5.1f ns/elem)     acc=%lld\n",
                 ns_per_loop, ns_per_elem, static_cast<long long>(acc));
+
+    // BytecodeVM side-by-side
+    auto prog_res = compile_bytecode(mod, mod->roots[0], *schema, engine);
+    if (!prog_res.ok()) std::abort();
+    const BytecodeProgram& prog = *prog_res.value();
+
+    t0 = Clock::now();
+    int64_t vm_acc = 0;
+    for (int i = 0; i < kIters; ++i) {
+        frame.reset();
+        auto res = BytecodeVM::run(prog, frame, host);
+        vm_acc += res.value.as_i64();
+    }
+    t1 = Clock::now();
+    const double vm_ns_per_loop = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+    const double vm_ns_per_elem = vm_ns_per_loop / 64.0;
+    std::printf("[bench_arith_loop_64_vm] %7.1f ns/loop  (%5.1f ns/elem)     acc=%lld\n",
+                vm_ns_per_loop, vm_ns_per_elem, static_cast<long long>(vm_acc));
 }
 
 void bench_codec_and_validate() {
