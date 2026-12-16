@@ -47,9 +47,7 @@ struct Registrar {
 
 #define ASSERT_EQ(a, b)                                                               \
     do {                                                                              \
-        const auto& _a = (a);                                                         \
-        const auto& _b = (b);                                                         \
-        if (!(_a == _b)) {                                                            \
+        if (!((a) == (b))) {                                                          \
             std::fprintf(stderr, "FAIL %s:%d: ASSERT_EQ(%s, %s)\n", __FILE__,         \
                          __LINE__, #a, #b);                                           \
             ++_dendron_failures;                                                      \
@@ -59,9 +57,7 @@ struct Registrar {
 
 #define ASSERT_NE(a, b)                                                               \
     do {                                                                              \
-        const auto& _a = (a);                                                         \
-        const auto& _b = (b);                                                         \
-        if (_a == _b) {                                                               \
+        if ((a) == (b)) {                                                             \
             std::fprintf(stderr, "FAIL %s:%d: ASSERT_NE(%s, %s)\n", __FILE__,         \
                          __LINE__, #a, #b);                                           \
             ++_dendron_failures;                                                      \
@@ -71,9 +67,7 @@ struct Registrar {
 
 #define ASSERT_LT(a, b)                                                               \
     do {                                                                              \
-        const auto& _a = (a);                                                         \
-        const auto& _b = (b);                                                         \
-        if (!(_a < _b)) {                                                             \
+        if (!((a) < (b))) {                                                           \
             std::fprintf(stderr, "FAIL %s:%d: ASSERT_LT(%s, %s)\n", __FILE__,         \
                          __LINE__, #a, #b);                                           \
             ++_dendron_failures;                                                      \
@@ -83,9 +77,7 @@ struct Registrar {
 
 #define ASSERT_GT(a, b)                                                               \
     do {                                                                              \
-        const auto& _a = (a);                                                         \
-        const auto& _b = (b);                                                         \
-        if (!(_a > _b)) {                                                             \
+        if (!((a) > (b))) {                                                           \
             std::fprintf(stderr, "FAIL %s:%d: ASSERT_GT(%s, %s)\n", __FILE__,         \
                          __LINE__, #a, #b);                                           \
             ++_dendron_failures;                                                      \
