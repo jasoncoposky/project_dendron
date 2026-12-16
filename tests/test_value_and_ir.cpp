@@ -112,19 +112,19 @@ TEST(value_materialize_recursive) {
 
     const Value* s_val = mat.map_get("s");
     ASSERT_TRUE(s_val != nullptr);
-    ASSERT_TRUE(std::holds_alternative<std::string>(s_val->storage()));
+    ASSERT_TRUE(std::holds_alternative<OwnedString>(s_val->storage()));
     ASSERT_EQ(s_val->as_string_view(), "transient_string");
 
     const Value* b_val = mat.map_get("b");
     ASSERT_TRUE(b_val != nullptr);
-    ASSERT_TRUE(std::holds_alternative<std::vector<uint8_t>>(b_val->storage()));
+    ASSERT_TRUE(std::holds_alternative<OwnedBytes>(b_val->storage()));
     const std::array<uint8_t, 4> expected_bytes = {1, 2, 3, 4};
     ASSERT_EQ(b_val->as_bytes_view(), (BytesView{expected_bytes.data(), expected_bytes.size()}));
 
     const Value* l_val = mat.map_get("l");
     ASSERT_TRUE(l_val != nullptr);
     ASSERT_EQ(l_val->as_list()->size(), size_t{2});
-    ASSERT_TRUE(std::holds_alternative<std::string>((*l_val->as_list())[0].storage()));
+    ASSERT_TRUE(std::holds_alternative<OwnedString>((*l_val->as_list())[0].storage()));
     ASSERT_EQ((*l_val->as_list())[0].as_string_view(), "transient_string");
     ASSERT_EQ((*l_val->as_list())[1].as_i64(), 123);
 }

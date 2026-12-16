@@ -154,6 +154,10 @@ public:
         return NodeBuilder(*this, op, cat);
     }
 
+    void reserve(size_t est_nodes,
+                 size_t est_children,
+                 size_t est_attrs,
+                 size_t est_string_bytes);
     void add_root(NodeId id) { roots_.push_back(id); }
     void set_schema_fingerprint(uint64_t fp) noexcept { schema_fingerprint_ = fp; }
 

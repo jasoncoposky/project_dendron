@@ -305,35 +305,51 @@ double to_f64(const Value& v) noexcept {
 
 enum class CmpKind : uint8_t { Eq, Neq, Lt, Lte, Gt, Gte };
 
-bool compare_values(const Value& lhs, const Value& rhs, CmpKind kind) noexcept {
+template <CmpKind Kind>
+inline bool apply_ordered_cmp(auto a, auto b) noexcept {
+    if constexpr (Kind == CmpKind::Eq) return a == b;
+    else if constexpr (Kind == CmpKind::Neq) return a != b;
+    else if constexpr (Kind == CmpKind::Lt) return a < b;
+    else if constexpr (Kind == CmpKind::Lte) return a <= b;
+    else if constexpr (Kind == CmpKind::Gt) return a > b;
+    else return a >= b;
+}
+
+template <CmpKind Kind>
+inline bool compare_values_fast(const Value& lhs, const Value& rhs) noexcept {
     const TypeId ta = lhs.type_id();
     const TypeId tb = rhs.type_id();
 
-    const bool numeric_a = (ta == kTypeInt64 || ta == kTypeFloat64);
-    const bool numeric_b = (tb == kTypeInt64 || tb == kTypeFloat64);
-
-    if (numeric_a && numeric_b && (ta == kTypeFloat64 || tb == kTypeFloat64)) {
-        const double a = to_f64(lhs);
-        const double b = to_f64(rhs);
-        switch (kind) {
-            case CmpKind::Eq:  return a == b;
-            case CmpKind::Neq: return a != b;
-            case CmpKind::Lt:  return a < b;
-            case CmpKind::Lte: return a <= b;
-            case CmpKind::Gt:  return a > b;
-            case CmpKind::Gte: return a >= b;
+    if (ta == tb) [[likely]] {
+        if (ta == kTypeString) {
+            return apply_ordered_cmp<Kind>(lhs.as_string_view(), rhs.as_string_view());
         }
-        return false;
+        if (ta == kTypeInt64) {
+            return apply_ordered_cmp<Kind>(lhs.as_i64(), rhs.as_i64());
+        }
+        if (ta == kTypeFloat64) {
+            return apply_ordered_cmp<Kind>(lhs.as_f64(), rhs.as_f64());
+        }
+        if (ta == kTypeBool) {
+            return apply_ordered_cmp<Kind>(lhs.as_bool(), rhs.as_bool());
+        }
+    } else if ((ta == kTypeInt64 || ta == kTypeFloat64) &&
+               (tb == kTypeInt64 || tb == kTypeFloat64)) {
+        return apply_ordered_cmp<Kind>(to_f64(lhs), to_f64(rhs));
     }
 
     const int cmp = Value::compare(lhs, rhs);
+    return apply_ordered_cmp<Kind>(cmp, 0);
+}
+
+bool compare_values(const Value& lhs, const Value& rhs, CmpKind kind) noexcept {
     switch (kind) {
-        case CmpKind::Eq:  return cmp == 0;
-        case CmpKind::Neq: return cmp != 0;
-        case CmpKind::Lt:  return cmp < 0;
-        case CmpKind::Lte: return cmp <= 0;
-        case CmpKind::Gt:  return cmp > 0;
-        case CmpKind::Gte: return cmp >= 0;
+        case CmpKind::Eq:  return compare_values_fast<CmpKind::Eq>(lhs, rhs);
+        case CmpKind::Neq: return compare_values_fast<CmpKind::Neq>(lhs, rhs);
+        case CmpKind::Lt:  return compare_values_fast<CmpKind::Lt>(lhs, rhs);
+        case CmpKind::Lte: return compare_values_fast<CmpKind::Lte>(lhs, rhs);
+        case CmpKind::Gt:  return compare_values_fast<CmpKind::Gt>(lhs, rhs);
+        case CmpKind::Gte: return compare_values_fast<CmpKind::Gte>(lhs, rhs);
     }
     return false;
 }
@@ -347,8 +363,12 @@ Value handle_literal_null(ExecContext& /*ctx*/, NodeView /*node*/) {
 }
 
 Value handle_literal_value(ExecContext& ctx, NodeView node) {
+    const auto a = node.attrs();
+    if (a.size() == 1 && a[0].key_hash == kHashValue) [[likely]] {
+        return a[0].value;
+    }
     const AttrEntry* attr = node.find_attr_hashed(kHashValue, "value");
-    if (attr == nullptr) {
+    if (attr == nullptr) [[unlikely]] {
         ctx.set_error(ErrorCode::MissingRequiredAttr, node.id());
         return Value::null();
     }
@@ -429,10 +449,35 @@ Value handle_cmp_binary(ExecContext& ctx, NodeView node) {
     if (ctx.has_error()) {
         return Value::null();
     }
-    return Value::from_bool(compare_values(lhs, rhs, Kind));
+    return Value::from_bool(compare_values_fast<Kind>(lhs, rhs));
 }
 
 bool binary_search_exact(const ValueListEntries& entries, const Value& target) noexcept {
+    const TypeId tt = target.type_id();
+    if (tt == kTypeString) [[likely]] {
+        const std::string_view key = target.as_string_view();
+        const auto it = std::lower_bound(
+            entries.begin(), entries.end(), key,
+            [&target](const Value& elem, std::string_view k) {
+                if (elem.type_id() == kTypeString) [[likely]] {
+                    return elem.as_string_view() < k;
+                }
+                return Value::compare(elem, target) < 0;
+            });
+        return it != entries.end() && it->type_id() == kTypeString && it->as_string_view() == key;
+    }
+    if (tt == kTypeInt64) {
+        const int64_t key = target.as_i64();
+        const auto it = std::lower_bound(
+            entries.begin(), entries.end(), key,
+            [&target](const Value& elem, int64_t k) {
+                if (elem.type_id() == kTypeInt64) [[likely]] {
+                    return elem.as_i64() < k;
+                }
+                return Value::compare(elem, target) < 0;
+            });
+        return it != entries.end() && it->type_id() == kTypeInt64 && it->as_i64() == key;
+    }
     const auto it = std::lower_bound(
         entries.begin(), entries.end(), target,
         [](const Value& elem, const Value& key) {

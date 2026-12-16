@@ -710,7 +710,7 @@ TEST(eval_frame_overflow_slots_and_reset) {
     ASSERT_TRUE(cframe.slot(50).is_null());
 
     EvalFrame mat = frame.materialize();
-    ASSERT_TRUE(std::holds_alternative<std::string>(mat.slot(20).storage()));
+    ASSERT_TRUE(std::holds_alternative<OwnedString>(mat.slot(20).storage()));
     ASSERT_EQ(mat.slot(20).as_string_view(), "overflow");
 
     frame.reset();

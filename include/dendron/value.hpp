@@ -42,6 +42,8 @@ using ValueListEntries = std::vector<Value>;
 using ValueList = std::shared_ptr<const ValueListEntries>;
 using ValueMapEntries = std::vector<std::pair<std::string, Value>>;
 using ValueMap = std::shared_ptr<const ValueMapEntries>;
+using OwnedString = std::shared_ptr<const std::string>;
+using OwnedBytes = std::shared_ptr<const std::vector<uint8_t>>;
 
 class Value {
 public:
@@ -51,9 +53,9 @@ public:
         int64_t,
         double,
         std::string_view,
-        std::string,
+        OwnedString,
         BytesView,
-        std::vector<uint8_t>,
+        OwnedBytes,
         ValueList,
         ValueMap,
         OpaqueHandle>;
@@ -68,13 +70,15 @@ public:
         return Value(Storage(std::in_place_type<std::string_view>, v));
     }
     static Value from_string(std::string v) {
-        return Value(Storage(std::in_place_type<std::string>, std::move(v)));
+        return Value(Storage(std::in_place_type<OwnedString>,
+                             std::make_shared<const std::string>(std::move(v))));
     }
     static Value from_bytes_view(BytesView v) noexcept {
         return Value(Storage(std::in_place_type<BytesView>, v));
     }
     static Value from_bytes(std::vector<uint8_t> v) {
-        return Value(Storage(std::in_place_type<std::vector<uint8_t>>, std::move(v)));
+        return Value(Storage(std::in_place_type<OwnedBytes>,
+                             std::make_shared<const std::vector<uint8_t>>(std::move(v))));
     }
     static Value from_list(ValueListEntries entries);
     static Value from_list(ValueList list) noexcept {
@@ -88,16 +92,80 @@ public:
         return Value(Storage(std::in_place_type<OpaqueHandle>, OpaqueHandle{type_id, ptr}));
     }
 
-    TypeId type_id() const noexcept;
-    bool is_null() const noexcept { return std::holds_alternative<std::monostate>(storage_); }
-    bool as_bool() const noexcept;
-    int64_t as_i64() const noexcept;
-    double as_f64() const noexcept;
-    std::string_view as_string_view() const noexcept;
-    BytesView as_bytes_view() const noexcept;
-    const ValueList& as_list() const noexcept;
-    const ValueMap& as_map() const noexcept;
-    OpaqueHandle as_opaque() const noexcept;
+    inline TypeId type_id() const noexcept {
+        static constexpr TypeId kIndexToType[10] = {
+            kTypeVoid,    // 0: monostate
+            kTypeBool,    // 1: bool
+            kTypeInt64,   // 2: int64_t
+            kTypeFloat64, // 3: double
+            kTypeString,  // 4: string_view
+            kTypeString,  // 5: string
+            kTypeBytes,   // 6: BytesView
+            kTypeBytes,   // 7: vector<uint8_t>
+            kTypeList,    // 8: ValueList
+            kTypeMap,     // 9: ValueMap
+        };
+        const size_t idx = storage_.index();
+        if (idx < 10) [[likely]] {
+            return kIndexToType[idx];
+        }
+        if (const auto* h = std::get_if<OpaqueHandle>(&storage_)) {
+            return h->type_id;
+        }
+        return kTypeVoid;
+    }
+
+    bool is_null() const noexcept { return storage_.index() == 0; }
+
+    inline bool as_bool() const noexcept {
+        if (const auto* v = std::get_if<bool>(&storage_)) return *v;
+        return false;
+    }
+
+    inline int64_t as_i64() const noexcept {
+        if (const auto* v = std::get_if<int64_t>(&storage_)) return *v;
+        return 0;
+    }
+
+    inline double as_f64() const noexcept {
+        if (const auto* v = std::get_if<double>(&storage_)) return *v;
+        return 0.0;
+    }
+
+    inline std::string_view as_string_view() const noexcept {
+        if (const auto* sv = std::get_if<std::string_view>(&storage_)) [[likely]] return *sv;
+        if (const auto* s = std::get_if<OwnedString>(&storage_)) {
+            return *s ? std::string_view(**s) : std::string_view{};
+        }
+        return {};
+    }
+
+    inline BytesView as_bytes_view() const noexcept {
+        if (const auto* bv = std::get_if<BytesView>(&storage_)) [[likely]] return *bv;
+        if (const auto* v = std::get_if<OwnedBytes>(&storage_)) {
+            if (*v && !(*v)->empty()) {
+                return BytesView{(*v)->data(), (*v)->size()};
+            }
+        }
+        return {};
+    }
+
+    inline const ValueList& as_list() const noexcept {
+        if (const auto* l = std::get_if<ValueList>(&storage_)) [[likely]] return *l;
+        static const ValueList kEmptyList{};
+        return kEmptyList;
+    }
+
+    inline const ValueMap& as_map() const noexcept {
+        if (const auto* m = std::get_if<ValueMap>(&storage_)) [[likely]] return *m;
+        static const ValueMap kEmptyMap{};
+        return kEmptyMap;
+    }
+
+    inline OpaqueHandle as_opaque() const noexcept {
+        if (const auto* h = std::get_if<OpaqueHandle>(&storage_)) return *h;
+        return {};
+    }
 
     const Value* map_get(std::string_view key) const noexcept;
 
@@ -113,5 +181,7 @@ private:
 
     Storage storage_{};
 };
+
+static_assert(sizeof(Value) == 24, "Value must remain compact (24 bytes)");
 
 }  // namespace dendron

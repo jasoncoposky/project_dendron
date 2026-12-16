@@ -19,15 +19,43 @@ public:
 
     EvalFrame() = default;
 
-    Value& slot(uint16_t idx);
-    const Value& slot(uint16_t idx) const noexcept;
+    inline Value& slot(uint16_t idx) {
+        if (idx < kInlineSlots) [[likely]] {
+            const uint16_t next = static_cast<uint16_t>(idx + 1);
+            if (next > max_inline_used_) {
+                max_inline_used_ = next;
+            }
+            return inline_slots_[idx];
+        }
+        return overflow_slot_mut(idx);
+    }
 
-    void reset() noexcept;
+    inline const Value& slot(uint16_t idx) const noexcept {
+        if (idx < kInlineSlots) [[likely]] {
+            return inline_slots_[idx];
+        }
+        return overflow_slot_const(idx);
+    }
+
+    inline void reset() noexcept {
+        for (uint16_t i = 0; i < max_inline_used_; ++i) {
+            inline_slots_[i] = Value::null();
+        }
+        max_inline_used_ = 0;
+        if (!overflow_slots_.empty()) [[unlikely]] {
+            overflow_slots_.clear();
+        }
+    }
+
     EvalFrame materialize() const;
 
 private:
+    Value& overflow_slot_mut(uint16_t idx);
+    const Value& overflow_slot_const(uint16_t idx) const noexcept;
+
     std::array<Value, kInlineSlots> inline_slots_{};
     std::vector<Value> overflow_slots_;
+    uint16_t max_inline_used_ = 0;
 };
 
 class HostContext {
@@ -110,17 +138,82 @@ public:
                 EvalFrame& frame,
                 HostContext& host,
                 ExecLimits limits,
-                const AsyncScheduler* scheduler) noexcept
-        : engine_(engine),
-          mod_(mod),
-          mod_shared_(mod_shared),
-          frame_(frame),
-          host_(host),
-          limits_(limits),
-          scheduler_(scheduler) {}
+                const AsyncScheduler* scheduler) noexcept;
 
-    Value eval_expr(NodeId id) noexcept;
-    ExecSignal exec_stmt(NodeId id) noexcept;
+    inline Value eval_expr(NodeId id) noexcept {
+        if (error_ != ErrorCode::Ok) [[unlikely]] {
+            return Value::null();
+        }
+        if (id >= node_count_) [[unlikely]] {
+            set_error(ErrorCode::InvalidNodeId, id);
+            return Value::null();
+        }
+        if (steps_ >= limits_.max_steps) [[unlikely]] {
+            set_error(ErrorCode::ExecStepLimitExceeded, id);
+            return Value::null();
+        }
+        ++steps_;
+
+        if (depth_ >= limits_.max_depth) [[unlikely]] {
+            set_error(ErrorCode::DepthLimitExceeded, id);
+            return Value::null();
+        }
+
+        const OpId op = nodes_[id].op;
+        if (op >= expr_handler_count_) [[unlikely]] {
+            set_error(ErrorCode::MissingHandler, id);
+            return Value::null();
+        }
+        const ExprHandler fn = expr_handlers_[op];
+        if (fn == nullptr) [[unlikely]] {
+            set_error(ErrorCode::MissingHandler, id);
+            return Value::null();
+        }
+
+        ++depth_;
+        Value result = fn(*this, NodeView(&mod_, id));
+        --depth_;
+        return result;
+    }
+
+    inline ExecSignal exec_stmt(NodeId id) noexcept {
+        if (error_ != ErrorCode::Ok) [[unlikely]] {
+            return ExecSignal::Error;
+        }
+        if (id >= node_count_) [[unlikely]] {
+            set_error(ErrorCode::InvalidNodeId, id);
+            return ExecSignal::Error;
+        }
+        if (steps_ >= limits_.max_steps) [[unlikely]] {
+            set_error(ErrorCode::ExecStepLimitExceeded, id);
+            return ExecSignal::Error;
+        }
+        ++steps_;
+
+        if (depth_ >= limits_.max_depth) [[unlikely]] {
+            set_error(ErrorCode::DepthLimitExceeded, id);
+            return ExecSignal::Error;
+        }
+
+        const OpId op = nodes_[id].op;
+        if (op >= stmt_handler_count_) [[unlikely]] {
+            set_error(ErrorCode::MissingHandler, id);
+            return ExecSignal::Error;
+        }
+        const StmtHandler fn = stmt_handlers_[op];
+        if (fn == nullptr) [[unlikely]] {
+            set_error(ErrorCode::MissingHandler, id);
+            return ExecSignal::Error;
+        }
+
+        ++depth_;
+        const ExecSignal sig = fn(*this, NodeView(&mod_, id));
+        --depth_;
+        if (error_ != ErrorCode::Ok) [[unlikely]] {
+            return ExecSignal::Error;
+        }
+        return sig;
+    }
 
     EvalFrame& frame() noexcept { return frame_; }
     HostContext& host() noexcept { return host_; }
@@ -147,8 +240,13 @@ public:
     uint32_t steps_executed() const noexcept { return steps_; }
 
 private:
-    const ExecutionEngine& engine_;
     const AstModule& mod_;
+    const Node* nodes_ = nullptr;
+    size_t node_count_ = 0;
+    const ExprHandler* expr_handlers_ = nullptr;
+    size_t expr_handler_count_ = 0;
+    const StmtHandler* stmt_handlers_ = nullptr;
+    size_t stmt_handler_count_ = 0;
     const std::shared_ptr<const AstModule>* mod_shared_ = nullptr;
     EvalFrame& frame_;
     HostContext& host_;
@@ -224,6 +322,27 @@ private:
 
     std::vector<ExprHandler> expr_handlers_;
     std::vector<StmtHandler> stmt_handlers_;
+    friend class ExecContext;
 };
+
+inline ExecContext::ExecContext(const ExecutionEngine& engine,
+                                const AstModule& mod,
+                                const std::shared_ptr<const AstModule>* mod_shared,
+                                EvalFrame& frame,
+                                HostContext& host,
+                                ExecLimits limits,
+                                const AsyncScheduler* scheduler) noexcept
+    : mod_(mod),
+      nodes_(mod.nodes.data()),
+      node_count_(mod.nodes.size()),
+      expr_handlers_(engine.expr_handlers_.data()),
+      expr_handler_count_(engine.expr_handlers_.size()),
+      stmt_handlers_(engine.stmt_handlers_.data()),
+      stmt_handler_count_(engine.stmt_handlers_.size()),
+      mod_shared_(mod_shared),
+      frame_(frame),
+      host_(host),
+      limits_(limits),
+      scheduler_(scheduler) {}
 
 }  // namespace dendron

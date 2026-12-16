@@ -13,11 +13,11 @@ AstBuilder::NodeBuilder& AstBuilder::NodeBuilder::attr(std::string_view key, Val
 
     const auto& storage = val.storage();
     if (std::holds_alternative<std::string_view>(storage) ||
-        std::holds_alternative<std::string>(storage)) {
+        std::holds_alternative<OwnedString>(storage)) {
         pa.patch_kind = ValuePatchKind::StringPool;
         pa.value_slice = owner_.intern_string(val.as_string_view());
     } else if (std::holds_alternative<BytesView>(storage) ||
-               std::holds_alternative<std::vector<uint8_t>>(storage)) {
+               std::holds_alternative<OwnedBytes>(storage)) {
         pa.patch_kind = ValuePatchKind::BytePool;
         pa.value_slice = owner_.intern_bytes(val.as_bytes_view());
     } else if (std::holds_alternative<ValueList>(storage) ||
@@ -43,6 +43,16 @@ AstBuilder::NodeBuilder& AstBuilder::NodeBuilder::span(SourceSpan s) {
 
 NodeId AstBuilder::NodeBuilder::build() {
     return owner_.commit_node(op_, category_, children_, attrs_, span_);
+}
+
+void AstBuilder::reserve(size_t est_nodes,
+                         size_t est_children,
+                         size_t est_attrs,
+                         size_t est_string_bytes) {
+    nodes_.reserve(est_nodes);
+    children_.reserve(est_children);
+    pending_attrs_.reserve(est_attrs);
+    string_pool_.reserve(est_string_bytes);
 }
 
 AstBuilder::PoolSlice AstBuilder::intern_string(std::string_view s) {

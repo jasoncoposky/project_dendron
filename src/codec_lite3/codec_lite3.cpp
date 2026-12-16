@@ -3,6 +3,8 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -92,26 +94,56 @@ std::optional<uint64_t> parse_fingerprint_hex(std::string_view sv) noexcept {
     return val;
 }
 
-std::string append_json_pointer(const std::string& base, std::string_view token) {
-    std::string out;
-    out.reserve(base.size() + 1 + token.size());
-    out.append(base);
-    out.push_back('/');
-    for (char c : token) {
-        if (c == '~') {
-            out.append("~0");
-        } else if (c == '/') {
-            out.append("~1");
+class PathTokenScope {
+public:
+    PathTokenScope(std::string& buf, std::string_view token)
+        : buf_(buf), saved_len_(buf.size()) {
+        buf_.push_back('/');
+        if (token.find_first_of("~/") == std::string_view::npos) {
+            buf_.append(token);
         } else {
-            out.push_back(c);
+            for (char c : token) {
+                if (c == '~') {
+                    buf_.append("~0", 2);
+                } else if (c == '/') {
+                    buf_.append("~1", 2);
+                } else {
+                    buf_.push_back(c);
+                }
+            }
         }
     }
-    return out;
-}
 
-std::string append_json_pointer_index(const std::string& base, uint32_t index) {
-    return base + "/" + std::to_string(index);
-}
+    ~PathTokenScope() { buf_.resize(saved_len_); }
+
+    PathTokenScope(const PathTokenScope&) = delete;
+    PathTokenScope& operator=(const PathTokenScope&) = delete;
+
+private:
+    std::string& buf_;
+    size_t saved_len_;
+};
+
+class PathIndexScope {
+public:
+    PathIndexScope(std::string& buf, uint32_t index)
+        : buf_(buf), saved_len_(buf.size()) {
+        char tmp[12];
+        tmp[0] = '/';
+        auto [ptr, ec] = std::to_chars(tmp + 1, tmp + sizeof(tmp), index);
+        (void)ec;
+        buf_.append(tmp, static_cast<size_t>(ptr - tmp));
+    }
+
+    ~PathIndexScope() { buf_.resize(saved_len_); }
+
+    PathIndexScope(const PathIndexScope&) = delete;
+    PathIndexScope& operator=(const PathIndexScope&) = delete;
+
+private:
+    std::string& buf_;
+    size_t saved_len_;
+};
 
 std::string_view category_to_string(NodeCategory cat) noexcept {
     return cat == NodeCategory::Expr ? "expr" : "stmt";
@@ -130,7 +162,9 @@ Diagnostic make_error(ErrorCode code, std::string message, std::string path = {}
 class Lite3Decoder {
 public:
     Lite3Decoder(const Buffer& buf, const Schema& schema, const DecodeOptions& opts)
-        : buf_(buf), view_(buf.view()), schema_(schema), opts_(opts) {}
+        : buf_(buf), view_(buf.view()), schema_(schema), opts_(opts) {
+        path_buf_.reserve(256);
+    }
 
     Result<AstModule> decode() {
         if (buf_.size() < lite3cpp::config::node_size) {
@@ -235,10 +269,12 @@ public:
             }
             for (uint32_t i = 0; i < dcount; ++i) {
                 if (!buf_.arr_try_get_str(*dialects_ofs, i).has_value()) {
+                    PathTokenScope dialects_scope(path_buf_, "dialects");
+                    PathIndexScope idx_scope(path_buf_, i);
                     return Result<AstModule>::failure(make_error(
                         ErrorCode::WireDecodeError,
                         "Dialect entry must be a string",
-                        append_json_pointer_index("/dialects", i)));
+                        path_buf_));
                 }
             }
         }
@@ -252,25 +288,34 @@ public:
                 "/roots"));
         }
 
+        const size_t est_nodes = std::min<size_t>(buf_.size() / 96 + 4, opts_.limits.max_nodes);
+        const size_t est_children = est_nodes;
+        const size_t est_attrs = est_nodes * 2;
+        const size_t est_string_bytes = std::min<size_t>(buf_.size() / 4, 65536);
+        builder_.reserve(est_nodes, est_children, est_attrs, est_string_bytes);
+
         const uint32_t root_count = view_.arr_size(*roots_ofs);
-        for (uint32_t i = 0; i < root_count; ++i) {
-            const std::string root_path = append_json_pointer_index("/roots", i);
-            if (node_count_ >= opts_.limits.max_nodes) {
-                diags_.push_back(make_error(
-                    ErrorCode::NodeLimitExceeded,
-                    "AST node count exceeds limit " + std::to_string(opts_.limits.max_nodes),
-                    root_path));
-                break;
-            }
-            const auto root_node_ofs = buf_.arr_try_get_obj(*roots_ofs, i);
-            if (!root_node_ofs.has_value()) {
-                diags_.push_back(make_error(
-                    ErrorCode::WireDecodeError, "Root entry must be a node object", root_path));
-                break;
-            }
-            const NodeId root_id = decode_node(*root_node_ofs, 1, root_path);
-            if (root_id != kInvalidNode) {
-                builder_.add_root(root_id);
+        {
+            PathTokenScope roots_scope(path_buf_, "roots");
+            for (uint32_t i = 0; i < root_count; ++i) {
+                PathIndexScope root_idx_scope(path_buf_, i);
+                if (node_count_ >= opts_.limits.max_nodes) {
+                    diags_.push_back(make_error(
+                        ErrorCode::NodeLimitExceeded,
+                        "AST node count exceeds limit " + std::to_string(opts_.limits.max_nodes),
+                        path_buf_));
+                    break;
+                }
+                const auto root_node_ofs = buf_.arr_try_get_obj(*roots_ofs, i);
+                if (!root_node_ofs.has_value()) {
+                    diags_.push_back(make_error(
+                        ErrorCode::WireDecodeError, "Root entry must be a node object", path_buf_));
+                    break;
+                }
+                const NodeId root_id = decode_node(*root_node_ofs, 1);
+                if (root_id != kInvalidNode) {
+                    builder_.add_root(root_id);
+                }
             }
         }
 
@@ -290,77 +335,80 @@ public:
     }
 
 private:
-    NodeId decode_node(size_t node_ofs, uint32_t depth, const std::string& path) {
+    NodeId decode_node(size_t node_ofs, uint32_t depth) {
         if (depth > opts_.limits.max_depth) {
             diags_.push_back(make_error(
                 ErrorCode::DepthLimitExceeded,
                 "AST depth " + std::to_string(depth) + " exceeds limit " +
                     std::to_string(opts_.limits.max_depth),
-                path));
+                path_buf_));
             return kInvalidNode;
         }
         if (node_count_ >= opts_.limits.max_nodes) {
             diags_.push_back(make_error(
                 ErrorCode::NodeLimitExceeded,
                 "AST node count exceeds limit " + std::to_string(opts_.limits.max_nodes),
-                path));
+                path_buf_));
             return kInvalidNode;
         }
         ++node_count_;
 
         const auto op_name = buf_.try_get_str(node_ofs, kKeyOp);
         if (!op_name.has_value()) {
+            PathTokenScope op_scope(path_buf_, "op");
             diags_.push_back(make_error(
                 ErrorCode::WireDecodeError,
                 "Node missing required string field 'op'",
-                append_json_pointer(path, "op")));
+                path_buf_));
             return kInvalidNode;
         }
 
         const auto op_id_opt = schema_.find_op(*op_name);
         if (!op_id_opt.has_value()) {
             diags_.push_back(make_error(
-                ErrorCode::UnknownOp, "Unknown op '" + std::string(*op_name) + "'", path));
+                ErrorCode::UnknownOp, "Unknown op '" + std::string(*op_name) + "'", path_buf_));
             return kInvalidNode;
         }
 
         const OpDef& op_def = schema_.op_def(*op_id_opt);
         auto nb = builder_.node(op_def.id, op_def.category);
-        nb.span(SourceSpan{0, 0, path});
+        if (opts_.record_spans) {
+            nb.span(SourceSpan{0, 0, path_buf_});
+        }
 
         // Decode optional "attrs" object.
         uint32_t attr_count = 0;
         const Type attrs_type = buf_.get_type_noexcept(node_ofs, kKeyAttrs);
         if (attrs_type != Type::Invalid) {
-            const std::string attrs_path = append_json_pointer(path, "attrs");
+            PathTokenScope attrs_scope(path_buf_, "attrs");
             if (attrs_type != Type::Object) {
                 diags_.push_back(make_error(
-                    ErrorCode::WireDecodeError, "'attrs' must be an object", attrs_path));
+                    ErrorCode::WireDecodeError, "'attrs' must be an object", path_buf_));
             } else {
                 const auto attrs_ofs = buf_.try_get_obj(node_ofs, kKeyAttrs);
                 if (!attrs_ofs.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to access 'attrs' object", attrs_path));
+                        ErrorCode::WireDecodeError, "Failed to access 'attrs' object", path_buf_));
                 } else {
-                    for (auto it = buf_.begin(*attrs_ofs); it != buf_.end(*attrs_ofs); ++it) {
+                    for (auto it = view_.begin(*attrs_ofs); it != view_.end(*attrs_ofs); ++it) {
                         const std::string_view key = it->key;
-                        const std::string attr_path = append_json_pointer(attrs_path, key);
+                        PathTokenScope attr_scope(path_buf_, key);
                         if (key == "ui") {
                             diags_.push_back(make_error(
                                 ErrorCode::WireDecodeError,
                                 "Reserved 'ui' metadata must be placed at node top-level, not inside 'attrs'",
-                                attr_path));
+                                path_buf_));
                             continue;
                         }
                         if (attr_count >= std::numeric_limits<uint16_t>::max()) {
                             diags_.push_back(make_error(
                                 ErrorCode::WireDecodeError,
                                 "Node attribute count exceeds maximum (65535)",
-                                attr_path));
+                                path_buf_));
                             break;
                         }
                         auto val_opt = decode_obj_field(
-                            *attrs_ofs, HashedKey(key), it->value_type, attr_path, 1);
+                            *attrs_ofs, HashedKey(key), it->value_type, 1);
                         if (val_opt.has_value()) {
                             nb.attr(key, std::move(*val_opt));
                             ++attr_count;
@@ -373,22 +421,22 @@ private:
         // Decode optional "ui" object -> stored as reserved "ui" (kTypeMap) attr.
         const Type ui_type = buf_.get_type_noexcept(node_ofs, kKeyUi);
         if (ui_type != Type::Invalid) {
-            const std::string ui_path = append_json_pointer(path, "ui");
+            PathTokenScope ui_scope(path_buf_, "ui");
             if (ui_type != Type::Object) {
                 diags_.push_back(make_error(
-                    ErrorCode::WireDecodeError, "'ui' must be an object", ui_path));
+                    ErrorCode::WireDecodeError, "'ui' must be an object", path_buf_));
             } else if (attr_count >= std::numeric_limits<uint16_t>::max()) {
                 diags_.push_back(make_error(
                     ErrorCode::WireDecodeError,
                     "Node attribute count exceeds maximum (65535)",
-                    ui_path));
+                    path_buf_));
             } else {
                 const auto ui_ofs = buf_.try_get_obj(node_ofs, kKeyUi);
                 if (!ui_ofs.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to access 'ui' object", ui_path));
+                        ErrorCode::WireDecodeError, "Failed to access 'ui' object", path_buf_));
                 } else {
-                    auto ui_val = decode_map(*ui_ofs, ui_path, 1);
+                    auto ui_val = decode_map(*ui_ofs, 1);
                     if (ui_val.has_value()) {
                         nb.attr("ui", std::move(*ui_val));
                         ++attr_count;
@@ -400,47 +448,46 @@ private:
         // Decode optional "children".
         const Type children_type = buf_.get_type_noexcept(node_ofs, kKeyChildren);
         if (children_type != Type::Invalid) {
-            const std::string children_path = append_json_pointer(path, "children");
+            PathTokenScope children_scope(path_buf_, "children");
             if (op_def.children.mode == ChildSpec::Mode::Fixed) {
                 if (children_type == Type::Object) {
                     const auto children_ofs = buf_.try_get_obj(node_ofs, kKeyChildren);
                     if (!children_ofs.has_value()) {
                         diags_.push_back(make_error(ErrorCode::WireDecodeError,
                                                     "Failed to access 'children' object",
-                                                    children_path));
+                                                    path_buf_));
                     } else {
-                        decode_fixed_named_children(
-                            *children_ofs, op_def, depth, children_path, nb);
+                        decode_fixed_named_children(*children_ofs, op_def, depth, nb);
                     }
                 } else if (children_type == Type::Array) {
                     const auto children_ofs = buf_.try_get_arr(node_ofs, kKeyChildren);
                     if (!children_ofs.has_value()) {
                         diags_.push_back(make_error(ErrorCode::WireDecodeError,
                                                     "Failed to access 'children' array",
-                                                    children_path));
+                                                    path_buf_));
                     } else {
-                        decode_array_children(*children_ofs, depth, children_path, nb);
+                        decode_array_children(*children_ofs, depth, nb);
                     }
                 } else {
                     diags_.push_back(make_error(
                         ErrorCode::WireDecodeError,
                         "'children' for fixed op must be an object or array",
-                        children_path));
+                        path_buf_));
                 }
             } else {
                 if (children_type != Type::Array) {
                     diags_.push_back(make_error(
                         ErrorCode::WireDecodeError,
                         "'children' for variadic op must be an array",
-                        children_path));
+                        path_buf_));
                 } else {
                     const auto children_ofs = buf_.try_get_arr(node_ofs, kKeyChildren);
                     if (!children_ofs.has_value()) {
                         diags_.push_back(make_error(ErrorCode::WireDecodeError,
                                                     "Failed to access 'children' array",
-                                                    children_path));
+                                                    path_buf_));
                     } else {
-                        decode_array_children(*children_ofs, depth, children_path, nb);
+                        decode_array_children(*children_ofs, depth, nb);
                     }
                 }
             }
@@ -452,37 +499,52 @@ private:
     void decode_fixed_named_children(size_t children_ofs,
                                      const OpDef& op_def,
                                      uint32_t depth,
-                                     const std::string& children_path,
                                      AstBuilder::NodeBuilder& nb) {
-        std::vector<std::optional<NodeId>> slot_nodes(op_def.children.slots.size());
-        std::vector<bool> slot_present(op_def.children.slots.size(), false);
+        const size_t slot_count = op_def.children.slots.size();
+        constexpr size_t kInlineSlots = 8;
+        std::array<NodeId, kInlineSlots> inline_nodes{};
+        std::array<uint8_t, kInlineSlots> inline_present{};
+        std::vector<NodeId> heap_nodes;
+        std::vector<uint8_t> heap_present;
+        NodeId* slot_nodes = nullptr;
+        uint8_t* slot_present = nullptr;
+        if (slot_count <= kInlineSlots) {
+            inline_nodes.fill(kInvalidNode);
+            slot_nodes = inline_nodes.data();
+            slot_present = inline_present.data();
+        } else {
+            heap_nodes.assign(slot_count, kInvalidNode);
+            heap_present.assign(slot_count, 0);
+            slot_nodes = heap_nodes.data();
+            slot_present = heap_present.data();
+        }
 
-        for (auto it = buf_.begin(children_ofs); it != buf_.end(children_ofs); ++it) {
+        for (auto it = view_.begin(children_ofs); it != view_.end(children_ofs); ++it) {
             const std::string_view slot_name = it->key;
-            const std::string slot_path = append_json_pointer(children_path, slot_name);
+            PathTokenScope slot_scope(path_buf_, slot_name);
             const auto slot_idx = op_def.find_slot_index(slot_name);
             if (!slot_idx.has_value()) {
                 diags_.push_back(make_error(ErrorCode::WireDecodeError,
                                             "Unknown child slot '" + std::string(slot_name) +
                                                 "' on op '" + op_def.name + "'",
-                                            slot_path));
+                                            path_buf_));
                 continue;
             }
             if (it->value_type != Type::Object) {
                 diags_.push_back(make_error(ErrorCode::WireDecodeError,
                                             "Child slot '" + std::string(slot_name) +
                                                 "' must be a node object",
-                                            slot_path));
+                                            path_buf_));
                 continue;
             }
             const auto child_ofs = buf_.try_get_obj(children_ofs, HashedKey(slot_name));
             if (!child_ofs.has_value()) {
                 diags_.push_back(make_error(
-                    ErrorCode::WireDecodeError, "Failed to access child node object", slot_path));
+                    ErrorCode::WireDecodeError, "Failed to access child node object", path_buf_));
                 continue;
             }
-            slot_present[*slot_idx] = true;
-            const NodeId child_id = decode_node(*child_ofs, depth + 1, slot_path);
+            slot_present[*slot_idx] = 1;
+            const NodeId child_id = decode_node(*child_ofs, depth + 1);
             if (child_id != kInvalidNode) {
                 slot_nodes[*slot_idx] = child_id;
             }
@@ -491,7 +553,7 @@ private:
         // Reject gaps where an earlier slot is omitted while a later slot is provided.
         bool seen_missing = false;
         size_t first_missing_idx = 0;
-        for (size_t i = 0; i < slot_present.size(); ++i) {
+        for (size_t i = 0; i < slot_count; ++i) {
             if (!slot_present[i]) {
                 if (!seen_missing) {
                     seen_missing = true;
@@ -503,22 +565,22 @@ private:
                     "Gap in named children on op '" + op_def.name + "': slot '" +
                         op_def.children.slots[i].name + "' provided while earlier slot '" +
                         op_def.children.slots[first_missing_idx].name + "' is omitted",
-                    children_path));
+                    path_buf_));
                 break;
             }
         }
 
         uint32_t added_children = 0;
-        for (const auto& opt_id : slot_nodes) {
-            if (opt_id.has_value()) {
+        for (size_t i = 0; i < slot_count; ++i) {
+            if (slot_nodes[i] != kInvalidNode) {
                 if (added_children >= std::numeric_limits<uint16_t>::max()) {
                     diags_.push_back(make_error(
                         ErrorCode::WireDecodeError,
                         "Node child count exceeds maximum (65535)",
-                        children_path));
+                        path_buf_));
                     break;
                 }
-                nb.child(*opt_id);
+                nb.child(slot_nodes[i]);
                 ++added_children;
             }
         }
@@ -526,33 +588,32 @@ private:
 
     void decode_array_children(size_t arr_ofs,
                                uint32_t depth,
-                               const std::string& children_path,
                                AstBuilder::NodeBuilder& nb) {
         const uint32_t count = view_.arr_size(arr_ofs);
         uint32_t child_count = 0;
         for (uint32_t i = 0; i < count; ++i) {
-            const std::string child_path = append_json_pointer_index(children_path, i);
+            PathIndexScope child_scope(path_buf_, i);
             if (child_count >= std::numeric_limits<uint16_t>::max()) {
                 diags_.push_back(make_error(
                     ErrorCode::WireDecodeError,
                     "Node child count exceeds maximum (65535)",
-                    child_path));
+                    path_buf_));
                 break;
             }
             if (node_count_ >= opts_.limits.max_nodes) {
                 diags_.push_back(make_error(
                     ErrorCode::NodeLimitExceeded,
                     "AST node count exceeds limit " + std::to_string(opts_.limits.max_nodes),
-                    child_path));
+                    path_buf_));
                 break;
             }
             const auto child_ofs = buf_.arr_try_get_obj(arr_ofs, i);
             if (!child_ofs.has_value()) {
                 diags_.push_back(make_error(
-                    ErrorCode::WireDecodeError, "Child element must be a node object", child_path));
+                    ErrorCode::WireDecodeError, "Child element must be a node object", path_buf_));
                 break;
             }
-            const NodeId child_id = decode_node(*child_ofs, depth + 1, child_path);
+            const NodeId child_id = decode_node(*child_ofs, depth + 1);
             if (child_id != kInvalidNode) {
                 nb.child(child_id);
                 ++child_count;
@@ -563,11 +624,10 @@ private:
     std::optional<Value> decode_obj_field(size_t obj_ofs,
                                           const HashedKey& key,
                                           Type type,
-                                          const std::string& path,
                                           uint32_t value_depth) {
         if (value_depth > opts_.limits.max_depth) {
             diags_.push_back(make_error(
-                ErrorCode::DepthLimitExceeded, "Value nesting depth limit exceeded", path));
+                ErrorCode::DepthLimitExceeded, "Value nesting depth limit exceeded", path_buf_));
             return std::nullopt;
         }
 
@@ -578,7 +638,7 @@ private:
                 const auto v = buf_.try_get_bool(obj_ofs, key);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read bool value", path));
+                        ErrorCode::WireDecodeError, "Failed to read bool value", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_bool(*v);
@@ -587,7 +647,7 @@ private:
                 const auto v = buf_.try_get_i64(obj_ofs, key);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read int64 value", path));
+                        ErrorCode::WireDecodeError, "Failed to read int64 value", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_i64(*v);
@@ -596,7 +656,7 @@ private:
                 const auto v = buf_.try_get_f64(obj_ofs, key);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read float64 value", path));
+                        ErrorCode::WireDecodeError, "Failed to read float64 value", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_f64(*v);
@@ -605,7 +665,7 @@ private:
                 const auto v = buf_.try_get_str(obj_ofs, key);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read string value", path));
+                        ErrorCode::WireDecodeError, "Failed to read string value", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_string_view(*v);
@@ -614,7 +674,7 @@ private:
                 const auto v = buf_.try_get_bytes(obj_ofs, key);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read bytes value", path));
+                        ErrorCode::WireDecodeError, "Failed to read bytes value", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_bytes_view(
@@ -624,34 +684,33 @@ private:
                 const auto arr_ofs = buf_.try_get_arr(obj_ofs, key);
                 if (!arr_ofs.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read array value", path));
+                        ErrorCode::WireDecodeError, "Failed to read array value", path_buf_));
                     return std::nullopt;
                 }
-                return decode_list(*arr_ofs, path, value_depth + 1);
+                return decode_list(*arr_ofs, value_depth + 1);
             }
             case Type::Object: {
                 const auto sub_ofs = buf_.try_get_obj(obj_ofs, key);
                 if (!sub_ofs.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read object value", path));
+                        ErrorCode::WireDecodeError, "Failed to read object value", path_buf_));
                     return std::nullopt;
                 }
-                return decode_map(*sub_ofs, path, value_depth + 1);
+                return decode_map(*sub_ofs, value_depth + 1);
             }
             default:
                 diags_.push_back(make_error(
-                    ErrorCode::WireDecodeError, "Unsupported Lite3 value type", path));
+                    ErrorCode::WireDecodeError, "Unsupported Lite3 value type", path_buf_));
                 return std::nullopt;
         }
     }
 
     std::optional<Value> decode_arr_elem(size_t arr_ofs,
                                          uint32_t index,
-                                         const std::string& path,
                                          uint32_t value_depth) {
         if (value_depth > opts_.limits.max_depth) {
             diags_.push_back(make_error(
-                ErrorCode::DepthLimitExceeded, "Value nesting depth limit exceeded", path));
+                ErrorCode::DepthLimitExceeded, "Value nesting depth limit exceeded", path_buf_));
             return std::nullopt;
         }
 
@@ -663,7 +722,7 @@ private:
                 const auto v = buf_.arr_try_get_bool(arr_ofs, index);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read array bool element", path));
+                        ErrorCode::WireDecodeError, "Failed to read array bool element", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_bool(*v);
@@ -672,7 +731,7 @@ private:
                 const auto v = buf_.arr_try_get_i64(arr_ofs, index);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read array int64 element", path));
+                        ErrorCode::WireDecodeError, "Failed to read array int64 element", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_i64(*v);
@@ -681,7 +740,7 @@ private:
                 const auto v = buf_.arr_try_get_f64(arr_ofs, index);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read array float64 element", path));
+                        ErrorCode::WireDecodeError, "Failed to read array float64 element", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_f64(*v);
@@ -690,7 +749,7 @@ private:
                 const auto v = buf_.arr_try_get_str(arr_ofs, index);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read array string element", path));
+                        ErrorCode::WireDecodeError, "Failed to read array string element", path_buf_));
                     return std::nullopt;
                 }
                 return Value::from_string(std::string(*v));
@@ -699,7 +758,7 @@ private:
                 const auto v = buf_.arr_try_get_bytes(arr_ofs, index);
                 if (!v.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read array bytes element", path));
+                        ErrorCode::WireDecodeError, "Failed to read array bytes element", path_buf_));
                     return std::nullopt;
                 }
                 const auto* ptr = reinterpret_cast<const uint8_t*>(v->data());
@@ -709,54 +768,52 @@ private:
                 const auto sub_ofs = buf_.arr_try_get_arr(arr_ofs, index);
                 if (!sub_ofs.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read nested array element", path));
+                        ErrorCode::WireDecodeError, "Failed to read nested array element", path_buf_));
                     return std::nullopt;
                 }
-                return decode_list(*sub_ofs, path, value_depth + 1);
+                return decode_list(*sub_ofs, value_depth + 1);
             }
             case Type::Object: {
                 const auto sub_ofs = buf_.arr_try_get_obj(arr_ofs, index);
                 if (!sub_ofs.has_value()) {
                     diags_.push_back(make_error(
-                        ErrorCode::WireDecodeError, "Failed to read nested object element", path));
+                        ErrorCode::WireDecodeError, "Failed to read nested object element", path_buf_));
                     return std::nullopt;
                 }
-                return decode_map(*sub_ofs, path, value_depth + 1);
+                return decode_map(*sub_ofs, value_depth + 1);
             }
             default:
                 diags_.push_back(make_error(
-                    ErrorCode::WireDecodeError, "Unsupported Lite3 array element type", path));
+                    ErrorCode::WireDecodeError, "Unsupported Lite3 array element type", path_buf_));
                 return std::nullopt;
         }
     }
 
-    std::optional<Value> decode_list(size_t arr_ofs,
-                                     const std::string& path,
-                                     uint32_t value_depth) {
+    std::optional<Value> decode_list(size_t arr_ofs, uint32_t value_depth) {
         if (value_depth > opts_.limits.max_depth) {
             diags_.push_back(make_error(
-                ErrorCode::DepthLimitExceeded, "Value nesting depth limit exceeded", path));
+                ErrorCode::DepthLimitExceeded, "Value nesting depth limit exceeded", path_buf_));
             return std::nullopt;
         }
         const uint32_t count = view_.arr_size(arr_ofs);
         if (count > kMaxValueElements) {
             diags_.push_back(make_error(
-                ErrorCode::WireDecodeError, "List element count exceeds limit", path));
+                ErrorCode::WireDecodeError, "List element count exceeds limit", path_buf_));
             return std::nullopt;
         }
         ValueListEntries entries;
         entries.reserve(std::min<uint32_t>(count, kInitialReserveCap));
         for (uint32_t i = 0; i < count; ++i) {
+            PathIndexScope idx_scope(path_buf_, i);
             if (value_elements_ >= kMaxValueElements) {
                 diags_.push_back(make_error(
                     ErrorCode::WireDecodeError,
                     "Total decoded collection element budget exceeded",
-                    append_json_pointer_index(path, i)));
+                    path_buf_));
                 return std::nullopt;
             }
             ++value_elements_;
-            auto elem = decode_arr_elem(
-                arr_ofs, i, append_json_pointer_index(path, i), value_depth);
+            auto elem = decode_arr_elem(arr_ofs, i, value_depth);
             if (!elem.has_value()) {
                 return std::nullopt;
             }
@@ -765,28 +822,25 @@ private:
         return Value::from_list(std::move(entries));
     }
 
-    std::optional<Value> decode_map(size_t obj_ofs,
-                                    const std::string& path,
-                                    uint32_t value_depth) {
+    std::optional<Value> decode_map(size_t obj_ofs, uint32_t value_depth) {
         if (value_depth > opts_.limits.max_depth) {
             diags_.push_back(make_error(
-                ErrorCode::DepthLimitExceeded, "Value nesting depth limit exceeded", path));
+                ErrorCode::DepthLimitExceeded, "Value nesting depth limit exceeded", path_buf_));
             return std::nullopt;
         }
         ValueMapEntries entries;
-        for (auto it = buf_.begin(obj_ofs); it != buf_.end(obj_ofs); ++it) {
+        for (auto it = view_.begin(obj_ofs); it != view_.end(obj_ofs); ++it) {
             const std::string_view key = it->key;
-            const std::string entry_path = append_json_pointer(path, key);
+            PathTokenScope key_scope(path_buf_, key);
             if (value_elements_ >= kMaxValueElements) {
                 diags_.push_back(make_error(
                     ErrorCode::WireDecodeError,
                     "Total decoded collection element budget exceeded",
-                    entry_path));
+                    path_buf_));
                 return std::nullopt;
             }
             ++value_elements_;
-            auto val = decode_obj_field(
-                obj_ofs, HashedKey(key), it->value_type, entry_path, value_depth);
+            auto val = decode_obj_field(obj_ofs, HashedKey(key), it->value_type, value_depth);
             if (!val.has_value()) {
                 return std::nullopt;
             }
@@ -801,6 +855,7 @@ private:
     const DecodeOptions& opts_;
     AstBuilder builder_;
     std::vector<Diagnostic> diags_;
+    std::string path_buf_;
     uint32_t node_count_ = 0;
     uint32_t value_elements_ = 0;
 };

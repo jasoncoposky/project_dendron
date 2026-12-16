@@ -14,8 +14,8 @@ int canonical_rank(const Value& v) noexcept {
     if (std::holds_alternative<bool>(s)) return 1;
     if (std::holds_alternative<int64_t>(s)) return 2;
     if (std::holds_alternative<double>(s)) return 3;
-    if (std::holds_alternative<std::string_view>(s) || std::holds_alternative<std::string>(s)) return 4;
-    if (std::holds_alternative<BytesView>(s) || std::holds_alternative<std::vector<uint8_t>>(s)) return 5;
+    if (std::holds_alternative<std::string_view>(s) || std::holds_alternative<OwnedString>(s)) return 4;
+    if (std::holds_alternative<BytesView>(s) || std::holds_alternative<OwnedBytes>(s)) return 5;
     if (std::holds_alternative<ValueList>(s)) return 6;
     if (std::holds_alternative<ValueMap>(s)) return 7;
     return 8;  // OpaqueHandle
@@ -48,71 +48,6 @@ Value Value::from_map(ValueMapEntries entries) {
     return Value(Storage(
         std::in_place_type<ValueMap>,
         std::make_shared<const ValueMapEntries>(std::move(entries))));
-}
-
-TypeId Value::type_id() const noexcept {
-    if (std::holds_alternative<std::monostate>(storage_)) return kTypeVoid;
-    if (std::holds_alternative<bool>(storage_)) return kTypeBool;
-    if (std::holds_alternative<int64_t>(storage_)) return kTypeInt64;
-    if (std::holds_alternative<double>(storage_)) return kTypeFloat64;
-    if (std::holds_alternative<std::string_view>(storage_) ||
-        std::holds_alternative<std::string>(storage_)) {
-        return kTypeString;
-    }
-    if (std::holds_alternative<BytesView>(storage_) ||
-        std::holds_alternative<std::vector<uint8_t>>(storage_)) {
-        return kTypeBytes;
-    }
-    if (std::holds_alternative<ValueList>(storage_)) return kTypeList;
-    if (std::holds_alternative<ValueMap>(storage_)) return kTypeMap;
-    if (const auto* h = std::get_if<OpaqueHandle>(&storage_)) return h->type_id;
-    return kTypeVoid;
-}
-
-bool Value::as_bool() const noexcept {
-    if (const auto* v = std::get_if<bool>(&storage_)) return *v;
-    return false;
-}
-
-int64_t Value::as_i64() const noexcept {
-    if (const auto* v = std::get_if<int64_t>(&storage_)) return *v;
-    return 0;
-}
-
-double Value::as_f64() const noexcept {
-    if (const auto* v = std::get_if<double>(&storage_)) return *v;
-    return 0.0;
-}
-
-std::string_view Value::as_string_view() const noexcept {
-    if (const auto* sv = std::get_if<std::string_view>(&storage_)) return *sv;
-    if (const auto* s = std::get_if<std::string>(&storage_)) return std::string_view(*s);
-    return {};
-}
-
-BytesView Value::as_bytes_view() const noexcept {
-    if (const auto* bv = std::get_if<BytesView>(&storage_)) return *bv;
-    if (const auto* v = std::get_if<std::vector<uint8_t>>(&storage_)) {
-        return BytesView{v->empty() ? nullptr : v->data(), v->size()};
-    }
-    return {};
-}
-
-const ValueList& Value::as_list() const noexcept {
-    static const ValueList kEmptyList{};
-    if (const auto* l = std::get_if<ValueList>(&storage_)) return *l;
-    return kEmptyList;
-}
-
-const ValueMap& Value::as_map() const noexcept {
-    static const ValueMap kEmptyMap{};
-    if (const auto* m = std::get_if<ValueMap>(&storage_)) return *m;
-    return kEmptyMap;
-}
-
-OpaqueHandle Value::as_opaque() const noexcept {
-    if (const auto* h = std::get_if<OpaqueHandle>(&storage_)) return *h;
-    return {};
 }
 
 const Value* Value::map_get(std::string_view key) const noexcept {

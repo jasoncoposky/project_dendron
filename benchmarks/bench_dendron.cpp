@@ -1,0 +1,467 @@
+#include "dendron/ast.hpp"
+#include "dendron/codec_lite3.hpp"
+#include "dendron/dialects.hpp"
+#include "dendron/engine.hpp"
+#include "dendron/pass.hpp"
+#include "dendron/schema.hpp"
+#include "dendron/validator.hpp"
+
+#include "buffer.hpp"
+#include "json.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+std::atomic<bool> g_count_allocs{false};
+std::atomic<uint64_t> g_alloc_count{0};
+
+} // namespace
+
+void* operator new(std::size_t sz) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) {
+        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    void* p = std::malloc(sz == 0 ? 1 : sz);
+    if (!p) std::abort();
+    return p;
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+namespace {
+
+using namespace dendron;
+using Clock = std::chrono::steady_clock;
+
+template <typename T>
+inline void do_not_optimize(const T& val) {
+    asm volatile("" : : "r,m"(val) : "memory");
+}
+
+struct PepHost {
+    const lite3cpp::Buffer* req = nullptr;
+    const lite3cpp::Buffer* principal = nullptr;
+    bool allowed = false;
+};
+
+struct CandidateRow {
+    std::string coll;
+    std::string name;
+    std::string tier;
+    int64_t size = 0;
+};
+
+constexpr uint16_t kHostSlot = 0;
+constexpr uint32_t kHashKey = djb2_hash("key");
+constexpr uint32_t kHashName = djb2_hash("name");
+
+Value handle_pep_req_str(ExecContext& ctx, NodeView node) {
+    auto* host = ctx.host().get<PepHost>(kHostSlot);
+    if (!host || !host->req) return Value::null();
+    const AttrEntry* attr = node.find_attr_hashed(kHashKey, "key");
+    if (!attr) return Value::null();
+    const std::string_view key = attr->value.as_string_view();
+    const lite3cpp::HashedKey hk(key);
+    auto v = host->req->try_get_str(0, hk);
+    return v ? Value::from_string_view(*v) : Value::null();
+}
+
+Value handle_pep_principal_str(ExecContext& ctx, NodeView node) {
+    auto* host = ctx.host().get<PepHost>(kHostSlot);
+    if (!host || !host->principal) return Value::null();
+    const AttrEntry* attr = node.find_attr_hashed(kHashKey, "key");
+    if (!attr) return Value::null();
+    const std::string_view key = attr->value.as_string_view();
+    const lite3cpp::HashedKey hk(key);
+    auto v = host->principal->try_get_str(0, hk);
+    return v ? Value::from_string_view(*v) : Value::null();
+}
+
+ExecSignal handle_pep_allow(ExecContext& ctx, NodeView) {
+    if (auto* host = ctx.host().get<PepHost>(kHostSlot)) host->allowed = true;
+    return ExecSignal::Halt;
+}
+
+ExecSignal handle_pep_deny(ExecContext& ctx, NodeView) {
+    if (auto* host = ctx.host().get<PepHost>(kHostSlot)) host->allowed = false;
+    return ExecSignal::Halt;
+}
+
+bool sql_like_match(std::string_view text, std::string_view pat) noexcept {
+    size_t ti = 0, pi = 0, star_p = std::string_view::npos, star_t = 0;
+    while (ti < text.size()) {
+        if (pi < pat.size() && (pat[pi] == '_' || pat[pi] == text[ti])) {
+            ++ti; ++pi;
+        } else if (pi < pat.size() && pat[pi] == '%') {
+            star_p = pi++;
+            star_t = ti;
+        } else if (star_p != std::string_view::npos) {
+            pi = star_p + 1;
+            ti = ++star_t;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pat.size() && pat[pi] == '%') ++pi;
+    return pi == pat.size();
+}
+
+Value handle_gq_col(ExecContext& ctx, NodeView node) {
+    auto* row = ctx.host().get<const CandidateRow>(kHostSlot);
+    if (!row) return Value::null();
+    const AttrEntry* attr = node.find_attr_hashed(kHashName, "name");
+    if (!attr) return Value::null();
+    const std::string_view col = attr->value.as_string_view();
+    if (col == "coll") return Value::from_string_view(row->coll);
+    if (col == "name") return Value::from_string_view(row->name);
+    if (col == "tier") return Value::from_string_view(row->tier);
+    if (col == "size") return Value::from_i64(row->size);
+    return Value::null();
+}
+
+Value handle_gq_like(ExecContext& ctx, NodeView node) {
+    auto ch = node.children();
+    Value s = ctx.eval_expr(ch[0]);
+    if (ctx.has_error()) return Value::null();
+    Value p = ctx.eval_expr(ch[1]);
+    if (ctx.has_error()) return Value::null();
+    return Value::from_bool(sql_like_match(s.as_string_view(), p.as_string_view()));
+}
+
+void bench_pep_policy() {
+    SchemaRegistry reg;
+    register_all_core_dialects(reg);
+    auto d = reg.dialect("lithos.pep", 1);
+    d.op("lithos.pep.req_str", NodeCategory::Expr).attr("key", kTypeString, true).returns(kTypeString);
+    d.op("lithos.pep.principal_str", NodeCategory::Expr).attr("key", kTypeString, true).returns(kTypeString);
+    d.op("lithos.pep.allow", NodeCategory::Stmt).returns(kTypeStmt);
+    d.op("lithos.pep.deny", NodeCategory::Stmt).returns(kTypeStmt);
+    auto schema = reg.freeze().value();
+
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    // Build 32-element allowed role set
+    ValueListEntries roles;
+    for (int i = 0; i < 32; ++i) {
+        roles.push_back(Value::from_string("role_" + std::to_string(31 - i)));
+    }
+
+    AstBuilder b;
+    NodeId req_path = b.node(op("lithos.pep.req_str"), NodeCategory::Expr).attr("key", Value::from_string_view("path")).build();
+    NodeId let_path = b.node(op("core.control.let"), NodeCategory::Stmt).attr("name", Value::from_string_view("p")).child(req_path).build();
+
+    NodeId var_p = b.node(op("core.control.var"), NodeCategory::Expr).attr("name", Value::from_string_view("p")).build();
+    NodeId lit_pfx = b.node(op("core.literal.str"), NodeCategory::Expr).attr("value", Value::from_string_view("/zone/projects/")).build();
+    NodeId chk_pfx = b.node(op("core.cmp.prefix"), NodeCategory::Expr).child(var_p).child(lit_pfx).build();
+
+    NodeId prin_role = b.node(op("lithos.pep.principal_str"), NodeCategory::Expr).attr("key", Value::from_string_view("role")).build();
+    NodeId chk_role = b.node(op("core.cmp.in"), NodeCategory::Expr).attr("set", Value::from_list(std::move(roles))).child(prin_role).build();
+
+    NodeId req_act = b.node(op("lithos.pep.req_str"), NodeCategory::Expr).attr("key", Value::from_string_view("action")).build();
+    NodeId lit_open = b.node(op("core.literal.str"), NodeCategory::Expr).attr("value", Value::from_string_view("open")).build();
+    NodeId chk_act = b.node(op("core.cmp.eq"), NodeCategory::Expr).child(req_act).child(lit_open).build();
+
+    NodeId cond = b.node(op("core.logic.all_of"), NodeCategory::Expr).child(chk_act).child(chk_role).child(chk_pfx).build();
+    NodeId n_allow = b.node(op("lithos.pep.allow"), NodeCategory::Stmt).build();
+    NodeId n_deny = b.node(op("lithos.pep.deny"), NodeCategory::Stmt).build();
+    NodeId n_if = b.node(op("core.control.if"), NodeCategory::Stmt).child(cond).child(n_allow).child(n_deny).build();
+    NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt).child(let_path).child(n_if).build();
+    b.add_root(root);
+
+    PassManager pm;
+    pm.add_transform(&constant_fold);
+    pm.add_transform(&normalize_in_sets);
+    pm.enable_bind_locals(true);
+    auto mod = pm.run(b.build_mutable(), *schema).value();
+
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+    engine.bind_expr(op("lithos.pep.req_str"), &handle_pep_req_str);
+    engine.bind_expr(op("lithos.pep.principal_str"), &handle_pep_principal_str);
+    engine.bind_stmt(op("lithos.pep.allow"), &handle_pep_allow);
+    engine.bind_stmt(op("lithos.pep.deny"), &handle_pep_deny);
+
+    lite3cpp::Buffer req_buf;
+    req_buf.init_object();
+    req_buf.set_str(0, lite3cpp::HashedKey("action"), "open");
+    req_buf.set_str(0, lite3cpp::HashedKey("path"), "/zone/projects/genomics/sample.bam");
+
+    lite3cpp::Buffer prin_buf;
+    prin_buf.init_object();
+    prin_buf.set_str(0, lite3cpp::HashedKey("role"), "role_17");
+
+    PepHost pep_host{&req_buf, &prin_buf, false};
+    HostContext host;
+    host.set(kHostSlot, &pep_host);
+    EvalFrame frame;
+
+    // Warmup
+    for (int i = 0; i < 10000; ++i) {
+        frame.reset();
+        pep_host.allowed = false;
+        auto res = engine.exec(*mod, mod->roots[0], frame, host);
+        do_not_optimize(res);
+    }
+
+    constexpr int kIters = 1'000'000;
+    g_alloc_count.store(0, std::memory_order_relaxed);
+    g_count_allocs.store(true, std::memory_order_relaxed);
+    auto t0 = Clock::now();
+    uint64_t allowed_cnt = 0;
+    for (int i = 0; i < kIters; ++i) {
+        frame.reset();
+        pep_host.allowed = false;
+        auto res = engine.exec(*mod, mod->roots[0], frame, host);
+        allowed_cnt += (res.ok() && pep_host.allowed) ? 1u : 0u;
+    }
+    auto t1 = Clock::now();
+    g_count_allocs.store(false, std::memory_order_relaxed);
+    const uint64_t allocs = g_alloc_count.load(std::memory_order_relaxed);
+
+    const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+    std::printf("[bench_pep_policy]       %7.1f ns/eval  (%6.2f M evals/s)  allocs=%llu  ok=%llu\n",
+                ns, 1000.0 / ns, static_cast<unsigned long long>(allocs),
+                static_cast<unsigned long long>(allowed_cnt));
+}
+
+void bench_genquery_rows() {
+    SchemaRegistry reg;
+    register_core_literal(reg);
+    register_core_logic(reg);
+    register_core_cmp(reg);
+    auto d = reg.dialect("lithos.genquery", 1);
+    d.op("lithos.genquery.col", NodeCategory::Expr).attr("name", kTypeString, true).returns(kTypeAny);
+    d.op("lithos.genquery.like", NodeCategory::Expr)
+        .child("str", NodeCategory::Expr, kTypeString)
+        .child("pattern", NodeCategory::Expr, kTypeString)
+        .returns(kTypeBool);
+    auto schema = reg.freeze().value();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    AstBuilder b;
+    NodeId c_coll = b.node(op("lithos.genquery.col"), NodeCategory::Expr).attr("name", Value::from_string_view("coll")).build();
+    NodeId l_coll = b.node(op("core.literal.str"), NodeCategory::Expr).attr("value", Value::from_string_view("/zone/proj")).build();
+    NodeId p_coll = b.node(op("core.cmp.eq"), NodeCategory::Expr).child(c_coll).child(l_coll).build();
+
+    NodeId c_size = b.node(op("lithos.genquery.col"), NodeCategory::Expr).attr("name", Value::from_string_view("size")).build();
+    NodeId l_100 = b.node(op("core.literal.i64"), NodeCategory::Expr).attr("value", Value::from_i64(100)).build();
+    NodeId p_size = b.node(op("core.cmp.gte"), NodeCategory::Expr).child(c_size).child(l_100).build();
+
+    NodeId c_name = b.node(op("lithos.genquery.col"), NodeCategory::Expr).attr("name", Value::from_string_view("name")).build();
+    NodeId l_bam = b.node(op("core.literal.str"), NodeCategory::Expr).attr("value", Value::from_string_view("%.bam")).build();
+    NodeId p_like = b.node(op("lithos.genquery.like"), NodeCategory::Expr).child(c_name).child(l_bam).build();
+
+    NodeId c_tier = b.node(op("lithos.genquery.col"), NodeCategory::Expr).attr("name", Value::from_string_view("tier")).build();
+    NodeId l_hot = b.node(op("core.literal.str"), NodeCategory::Expr).attr("value", Value::from_string_view("hot")).build();
+    NodeId p_tier = b.node(op("core.cmp.eq"), NodeCategory::Expr).child(c_tier).child(l_hot).build();
+
+    NodeId p_or = b.node(op("core.logic.any_of"), NodeCategory::Expr).child(p_like).child(p_tier).build();
+    NodeId root = b.node(op("core.logic.all_of"), NodeCategory::Expr).child(p_coll).child(p_size).child(p_or).build();
+    b.add_root(root);
+
+    PassManager pm;
+    auto mod = pm.run(b.build_mutable(), *schema).value();
+
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+    engine.bind_expr(op("lithos.genquery.col"), &handle_gq_col);
+    engine.bind_expr(op("lithos.genquery.like"), &handle_gq_like);
+
+    std::vector<CandidateRow> rows(1000);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        rows[i] = CandidateRow{
+            (i % 2 == 0) ? "/zone/proj" : "/zone/other",
+            (i % 3 == 0) ? "sample_reads.bam" : "notes.txt",
+            (i % 5 == 0) ? "hot" : "cold",
+            static_cast<int64_t>(50 + (i % 200))
+        };
+    }
+
+    EvalFrame frame;
+    HostContext host;
+    constexpr int kRounds = 1000;
+    const size_t total_rows = rows.size() * kRounds;
+
+    auto t0 = Clock::now();
+    uint64_t matched = 0;
+    for (int r = 0; r < kRounds; ++r) {
+        for (const auto& row : rows) {
+            host.set(kHostSlot, &row);
+            auto res = engine.eval(*mod, mod->roots[0], frame, host);
+            matched += (res.ok() && res.value.as_bool()) ? 1u : 0u;
+        }
+    }
+    auto t1 = Clock::now();
+
+    const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(total_rows);
+    std::printf("[bench_genquery_rows]    %7.1f ns/row   (%6.2f M rows/s)   matched=%llu\n",
+                ns, 1000.0 / ns, static_cast<unsigned long long>(matched));
+}
+
+void bench_arith_loop() {
+    SchemaRegistry reg;
+    register_all_core_dialects(reg);
+    auto schema = reg.freeze().value();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    ValueListEntries items;
+    for (int i = 0; i < 64; ++i) items.push_back(Value::from_i64(i + 1));
+
+    AstBuilder b;
+    NodeId lit_0 = b.node(op("core.literal.i64"), NodeCategory::Expr).attr("value", Value::from_i64(0)).build();
+    NodeId let_sum = b.node(op("core.control.let"), NodeCategory::Stmt).attr("name", Value::from_string_view("sum")).child(lit_0).build();
+    NodeId lit_list = b.node(op("core.literal.list"), NodeCategory::Expr).attr("value", Value::from_list(std::move(items))).build();
+
+    NodeId var_sum = b.node(op("core.control.var"), NodeCategory::Expr).attr("name", Value::from_string_view("sum")).build();
+    NodeId var_x = b.node(op("core.control.var"), NodeCategory::Expr).attr("name", Value::from_string_view("x")).build();
+    NodeId add = b.node(op("core.arith.add"), NodeCategory::Expr).child(var_sum).child(var_x).build();
+    NodeId rebind = b.node(op("core.control.let"), NodeCategory::Stmt).attr("name", Value::from_string_view("sum")).child(add).build();
+    NodeId loop = b.node(op("core.control.for_each"), NodeCategory::Stmt).attr("var", Value::from_string_view("x")).child(lit_list).child(rebind).build();
+    NodeId var_ret = b.node(op("core.control.var"), NodeCategory::Expr).attr("name", Value::from_string_view("sum")).build();
+    NodeId ret = b.node(op("core.control.return"), NodeCategory::Stmt).child(var_ret).build();
+    NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt).child(let_sum).child(loop).child(ret).build();
+    b.add_root(root);
+
+    PassManager pm;
+    pm.enable_bind_locals(true);
+    auto mod = pm.run(b.build_mutable(), *schema).value();
+
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+    EvalFrame frame;
+    HostContext host;
+
+    constexpr int kIters = 50'000;
+    auto t0 = Clock::now();
+    int64_t acc = 0;
+    for (int i = 0; i < kIters; ++i) {
+        frame.reset();
+        auto res = engine.exec(*mod, mod->roots[0], frame, host);
+        acc += res.value.as_i64();
+    }
+    auto t1 = Clock::now();
+    const double ns_per_loop = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+    const double ns_per_elem = ns_per_loop / 64.0;
+    std::printf("[bench_arith_loop_64]    %7.1f ns/loop  (%5.1f ns/elem)     acc=%lld\n",
+                ns_per_loop, ns_per_elem, static_cast<long long>(acc));
+}
+
+void bench_codec_and_validate() {
+    SchemaRegistry reg;
+    register_all_core_dialects(reg);
+    auto schema = reg.freeze().value();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    // Build a ~40-node policy-like AST
+    AstBuilder b;
+    std::vector<NodeId> stmts;
+    for (int i = 0; i < 8; ++i) {
+        NodeId a = b.node(op("core.literal.i64"), NodeCategory::Expr).attr("value", Value::from_i64(i)).build();
+        NodeId c = b.node(op("core.literal.i64"), NodeCategory::Expr).attr("value", Value::from_i64(i + 10)).build();
+        NodeId add = b.node(op("core.arith.add"), NodeCategory::Expr).child(a).child(c).build();
+        NodeId lt = b.node(op("core.cmp.lt"), NodeCategory::Expr).child(add).child(c).build();
+        NodeId ret = b.node(op("core.control.return"), NodeCategory::Stmt).child(lt).build();
+        stmts.push_back(b.node(op("core.control.if"), NodeCategory::Stmt).child(lt).child(ret).build());
+    }
+    auto seq_b = b.node(op("core.control.seq"), NodeCategory::Stmt);
+    for (NodeId s : stmts) seq_b.child(s);
+    b.add_root(seq_b.build());
+    auto raw_mod = b.build_mutable();
+    Validator::validate(raw_mod, *schema);
+
+    lite3cpp::Buffer wire;
+    auto enc_res = encode_lite3(raw_mod, *schema, wire);
+    if (!enc_res.ok()) std::abort();
+
+    constexpr int kCodecIters = 10'000;
+
+    // Encode benchmark (reusing buffer)
+    auto t0 = Clock::now();
+    size_t total_bytes = 0;
+    for (int i = 0; i < kCodecIters; ++i) {
+        auto r = encode_lite3(raw_mod, *schema, wire);
+        do_not_optimize(r);
+        total_bytes += wire.size();
+    }
+    auto t1 = Clock::now();
+    const double enc_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kCodecIters;
+
+    // Decode (no validate, record_spans=true)
+    DecodeOptions fast_opts;
+    fast_opts.validate_on_decode = false;
+    fast_opts.record_spans = true;
+    t0 = Clock::now();
+    size_t nodes_dec = 0;
+    for (int i = 0; i < kCodecIters; ++i) {
+        auto r = decode_lite3(wire, *schema, fast_opts);
+        nodes_dec += r.value().nodes.size();
+    }
+    t1 = Clock::now();
+    const double dec_fast_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kCodecIters;
+
+    // Decode (no validate, record_spans=false)
+    DecodeOptions nospan_opts;
+    nospan_opts.validate_on_decode = false;
+    nospan_opts.record_spans = false;
+    t0 = Clock::now();
+    for (int i = 0; i < kCodecIters; ++i) {
+        auto r = decode_lite3(wire, *schema, nospan_opts);
+        nodes_dec += r.value().nodes.size();
+    }
+    t1 = Clock::now();
+    const double dec_nospan_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kCodecIters;
+
+    // Decode + Validate (record_spans=true)
+    DecodeOptions val_opts;
+    val_opts.validate_on_decode = true;
+    val_opts.record_spans = true;
+    t0 = Clock::now();
+    for (int i = 0; i < kCodecIters; ++i) {
+        auto r = decode_lite3(wire, *schema, val_opts);
+        nodes_dec += r.value().nodes.size();
+    }
+    t1 = Clock::now();
+    const double dec_val_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kCodecIters;
+
+    // Decode + Validate (record_spans=false)
+    DecodeOptions val_nospan_opts;
+    val_nospan_opts.validate_on_decode = true;
+    val_nospan_opts.record_spans = false;
+    t0 = Clock::now();
+    for (int i = 0; i < kCodecIters; ++i) {
+        auto r = decode_lite3(wire, *schema, val_nospan_opts);
+        nodes_dec += r.value().nodes.size();
+    }
+    t1 = Clock::now();
+    const double dec_val_nospan_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kCodecIters;
+
+    std::printf("[bench_codec_encode_l3]  %7.2f us/enc   (%zu bytes, total=%zu)\n",
+                enc_us, wire.size(), total_bytes);
+    std::printf("[bench_codec_decode_l3]  %7.2f us/dec   (+validate: %6.2f us/dec, spans=true)\n",
+                dec_fast_us, dec_val_us);
+    std::printf("[bench_codec_decode_l3]  %7.2f us/dec   (+validate: %6.2f us/dec, spans=false, nodes=%zu)\n",
+                dec_nospan_us, dec_val_nospan_us, nodes_dec);
+}
+
+} // namespace
+
+int main() {
+    std::printf("sizeof(Value)=%zu, sizeof(Node)=%zu, sizeof(AttrEntry)=%zu, sizeof(EvalFrame)=%zu\n",
+                sizeof(dendron::Value), sizeof(dendron::Node),
+                sizeof(dendron::AttrEntry), sizeof(dendron::EvalFrame));
+    bench_pep_policy();
+    bench_genquery_rows();
+    bench_arith_loop();
+    bench_codec_and_validate();
+    return 0;
+}

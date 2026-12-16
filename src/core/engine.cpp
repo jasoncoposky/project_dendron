@@ -8,10 +8,7 @@ namespace dendron {
 // EvalFrame
 // ============================================================================
 
-Value& EvalFrame::slot(uint16_t idx) {
-    if (idx < kInlineSlots) {
-        return inline_slots_[idx];
-    }
+Value& EvalFrame::overflow_slot_mut(uint16_t idx) {
     const size_t overflow_idx = static_cast<size_t>(idx) - kInlineSlots;
     if (overflow_idx >= overflow_slots_.size()) {
         overflow_slots_.resize(overflow_idx + 1);
@@ -19,10 +16,7 @@ Value& EvalFrame::slot(uint16_t idx) {
     return overflow_slots_[overflow_idx];
 }
 
-const Value& EvalFrame::slot(uint16_t idx) const noexcept {
-    if (idx < kInlineSlots) {
-        return inline_slots_[idx];
-    }
+const Value& EvalFrame::overflow_slot_const(uint16_t idx) const noexcept {
     const size_t overflow_idx = static_cast<size_t>(idx) - kInlineSlots;
     if (overflow_idx < overflow_slots_.size()) {
         return overflow_slots_[overflow_idx];
@@ -31,16 +25,10 @@ const Value& EvalFrame::slot(uint16_t idx) const noexcept {
     return kNullValue;
 }
 
-void EvalFrame::reset() noexcept {
-    for (Value& v : inline_slots_) {
-        v = Value::null();
-    }
-    overflow_slots_.clear();
-}
-
 EvalFrame EvalFrame::materialize() const {
     EvalFrame out;
-    for (size_t i = 0; i < kInlineSlots; ++i) {
+    out.max_inline_used_ = max_inline_used_;
+    for (uint16_t i = 0; i < max_inline_used_; ++i) {
         if (!inline_slots_[i].is_null()) {
             out.inline_slots_[i] = inline_slots_[i].materialize();
         }
@@ -52,77 +40,6 @@ EvalFrame EvalFrame::materialize() const {
         }
     }
     return out;
-}
-
-// ============================================================================
-// ExecContext
-// ============================================================================
-
-Value ExecContext::eval_expr(NodeId id) noexcept {
-    if (has_error()) {
-        return Value::null();
-    }
-    if (id >= mod_.nodes.size()) {
-        set_error(ErrorCode::InvalidNodeId, id);
-        return Value::null();
-    }
-    if (steps_ >= limits_.max_steps) {
-        set_error(ErrorCode::ExecStepLimitExceeded, id);
-        return Value::null();
-    }
-    ++steps_;
-
-    if (depth_ >= limits_.max_depth) {
-        set_error(ErrorCode::DepthLimitExceeded, id);
-        return Value::null();
-    }
-
-    const OpId op = mod_.nodes[id].op;
-    const ExprHandler fn = engine_.expr_handler(op);
-    if (fn == nullptr) {
-        set_error(ErrorCode::MissingHandler, id);
-        return Value::null();
-    }
-
-    ++depth_;
-    Value result = fn(*this, NodeView(&mod_, id));
-    --depth_;
-    return result;
-}
-
-ExecSignal ExecContext::exec_stmt(NodeId id) noexcept {
-    if (has_error()) {
-        return ExecSignal::Error;
-    }
-    if (id >= mod_.nodes.size()) {
-        set_error(ErrorCode::InvalidNodeId, id);
-        return ExecSignal::Error;
-    }
-    if (steps_ >= limits_.max_steps) {
-        set_error(ErrorCode::ExecStepLimitExceeded, id);
-        return ExecSignal::Error;
-    }
-    ++steps_;
-
-    if (depth_ >= limits_.max_depth) {
-        set_error(ErrorCode::DepthLimitExceeded, id);
-        return ExecSignal::Error;
-    }
-
-    const OpId op = mod_.nodes[id].op;
-    const StmtHandler fn = engine_.stmt_handler(op);
-    if (fn == nullptr) {
-        set_error(ErrorCode::MissingHandler, id);
-        return ExecSignal::Error;
-    }
-
-    ++depth_;
-    const ExecSignal sig = fn(*this, NodeView(&mod_, id));
-    --depth_;
-    if (has_error()) {
-        return ExecSignal::Error;
-    }
-    return sig;
 }
 
 // ============================================================================

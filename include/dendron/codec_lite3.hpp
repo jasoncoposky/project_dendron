@@ -15,6 +15,7 @@ namespace dendron {
 struct DecodeOptions {
     bool verify_fingerprint = false;
     bool validate_on_decode = true;
+    bool record_spans = true;
     ValidationLimits limits{};
 };
 
