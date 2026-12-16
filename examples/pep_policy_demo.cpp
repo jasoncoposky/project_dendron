@@ -112,7 +112,7 @@ Value handle_req_str(ExecContext& ctx, NodeView node) {
     }
 
     const std::string_view field = key_attr->value.as_string_view();
-    const lite3cpp::HashedKey hk(field, djb2_hash(field));
+    const lite3cpp::HashedKey hk(field);
     if (auto sv = req_buf->try_get_str(0, hk)) {
         return Value::from_string_view(*sv);
     }
@@ -132,7 +132,7 @@ Value handle_principal_avu(ExecContext& ctx, NodeView node) {
     }
 
     const std::string_view avu_name = attr_entry->value.as_string_view();
-    const lite3cpp::HashedKey hk(avu_name, djb2_hash(avu_name));
+    const lite3cpp::HashedKey hk(avu_name);
     if (auto sv = principal_buf->try_get_str(0, hk)) {
         return Value::from_string_view(*sv);
     }

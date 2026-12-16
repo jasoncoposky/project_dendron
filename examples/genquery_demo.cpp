@@ -208,13 +208,17 @@ PushdownHints extract_pushdown_hints(const AstModule& mod, const Schema& schema)
             const NodeId rhs = pred.children()[1];
             if (auto col = match_col_name(mod, lhs, op_col); col && *col == "coll") {
                 if (auto val = match_str_lit(mod, rhs, op_str)) {
-                    hints.exact_coll = std::string(*val);
-                    pushed_down = true;
+                    if (!hints.exact_coll.has_value() || *hints.exact_coll == *val) {
+                        hints.exact_coll = std::string(*val);
+                        pushed_down = true;
+                    }
                 }
             } else if (auto col_r = match_col_name(mod, rhs, op_col); col_r && *col_r == "coll") {
                 if (auto val = match_str_lit(mod, lhs, op_str)) {
-                    hints.exact_coll = std::string(*val);
-                    pushed_down = true;
+                    if (!hints.exact_coll.has_value() || *hints.exact_coll == *val) {
+                        hints.exact_coll = std::string(*val);
+                        pushed_down = true;
+                    }
                 }
             }
         } else if (pred.op() == op_gte && pred.children().size() == 2) {

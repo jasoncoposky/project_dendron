@@ -70,7 +70,8 @@ void emit_smtlib2_impl(const AstModule& mod,
         const int64_t v = val->value.as_i64();
         if (v < 0) {
             out.append("(- ");
-            out.append(std::to_string(-v));
+            const uint64_t mag = uint64_t{0} - static_cast<uint64_t>(v);
+            out.append(std::to_string(mag));
             out.push_back(')');
         } else {
             out.append(std::to_string(v));
