@@ -432,7 +432,7 @@ int main() {
     // Confirm req_path in the live EvalFrame is a zero-copy string_view pointing into req_buf.
     {
         const Value& slot0 = frame.slot(0);
-        DEMO_CHECK(std::holds_alternative<std::string_view>(slot0.storage()));
+        DEMO_CHECK(slot0.is_string_view());
         const char* sv_ptr = slot0.as_string_view().data();
         const auto* buf_begin = reinterpret_cast<const char*>(req_buf.data());
         const auto* buf_end = buf_begin + req_buf.size();

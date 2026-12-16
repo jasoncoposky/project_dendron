@@ -9,16 +9,20 @@ namespace dendron {
 namespace {
 
 int canonical_rank(const Value& v) noexcept {
-    const auto& s = v.storage();
-    if (std::holds_alternative<std::monostate>(s)) return 0;
-    if (std::holds_alternative<bool>(s)) return 1;
-    if (std::holds_alternative<int64_t>(s)) return 2;
-    if (std::holds_alternative<double>(s)) return 3;
-    if (std::holds_alternative<std::string_view>(s) || std::holds_alternative<OwnedString>(s)) return 4;
-    if (std::holds_alternative<BytesView>(s) || std::holds_alternative<OwnedBytes>(s)) return 5;
-    if (std::holds_alternative<ValueList>(s)) return 6;
-    if (std::holds_alternative<ValueMap>(s)) return 7;
-    return 8;  // OpaqueHandle
+    static constexpr int8_t kTagToRank[11] = {
+        0,  // Null
+        1,  // Bool
+        2,  // Int64
+        3,  // Float64
+        4,  // StringView
+        5,  // BytesView
+        8,  // Opaque
+        4,  // OwnedString
+        5,  // OwnedBytes
+        6,  // List
+        7,  // Map
+    };
+    return kTagToRank[static_cast<uint8_t>(v.tag())];
 }
 
 int compare_bytes(BytesView a, BytesView b) noexcept {
@@ -36,26 +40,116 @@ int compare_bytes(BytesView a, BytesView b) noexcept {
 
 }  // namespace
 
+void Value::destroy_managed() noexcept {
+    switch (tag_) {
+        case ValueTag::OwnedString:
+            data_.owned_str.~OwnedString();
+            break;
+        case ValueTag::OwnedBytes:
+            data_.owned_bytes.~OwnedBytes();
+            break;
+        case ValueTag::List:
+            data_.list.~ValueList();
+            break;
+        case ValueTag::Map:
+            data_.map.~ValueMap();
+            break;
+        default:
+            break;
+    }
+    tag_ = ValueTag::Null;
+}
+
+void Value::copy_managed(const Value& o) noexcept {
+    switch (o.tag_) {
+        case ValueTag::OwnedString:
+            new (&data_.owned_str) OwnedString(o.data_.owned_str);
+            break;
+        case ValueTag::OwnedBytes:
+            new (&data_.owned_bytes) OwnedBytes(o.data_.owned_bytes);
+            break;
+        case ValueTag::List:
+            new (&data_.list) ValueList(o.data_.list);
+            break;
+        case ValueTag::Map:
+            new (&data_.map) ValueMap(o.data_.map);
+            break;
+        default:
+            break;
+    }
+}
+
+void Value::move_managed(Value& o) noexcept {
+    switch (o.tag_) {
+        case ValueTag::OwnedString:
+            new (&data_.owned_str) OwnedString(std::move(o.data_.owned_str));
+            o.data_.owned_str.~OwnedString();
+            break;
+        case ValueTag::OwnedBytes:
+            new (&data_.owned_bytes) OwnedBytes(std::move(o.data_.owned_bytes));
+            o.data_.owned_bytes.~OwnedBytes();
+            break;
+        case ValueTag::List:
+            new (&data_.list) ValueList(std::move(o.data_.list));
+            o.data_.list.~ValueList();
+            break;
+        case ValueTag::Map:
+            new (&data_.map) ValueMap(std::move(o.data_.map));
+            o.data_.map.~ValueMap();
+            break;
+        default:
+            break;
+    }
+    o.tag_ = ValueTag::Null;
+}
+
+Value& Value::copy_assign_slow(const Value& o) noexcept {
+    if (this == &o) [[unlikely]] {
+        return *this;
+    }
+    if (static_cast<uint8_t>(tag_) >= kFirstManagedTag) {
+        destroy_managed();
+    }
+    tag_ = o.tag_;
+    if (static_cast<uint8_t>(tag_) < kFirstManagedTag) {
+        std::memcpy(data_.raw, o.data_.raw, sizeof(data_.raw));
+    } else {
+        copy_managed(o);
+    }
+    return *this;
+}
+
+Value& Value::move_assign_slow(Value& o) noexcept {
+    if (this == &o) [[unlikely]] {
+        return *this;
+    }
+    if (static_cast<uint8_t>(tag_) >= kFirstManagedTag) {
+        destroy_managed();
+    }
+    tag_ = o.tag_;
+    if (static_cast<uint8_t>(tag_) < kFirstManagedTag) {
+        std::memcpy(data_.raw, o.data_.raw, sizeof(data_.raw));
+    } else {
+        move_managed(o);
+    }
+    return *this;
+}
+
 Value Value::from_list(ValueListEntries entries) {
-    return Value(Storage(
-        std::in_place_type<ValueList>,
-        std::make_shared<const ValueListEntries>(std::move(entries))));
+    return Value::from_list(std::make_shared<const ValueListEntries>(std::move(entries)));
 }
 
 Value Value::from_map(ValueMapEntries entries) {
     std::sort(entries.begin(), entries.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
-    return Value(Storage(
-        std::in_place_type<ValueMap>,
-        std::make_shared<const ValueMapEntries>(std::move(entries))));
+    return Value::from_map(std::make_shared<const ValueMapEntries>(std::move(entries)));
 }
 
 const Value* Value::map_get(std::string_view key) const noexcept {
-    const auto* m = std::get_if<ValueMap>(&storage_);
-    if (!m || !(*m) || (*m)->empty()) {
+    if (tag_ != ValueTag::Map || !data_.map || data_.map->empty()) {
         return nullptr;
     }
-    const auto& entries = **m;
+    const auto& entries = *data_.map;
     const auto it = std::lower_bound(
         entries.begin(), entries.end(), key,
         [](const std::pair<std::string, Value>& entry, std::string_view k) {
@@ -68,39 +162,41 @@ const Value* Value::map_get(std::string_view key) const noexcept {
 }
 
 Value Value::materialize() const {
-    if (const auto* sv = std::get_if<std::string_view>(&storage_)) {
-        return Value::from_string(std::string(*sv));
+    switch (tag_) {
+        case ValueTag::StringView:
+            return Value::from_string(std::string(data_.sv));
+        case ValueTag::BytesView:
+            if (data_.bv.size == 0 || data_.bv.data == nullptr) {
+                return Value::from_bytes({});
+            }
+            return Value::from_bytes(
+                std::vector<uint8_t>(data_.bv.data, data_.bv.data + data_.bv.size));
+        case ValueTag::List: {
+            if (!data_.list) {
+                return Value::from_list(ValueList{});
+            }
+            ValueListEntries out;
+            out.reserve(data_.list->size());
+            for (const auto& elem : *data_.list) {
+                out.push_back(elem.materialize());
+            }
+            return Value::from_list(std::move(out));
+        }
+        case ValueTag::Map: {
+            if (!data_.map) {
+                return Value::from_map(ValueMap{});
+            }
+            ValueMapEntries out;
+            out.reserve(data_.map->size());
+            for (const auto& [k, v] : *data_.map) {
+                out.emplace_back(k, v.materialize());
+            }
+            // Preserve already-sorted order without re-sorting.
+            return Value::from_map(std::make_shared<const ValueMapEntries>(std::move(out)));
+        }
+        default:
+            return *this;
     }
-    if (const auto* bv = std::get_if<BytesView>(&storage_)) {
-        if (bv->size == 0 || bv->data == nullptr) {
-            return Value::from_bytes({});
-        }
-        return Value::from_bytes(std::vector<uint8_t>(bv->data, bv->data + bv->size));
-    }
-    if (const auto* l = std::get_if<ValueList>(&storage_)) {
-        if (!(*l)) {
-            return Value::from_list(ValueList{});
-        }
-        ValueListEntries out;
-        out.reserve((*l)->size());
-        for (const auto& elem : **l) {
-            out.push_back(elem.materialize());
-        }
-        return Value::from_list(std::move(out));
-    }
-    if (const auto* m = std::get_if<ValueMap>(&storage_)) {
-        if (!(*m)) {
-            return Value::from_map(ValueMap{});
-        }
-        ValueMapEntries out;
-        out.reserve((*m)->size());
-        for (const auto& [k, v] : **m) {
-            out.emplace_back(k, v.materialize());
-        }
-        // Preserve already-sorted order without re-sorting.
-        return Value::from_map(std::make_shared<const ValueMapEntries>(std::move(out)));
-    }
-    return *this;
 }
 
 bool Value::operator==(const Value& o) const noexcept {

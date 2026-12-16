@@ -102,12 +102,12 @@ TEST(core_literals_and_zero_copy_views) {
 
     auto r_str = engine.eval(*mod, n_str, frame, host);
     ASSERT_TRUE(r_str.ok());
-    ASSERT_TRUE(std::holds_alternative<std::string_view>(r_str.value.storage()));
+    ASSERT_TRUE(r_str.value.is_string_view());
     ASSERT_EQ(r_str.value.as_string_view(), "hello dendron");
 
     auto r_bytes = engine.eval(*mod, n_bytes, frame, host);
     ASSERT_TRUE(r_bytes.ok());
-    ASSERT_TRUE(std::holds_alternative<BytesView>(r_bytes.value.storage()));
+    ASSERT_TRUE(r_bytes.value.is_bytes_view());
     ASSERT_EQ(r_bytes.value.as_bytes_view().size, 4u);
     ASSERT_EQ(r_bytes.value.as_bytes_view().data[0], 0xDE);
 
@@ -710,7 +710,7 @@ TEST(eval_frame_overflow_slots_and_reset) {
     ASSERT_TRUE(cframe.slot(50).is_null());
 
     EvalFrame mat = frame.materialize();
-    ASSERT_TRUE(std::holds_alternative<OwnedString>(mat.slot(20).storage()));
+    ASSERT_TRUE(mat.slot(20).is_owned_string());
     ASSERT_EQ(mat.slot(20).as_string_view(), "overflow");
 
     frame.reset();

@@ -112,19 +112,19 @@ TEST(value_materialize_recursive) {
 
     const Value* s_val = mat.map_get("s");
     ASSERT_TRUE(s_val != nullptr);
-    ASSERT_TRUE(std::holds_alternative<OwnedString>(s_val->storage()));
+    ASSERT_TRUE(s_val->is_owned_string());
     ASSERT_EQ(s_val->as_string_view(), "transient_string");
 
     const Value* b_val = mat.map_get("b");
     ASSERT_TRUE(b_val != nullptr);
-    ASSERT_TRUE(std::holds_alternative<OwnedBytes>(b_val->storage()));
+    ASSERT_TRUE(b_val->is_owned_bytes());
     const std::array<uint8_t, 4> expected_bytes = {1, 2, 3, 4};
     ASSERT_EQ(b_val->as_bytes_view(), (BytesView{expected_bytes.data(), expected_bytes.size()}));
 
     const Value* l_val = mat.map_get("l");
     ASSERT_TRUE(l_val != nullptr);
     ASSERT_EQ(l_val->as_list()->size(), size_t{2});
-    ASSERT_TRUE(std::holds_alternative<OwnedString>((*l_val->as_list())[0].storage()));
+    ASSERT_TRUE((*l_val->as_list())[0].is_owned_string());
     ASSERT_EQ((*l_val->as_list())[0].as_string_view(), "transient_string");
     ASSERT_EQ((*l_val->as_list())[1].as_i64(), 123);
 }
@@ -259,14 +259,14 @@ TEST(ast_builder_pool_reallocation_stability) {
         ASSERT_EQ(a_str->key, expected_key);
         ASSERT_EQ(a_str->key_hash, djb2_hash(expected_key));
         ASSERT_TRUE(a_str->key.data() >= str_begin && a_str->key.data() < str_end);
-        ASSERT_TRUE(std::holds_alternative<std::string_view>(a_str->value.storage()));
+        ASSERT_TRUE(a_str->value.is_string_view());
         ASSERT_EQ(a_str->value.as_string_view(), expected_sval);
         ASSERT_TRUE(a_str->value.as_string_view().data() >= str_begin &&
                     a_str->value.as_string_view().data() < str_end);
 
         const AttrEntry* a_bytes = nv.find_attr_hashed(kBytesHash, "bytes_payload");
         ASSERT_TRUE(a_bytes != nullptr);
-        ASSERT_TRUE(std::holds_alternative<BytesView>(a_bytes->value.storage()));
+        ASSERT_TRUE(a_bytes->value.is_bytes_view());
         BytesView bv = a_bytes->value.as_bytes_view();
         ASSERT_EQ(bv.size, size_t{4});
         ASSERT_TRUE(bv.data >= byte_begin && bv.data < byte_end);
@@ -398,7 +398,7 @@ TEST(ast_builder_empty_string_and_bytes_and_opaque_attrs) {
 
     const AttrEntry* opq = nv.find_attr("opaque_with_builtin_tid");
     ASSERT_TRUE(opq != nullptr);
-    ASSERT_TRUE(std::holds_alternative<OpaqueHandle>(opq->value.storage()));
+    ASSERT_TRUE(opq->value.is_opaque());
     ASSERT_EQ(opq->value.as_opaque().ptr, static_cast<const void*>(&opaque_target));
 }
 
@@ -454,4 +454,103 @@ TEST(value_empty_and_null_list_and_map_compare_and_materialize) {
     ASSERT_EQ(mat_empty_map.type_id(), kTypeMap);
     ASSERT_TRUE(mat_empty_map.as_map() != nullptr);
     ASSERT_TRUE(mat_empty_map.as_map()->empty());
+}
+
+TEST(value_tagged_union_lifecycle) {
+    // Unmanaged -> unmanaged copy/move/assign and self-assign
+    Value a = Value::from_i64(42);
+    Value b = a;
+    ASSERT_EQ(b.as_i64(), 42);
+    Value c = std::move(b);
+    ASSERT_EQ(c.as_i64(), 42);
+    c = Value::from_string_view("hello");
+    ASSERT_TRUE(c.is_string_view());
+    ASSERT_EQ(c.as_string_view(), "hello");
+    const Value& c_ref = c;
+    c = c_ref;  // self copy-assign unmanaged
+    ASSERT_EQ(c.as_string_view(), "hello");
+
+    // Managed -> managed copy/move/assign, self-assign, and cross unmanaged<->managed
+    Value m1 = Value::from_string("owned_payload");
+    ASSERT_TRUE(m1.is_owned_string());
+    Value m2 = m1;
+    ASSERT_TRUE(m2.is_owned_string());
+    ASSERT_EQ(m2.as_string_view(), "owned_payload");
+
+    Value m3 = std::move(m2);
+    ASSERT_TRUE(m3.is_owned_string());
+    ASSERT_EQ(m3.as_string_view(), "owned_payload");
+    ASSERT_TRUE(m2.is_null());
+
+    // Self copy-assign managed
+    const Value& m3_ref = m3;
+    m3 = m3_ref;
+    ASSERT_EQ(m3.as_string_view(), "owned_payload");
+
+    // Managed <- unmanaged assign
+    m3 = Value::from_f64(2.5);
+    ASSERT_EQ(m3.tag(), ValueTag::Float64);
+    ASSERT_EQ(m3.as_f64(), 2.5);
+
+    // Unmanaged <- managed assign (copy & move)
+    m3 = m1;
+    ASSERT_TRUE(m3.is_owned_string());
+    ASSERT_EQ(m3.as_string_view(), "owned_payload");
+
+    Value m4 = Value::from_bytes({1, 2, 3});
+    ASSERT_TRUE(m4.is_owned_bytes());
+    m3 = std::move(m4);
+    ASSERT_TRUE(m3.is_owned_bytes());
+    ASSERT_EQ(m3.as_bytes_view().size, size_t{3});
+    ASSERT_TRUE(m4.is_null());
+
+    // Managed (List) <- Managed (Map)
+    Value l = Value::from_list({Value::from_i64(7)});
+    ASSERT_TRUE(l.is_list());
+    Value mp = Value::from_map({{"k", Value::from_i64(9)}});
+    ASSERT_TRUE(mp.is_map());
+    l = mp;
+    ASSERT_TRUE(l.is_map());
+    ASSERT_EQ(l.map_get("k")->as_i64(), 9);
+}
+
+TEST(ast_node_builder_inline_and_overflow) {
+    AstBuilder b;
+    std::vector<NodeId> leaves;
+    for (int i = 0; i < 7; ++i) {
+        leaves.push_back(b.node(1, NodeCategory::Expr).attr("idx", Value::from_i64(i)).build());
+    }
+
+    // Exact inline boundary (4 children, 4 attrs)
+    auto nb4 = b.node(2, NodeCategory::Expr);
+    for (int i = 0; i < 4; ++i) {
+        nb4.child(leaves[static_cast<size_t>(i)]);
+        nb4.attr("k" + std::to_string(i), Value::from_i64(100 + i));
+    }
+    NodeId n4 = nb4.build();
+
+    // Overflow (>4 children, >4 attrs)
+    auto nb7 = b.node(3, NodeCategory::Expr);
+    for (int i = 0; i < 7; ++i) {
+        nb7.child(leaves[static_cast<size_t>(i)]);
+        nb7.attr("a" + std::to_string(i), Value::from_i64(200 + i));
+    }
+    NodeId n7 = nb7.build();
+
+    auto mod = b.finish();
+    NodeView v4(mod.get(), n4);
+    ASSERT_EQ(v4.children().size(), size_t{4});
+    ASSERT_EQ(v4.attrs().size(), size_t{4});
+    for (size_t i = 0; i < 4; ++i) {
+        ASSERT_EQ(v4.children()[i], leaves[i]);
+        ASSERT_EQ(v4.attrs()[i].value.as_i64(), static_cast<int64_t>(100 + i));
+    }
+
+    NodeView v7(mod.get(), n7);
+    ASSERT_EQ(v7.children().size(), size_t{7});
+    ASSERT_EQ(v7.attrs().size(), size_t{7});
+    for (size_t i = 0; i < 7; ++i) {
+        ASSERT_EQ(v7.children()[i], leaves[i]);
+        ASSERT_EQ(v7.attrs()[i].value.as_i64(), static_cast<int64_t>(200 + i));
+    }
 }

@@ -2,7 +2,6 @@
 
 #include <cassert>
 #include <limits>
-#include <variant>
 
 namespace dendron {
 
@@ -11,28 +10,33 @@ AstBuilder::NodeBuilder& AstBuilder::NodeBuilder::attr(std::string_view key, Val
     pa.key_hash = djb2_hash(key);
     pa.key_slice = owner_.intern_string(key);
 
-    const auto& storage = val.storage();
-    if (std::holds_alternative<std::string_view>(storage) ||
-        std::holds_alternative<OwnedString>(storage)) {
+    const ValueTag tag = val.tag();
+    if (tag == ValueTag::StringView || tag == ValueTag::OwnedString) {
         pa.patch_kind = ValuePatchKind::StringPool;
         pa.value_slice = owner_.intern_string(val.as_string_view());
-    } else if (std::holds_alternative<BytesView>(storage) ||
-               std::holds_alternative<OwnedBytes>(storage)) {
+    } else if (tag == ValueTag::BytesView || tag == ValueTag::OwnedBytes) {
         pa.patch_kind = ValuePatchKind::BytePool;
         pa.value_slice = owner_.intern_bytes(val.as_bytes_view());
-    } else if (std::holds_alternative<ValueList>(storage) ||
-               std::holds_alternative<ValueMap>(storage)) {
+    } else if (tag == ValueTag::List || tag == ValueTag::Map) {
         pa.value = val.materialize();
     } else {
         pa.value = std::move(val);
     }
 
-    attrs_.push_back(std::move(pa));
+    if (inline_attr_count_ < kInlineAttrs) [[likely]] {
+        inline_attrs_[inline_attr_count_++] = std::move(pa);
+    } else {
+        overflow_attrs_.push_back(std::move(pa));
+    }
     return *this;
 }
 
 AstBuilder::NodeBuilder& AstBuilder::NodeBuilder::child(NodeId id) {
-    children_.push_back(id);
+    if (inline_child_count_ < kInlineChildren) [[likely]] {
+        inline_children_[inline_child_count_++] = id;
+    } else {
+        overflow_children_.push_back(id);
+    }
     return *this;
 }
 
@@ -42,7 +46,7 @@ AstBuilder::NodeBuilder& AstBuilder::NodeBuilder::span(SourceSpan s) {
 }
 
 NodeId AstBuilder::NodeBuilder::build() {
-    return owner_.commit_node(op_, category_, children_, attrs_, span_);
+    return owner_.commit_node(*this);
 }
 
 void AstBuilder::reserve(size_t est_nodes,
@@ -79,34 +83,46 @@ AstBuilder::PoolSlice AstBuilder::intern_bytes(BytesView b) {
     return PoolSlice{offset, length};
 }
 
-NodeId AstBuilder::commit_node(OpId op,
-                               NodeCategory cat,
-                               std::vector<NodeId>& node_children,
-                               std::vector<PendingAttr>& node_attrs,
-                               std::optional<SourceSpan>& node_span) {
+NodeId AstBuilder::commit_node(NodeBuilder& nb) {
+    const size_t total_children = nb.inline_child_count_ + nb.overflow_children_.size();
+    const size_t total_attrs = nb.inline_attr_count_ + nb.overflow_attrs_.size();
     assert(children_.size() <= std::numeric_limits<uint32_t>::max());
-    assert(node_children.size() <= std::numeric_limits<uint16_t>::max());
+    assert(total_children <= std::numeric_limits<uint16_t>::max());
     assert(pending_attrs_.size() <= std::numeric_limits<uint32_t>::max());
-    assert(node_attrs.size() <= std::numeric_limits<uint16_t>::max());
+    assert(total_attrs <= std::numeric_limits<uint16_t>::max());
     assert(nodes_.size() < kInvalidNode);
 
     Node n;
-    n.op = op;
-    n.category = cat;
+    n.op = nb.op_;
+    n.category = nb.category_;
     n.child_offset = static_cast<uint32_t>(children_.size());
-    n.child_count = static_cast<uint16_t>(node_children.size());
-    children_.insert(children_.end(), node_children.begin(), node_children.end());
-
-    n.attr_offset = static_cast<uint32_t>(pending_attrs_.size());
-    n.attr_count = static_cast<uint16_t>(node_attrs.size());
-    for (auto& pa : node_attrs) {
-        pending_attrs_.push_back(std::move(pa));
+    n.child_count = static_cast<uint16_t>(total_children);
+    if (nb.inline_child_count_ > 0) {
+        children_.insert(children_.end(),
+                         nb.inline_children_.begin(),
+                         nb.inline_children_.begin() + nb.inline_child_count_);
+    }
+    if (!nb.overflow_children_.empty()) [[unlikely]] {
+        children_.insert(children_.end(),
+                         nb.overflow_children_.begin(),
+                         nb.overflow_children_.end());
     }
 
-    if (node_span.has_value()) {
+    n.attr_offset = static_cast<uint32_t>(pending_attrs_.size());
+    n.attr_count = static_cast<uint16_t>(total_attrs);
+    for (uint16_t i = 0; i < nb.inline_attr_count_; ++i) {
+        pending_attrs_.push_back(std::move(nb.inline_attrs_[i]));
+    }
+    if (!nb.overflow_attrs_.empty()) [[unlikely]] {
+        for (auto& pa : nb.overflow_attrs_) {
+            pending_attrs_.push_back(std::move(pa));
+        }
+    }
+
+    if (nb.span_.has_value()) {
         assert(spans_.size() < kInvalidSpan);
         n.span_idx = static_cast<uint32_t>(spans_.size());
-        spans_.push_back(std::move(*node_span));
+        spans_.push_back(std::move(*nb.span_));
     } else {
         n.span_idx = kInvalidSpan;
     }

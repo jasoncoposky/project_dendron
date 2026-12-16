@@ -3,6 +3,7 @@
 #include "dendron/types.hpp"
 #include "dendron/value.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -132,6 +133,9 @@ private:
 public:
     class NodeBuilder {
     public:
+        static constexpr uint16_t kInlineChildren = 4;
+        static constexpr uint16_t kInlineAttrs = 4;
+
         NodeBuilder& attr(std::string_view key, Value val);
         NodeBuilder& child(NodeId id);
         NodeBuilder& span(SourceSpan s);
@@ -145,8 +149,12 @@ public:
         AstBuilder& owner_;
         OpId op_;
         NodeCategory category_;
-        std::vector<NodeId> children_;
-        std::vector<PendingAttr> attrs_;
+        uint16_t inline_child_count_ = 0;
+        uint16_t inline_attr_count_ = 0;
+        std::array<NodeId, kInlineChildren> inline_children_{};
+        std::array<PendingAttr, kInlineAttrs> inline_attrs_{};
+        std::vector<NodeId> overflow_children_;
+        std::vector<PendingAttr> overflow_attrs_;
         std::optional<SourceSpan> span_;
     };
 
@@ -167,11 +175,7 @@ public:
 private:
     PoolSlice intern_string(std::string_view s);
     PoolSlice intern_bytes(BytesView b);
-    NodeId commit_node(OpId op,
-                       NodeCategory cat,
-                       std::vector<NodeId>& node_children,
-                       std::vector<PendingAttr>& node_attrs,
-                       std::optional<SourceSpan>& node_span);
+    NodeId commit_node(NodeBuilder& nb);
     void build_into(AstModule& mod);
 
     std::vector<Node> nodes_;

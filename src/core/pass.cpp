@@ -1002,35 +1002,36 @@ AstModule clone_module_raw(const AstModule& input) {
                                    attr.key.data() + attr.key.size());
         }
 
-        const auto& st = attr.value.storage();
-        if (const auto* sv = std::get_if<std::string_view>(&st)) {
-            if (ptr_in_range(sv->data(), sv->size(), old_str_begin, old_str_end)) {
+        if (attr.value.is_string_view()) {
+            const std::string_view sv = attr.value.as_string_view();
+            if (ptr_in_range(sv.data(), sv.size(), old_str_begin, old_str_end)) {
                 ri.val_kind = 1;
-                ri.val_offset = static_cast<size_t>(sv->data() - old_str_begin);
-                ri.val_len = sv->size();
+                ri.val_offset = static_cast<size_t>(sv.data() - old_str_begin);
+                ri.val_len = sv.size();
             } else {
                 ri.val_kind = 1;
                 ri.val_offset = out.string_pool.size();
-                ri.val_len = sv->size();
-                if (!sv->empty() && sv->data() != nullptr) {
+                ri.val_len = sv.size();
+                if (!sv.empty() && sv.data() != nullptr) {
                     out.string_pool.insert(out.string_pool.end(),
-                                           sv->data(),
-                                           sv->data() + sv->size());
+                                           sv.data(),
+                                           sv.data() + sv.size());
                 }
             }
-        } else if (const auto* bv = std::get_if<BytesView>(&st)) {
-            if (ptr_in_range(bv->data, bv->size, old_byte_begin, old_byte_end)) {
+        } else if (attr.value.is_bytes_view()) {
+            const BytesView bv = attr.value.as_bytes_view();
+            if (ptr_in_range(bv.data, bv.size, old_byte_begin, old_byte_end)) {
                 ri.val_kind = 2;
-                ri.val_offset = static_cast<size_t>(bv->data - old_byte_begin);
-                ri.val_len = bv->size;
+                ri.val_offset = static_cast<size_t>(bv.data - old_byte_begin);
+                ri.val_len = bv.size;
             } else {
                 ri.val_kind = 2;
                 ri.val_offset = out.byte_pool.size();
-                ri.val_len = bv->size;
-                if (bv->size > 0 && bv->data != nullptr) {
+                ri.val_len = bv.size;
+                if (bv.size > 0 && bv.data != nullptr) {
                     out.byte_pool.insert(out.byte_pool.end(),
-                                         bv->data,
-                                         bv->data + bv->size);
+                                         bv.data,
+                                         bv.data + bv.size);
                 }
             }
         }
