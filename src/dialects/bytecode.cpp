@@ -373,6 +373,41 @@ private:
                 op == ops_.lit_map);
     }
 
+    // Returns 1 if rhs_id is a core.literal.* node (constant added to pool),
+    // 0 if not a literal node, -1 on compilation error.
+    int try_compile_literal_const(NodeId rhs_id, uint16_t depth, uint16_t& out_cidx) {
+        if (rhs_id >= mod_.nodes.size()) {
+            return 0;
+        }
+        const NodeView rhs_nv(&mod_, rhs_id);
+        const OpId rhs_op = rhs_nv.op();
+        if (rhs_op == kInvalidOp) {
+            return 0;
+        }
+        if (rhs_op == ops_.lit_null) {
+            if (depth > kMaxCompileDepth) {
+                fail(ErrorCode::DepthLimitExceeded, "AST depth limit exceeded during bytecode compilation", rhs_id);
+                return -1;
+            }
+            if (!add_constant(Value::null(), out_cidx, rhs_id)) return -1;
+            return 1;
+        }
+        if (is_value_literal_op(rhs_op)) {
+            if (depth > kMaxCompileDepth) {
+                fail(ErrorCode::DepthLimitExceeded, "AST depth limit exceeded during bytecode compilation", rhs_id);
+                return -1;
+            }
+            const AttrEntry* attr = rhs_nv.find_attr_hashed(kHashValue, "value");
+            if (attr == nullptr) {
+                fail(ErrorCode::MissingRequiredAttr, "Literal node missing 'value' attribute", rhs_id);
+                return -1;
+            }
+            if (!add_constant(attr->value, out_cidx, rhs_id)) return -1;
+            return 1;
+        }
+        return 0;
+    }
+
     bool compile_expr(NodeId id, uint16_t depth) {
         if (depth > kMaxCompileDepth) {
             fail(ErrorCode::DepthLimitExceeded, "AST depth limit exceeded during bytecode compilation", id);
@@ -483,7 +518,7 @@ private:
             return true;
         }
 
-        // 13..18. binary comparisons
+        // 13..18. binary comparisons (with fused constant-RHS superinstructions)
         auto compile_binary_expr = [&](ByteOp bop, const char* name) -> bool {
             const auto children = nv.children();
             if (children.size() < 2) {
@@ -497,16 +532,67 @@ private:
             return true;
         };
 
-        if (op != kInvalidOp && op == ops_.cmp_eq) return compile_binary_expr(ByteOp::Eq, "core.cmp.eq");
-        if (op != kInvalidOp && op == ops_.cmp_neq) return compile_binary_expr(ByteOp::Neq, "core.cmp.neq");
-        if (op != kInvalidOp && op == ops_.cmp_lt) return compile_binary_expr(ByteOp::Lt, "core.cmp.lt");
-        if (op != kInvalidOp && op == ops_.cmp_lte) return compile_binary_expr(ByteOp::Lte, "core.cmp.lte");
-        if (op != kInvalidOp && op == ops_.cmp_gt) return compile_binary_expr(ByteOp::Gt, "core.cmp.gt");
-        if (op != kInvalidOp && op == ops_.cmp_gte) return compile_binary_expr(ByteOp::Gte, "core.cmp.gte");
+        auto compile_cmp_expr = [&](ByteOp bop, ByteOp const_bop, const char* name) -> bool {
+            const auto children = nv.children();
+            if (children.size() < 2) {
+                fail(ErrorCode::ArityMismatch, std::string(name) + " requires 2 children", id);
+                return false;
+            }
+            if (!compile_expr(children[0], static_cast<uint16_t>(depth + 1))) return false;
+            uint16_t cidx = 0;
+            const int lit_status =
+                try_compile_literal_const(children[1], static_cast<uint16_t>(depth + 1), cidx);
+            if (lit_status < 0) return false;
+            if (lit_status > 0) {
+                emit(Instruction{const_bop, 0, cidx, 0}, id);
+                return true;
+            }
+            if (!compile_expr(children[1], static_cast<uint16_t>(depth + 1))) return false;
+            emit(Instruction{bop, 0, 0, 0}, id);
+            adjust_stack(-1);
+            return true;
+        };
 
-        // 19. core.cmp.prefix
+        if (op != kInvalidOp && op == ops_.cmp_eq) return compile_cmp_expr(ByteOp::Eq, ByteOp::EqConst, "core.cmp.eq");
+        if (op != kInvalidOp && op == ops_.cmp_neq) return compile_cmp_expr(ByteOp::Neq, ByteOp::NeqConst, "core.cmp.neq");
+        if (op != kInvalidOp && op == ops_.cmp_lt) return compile_cmp_expr(ByteOp::Lt, ByteOp::LtConst, "core.cmp.lt");
+        if (op != kInvalidOp && op == ops_.cmp_lte) return compile_cmp_expr(ByteOp::Lte, ByteOp::LteConst, "core.cmp.lte");
+        if (op != kInvalidOp && op == ops_.cmp_gt) return compile_cmp_expr(ByteOp::Gt, ByteOp::GtConst, "core.cmp.gt");
+        if (op != kInvalidOp && op == ops_.cmp_gte) return compile_cmp_expr(ByteOp::Gte, ByteOp::GteConst, "core.cmp.gte");
+
+        // 19. core.cmp.prefix (with fused PrefixConst when rhs is core.literal.str)
         if (op != kInvalidOp && op == ops_.cmp_prefix) {
-            return compile_binary_expr(ByteOp::Prefix, "core.cmp.prefix");
+            const auto children = nv.children();
+            if (children.size() < 2) {
+                fail(ErrorCode::ArityMismatch, "core.cmp.prefix requires 2 children", id);
+                return false;
+            }
+            if (!compile_expr(children[0], static_cast<uint16_t>(depth + 1))) return false;
+            const NodeId rhs_id = children[1];
+            if (ops_.lit_str != kInvalidOp && rhs_id < mod_.nodes.size()) {
+                const NodeView rhs_nv(&mod_, rhs_id);
+                if (rhs_nv.op() == ops_.lit_str) {
+                    if (static_cast<uint16_t>(depth + 1) > kMaxCompileDepth) {
+                        fail(ErrorCode::DepthLimitExceeded, "AST depth limit exceeded during bytecode compilation", rhs_id);
+                        return false;
+                    }
+                    const AttrEntry* attr = rhs_nv.find_attr_hashed(kHashValue, "value");
+                    if (attr == nullptr) {
+                        fail(ErrorCode::MissingRequiredAttr, "Literal node missing 'value' attribute", rhs_id);
+                        return false;
+                    }
+                    if (attr->value.type_id() == kTypeString) {
+                        uint16_t cidx = 0;
+                        if (!add_constant(attr->value, cidx, rhs_id)) return false;
+                        emit(Instruction{ByteOp::PrefixConst, 0, cidx, 0}, id);
+                        return true;
+                    }
+                }
+            }
+            if (!compile_expr(rhs_id, static_cast<uint16_t>(depth + 1))) return false;
+            emit(Instruction{ByteOp::Prefix, 0, 0, 0}, id);
+            adjust_stack(-1);
+            return true;
         }
 
         // 20. core.cmp.between
@@ -574,8 +660,34 @@ private:
             return false;
         }
 
-        // 22..25. binary arithmetic
-        if (op != kInvalidOp && op == ops_.arith_add) return compile_binary_expr(ByteOp::Add, "core.arith.add");
+        // 22..25. binary arithmetic (with fused AddLocal when rhs is core.control.var)
+        if (op != kInvalidOp && op == ops_.arith_add) {
+            const auto children = nv.children();
+            if (children.size() < 2) {
+                fail(ErrorCode::ArityMismatch, "core.arith.add requires 2 children", id);
+                return false;
+            }
+            if (!compile_expr(children[0], static_cast<uint16_t>(depth + 1))) return false;
+            const NodeId rhs_id = children[1];
+            if (ops_.ctrl_var != kInvalidOp && rhs_id < mod_.nodes.size()) {
+                const NodeView rhs_nv(&mod_, rhs_id);
+                if (rhs_nv.op() == ops_.ctrl_var) {
+                    const uint16_t slot = rhs_nv.local_slot();
+                    if (slot != kInvalidSlot) {
+                        if (static_cast<uint16_t>(depth + 1) > kMaxCompileDepth) {
+                            fail(ErrorCode::DepthLimitExceeded, "AST depth limit exceeded during bytecode compilation", rhs_id);
+                            return false;
+                        }
+                        emit(Instruction{ByteOp::AddLocal, 0, slot, 0}, id);
+                        return true;
+                    }
+                }
+            }
+            if (!compile_expr(rhs_id, static_cast<uint16_t>(depth + 1))) return false;
+            emit(Instruction{ByteOp::Add, 0, 0, 0}, id);
+            adjust_stack(-1);
+            return true;
+        }
         if (op != kInvalidOp && op == ops_.arith_sub) return compile_binary_expr(ByteOp::Sub, "core.arith.sub");
         if (op != kInvalidOp && op == ops_.arith_mul) return compile_binary_expr(ByteOp::Mul, "core.arith.mul");
         if (op != kInvalidOp && op == ops_.arith_div) return compile_binary_expr(ByteOp::Div, "core.arith.div");
@@ -684,7 +796,7 @@ private:
             const uint32_t init_ip = emit(Instruction{ByteOp::ForEachInit, 0, slot, 0}, id);
             adjust_stack(-1);
 
-            const uint32_t next_ip = emit(Instruction{ByteOp::ForEachNext, 0, slot, 0}, id);
+            const uint32_t body_ip = static_cast<uint32_t>(prog_.code.size());
 
             ++cur_loop_depth_;
             if (cur_loop_depth_ > max_loop_depth_) {
@@ -700,11 +812,10 @@ private:
                 return false;
             }
 
-            emit(Instruction{ByteOp::Jmp, 0, 0, next_ip}, id);
+            emit(Instruction{ByteOp::ForEachNext, 0, slot, body_ip}, id);
             const uint32_t end_ip = static_cast<uint32_t>(prog_.code.size());
 
             prog_.code[init_ip].b = end_ip;
-            prog_.code[next_ip].b = end_ip;
             for (uint32_t bip : loop_break_patches_.back()) {
                 prog_.code[bip].b = end_ip;
             }
@@ -918,6 +1029,7 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
         &&L_Not,
         &&L_Neg,
         &&L_Add,
+        &&L_AddLocal,
         &&L_Sub,
         &&L_Mul,
         &&L_Div,
@@ -927,7 +1039,14 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
         &&L_Lte,
         &&L_Gt,
         &&L_Gte,
+        &&L_EqConst,
+        &&L_NeqConst,
+        &&L_LtConst,
+        &&L_LteConst,
+        &&L_GtConst,
+        &&L_GteConst,
         &&L_Prefix,
+        &&L_PrefixConst,
         &&L_Between,
         &&L_InConstSet,
         &&L_InList,
@@ -1057,7 +1176,7 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
 
         VM_CASE(Add) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             if (lhs.tag() == ValueTag::Int64 && rhs.tag() == ValueTag::Int64) [[likely]] {
                 int64_t out = 0;
                 if (!checked_add_i64(lhs.as_i64(), rhs.as_i64(), out)) [[unlikely]] {
@@ -1078,9 +1197,31 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
             return make_error(ErrorCode::TypeMismatch, pc - 1);
         }
 
+        VM_CASE(AddLocal) {
+            Value& lhs = sp[-1];
+            const EvalFrame& cframe = frame;
+            const Value& rhs = cframe.slot(ins.a);
+            if (lhs.tag() == ValueTag::Int64 && rhs.tag() == ValueTag::Int64) [[likely]] {
+                int64_t out = 0;
+                if (!checked_add_i64(lhs.as_i64(), rhs.as_i64(), out)) [[unlikely]] {
+                    return make_error(ErrorCode::DomainValidationFailed, pc - 1);
+                }
+                lhs = Value::from_i64(out);
+                VM_NEXT();
+            }
+            const ValueTag ta = lhs.tag();
+            const ValueTag tb = rhs.tag();
+            if ((ta == ValueTag::Int64 || ta == ValueTag::Float64) &&
+                (tb == ValueTag::Int64 || tb == ValueTag::Float64)) {
+                lhs = Value::from_f64(to_f64(lhs) + to_f64(rhs));
+                VM_NEXT();
+            }
+            return make_error(ErrorCode::TypeMismatch, pc - 1);
+        }
+
         VM_CASE(Sub) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             if (lhs.tag() == ValueTag::Int64 && rhs.tag() == ValueTag::Int64) [[likely]] {
                 int64_t out = 0;
                 if (!checked_sub_i64(lhs.as_i64(), rhs.as_i64(), out)) [[unlikely]] {
@@ -1103,7 +1244,7 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
 
         VM_CASE(Mul) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             if (lhs.tag() == ValueTag::Int64 && rhs.tag() == ValueTag::Int64) [[likely]] {
                 int64_t out = 0;
                 if (!checked_mul_i64(lhs.as_i64(), rhs.as_i64(), out)) [[unlikely]] {
@@ -1126,7 +1267,7 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
 
         VM_CASE(Div) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             if (lhs.tag() == ValueTag::Int64 && rhs.tag() == ValueTag::Int64) [[likely]] {
                 const int64_t a = lhs.as_i64();
                 const int64_t b = rhs.as_i64();
@@ -1154,74 +1295,119 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
 
         VM_CASE(Eq) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             const bool r = compare_values_fast<CmpKind::Eq>(lhs, rhs);
-            rhs.~Value();
+            (--sp)->~Value();
             lhs = Value::from_bool(r);
-            --sp;
             VM_NEXT();
         }
 
         VM_CASE(Neq) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             const bool r = compare_values_fast<CmpKind::Neq>(lhs, rhs);
-            rhs.~Value();
+            (--sp)->~Value();
             lhs = Value::from_bool(r);
-            --sp;
             VM_NEXT();
         }
 
         VM_CASE(Lt) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             const bool r = compare_values_fast<CmpKind::Lt>(lhs, rhs);
-            rhs.~Value();
+            (--sp)->~Value();
             lhs = Value::from_bool(r);
-            --sp;
             VM_NEXT();
         }
 
         VM_CASE(Lte) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             const bool r = compare_values_fast<CmpKind::Lte>(lhs, rhs);
-            rhs.~Value();
+            (--sp)->~Value();
             lhs = Value::from_bool(r);
-            --sp;
             VM_NEXT();
         }
 
         VM_CASE(Gt) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             const bool r = compare_values_fast<CmpKind::Gt>(lhs, rhs);
-            rhs.~Value();
+            (--sp)->~Value();
             lhs = Value::from_bool(r);
-            --sp;
             VM_NEXT();
         }
 
         VM_CASE(Gte) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             const bool r = compare_values_fast<CmpKind::Gte>(lhs, rhs);
-            rhs.~Value();
+            (--sp)->~Value();
             lhs = Value::from_bool(r);
-            --sp;
+            VM_NEXT();
+        }
+
+        VM_CASE(EqConst) {
+            Value& lhs = sp[-1];
+            const bool r = compare_values_fast<CmpKind::Eq>(lhs, constants[ins.a]);
+            lhs = Value::from_bool(r);
+            VM_NEXT();
+        }
+
+        VM_CASE(NeqConst) {
+            Value& lhs = sp[-1];
+            const bool r = compare_values_fast<CmpKind::Neq>(lhs, constants[ins.a]);
+            lhs = Value::from_bool(r);
+            VM_NEXT();
+        }
+
+        VM_CASE(LtConst) {
+            Value& lhs = sp[-1];
+            const bool r = compare_values_fast<CmpKind::Lt>(lhs, constants[ins.a]);
+            lhs = Value::from_bool(r);
+            VM_NEXT();
+        }
+
+        VM_CASE(LteConst) {
+            Value& lhs = sp[-1];
+            const bool r = compare_values_fast<CmpKind::Lte>(lhs, constants[ins.a]);
+            lhs = Value::from_bool(r);
+            VM_NEXT();
+        }
+
+        VM_CASE(GtConst) {
+            Value& lhs = sp[-1];
+            const bool r = compare_values_fast<CmpKind::Gt>(lhs, constants[ins.a]);
+            lhs = Value::from_bool(r);
+            VM_NEXT();
+        }
+
+        VM_CASE(GteConst) {
+            Value& lhs = sp[-1];
+            const bool r = compare_values_fast<CmpKind::Gte>(lhs, constants[ins.a]);
+            lhs = Value::from_bool(r);
             VM_NEXT();
         }
 
         VM_CASE(Prefix) {
             Value& str = sp[-2];
-            Value& pfx = sp[-1];
+            const Value& pfx = sp[-1];
             if (str.type_id() != kTypeString || pfx.type_id() != kTypeString) [[unlikely]] {
                 return make_error(ErrorCode::TypeMismatch, pc - 1);
             }
             const bool r = str.as_string_view().starts_with(pfx.as_string_view());
-            pfx.~Value();
+            (--sp)->~Value();
             str = Value::from_bool(r);
-            --sp;
+            VM_NEXT();
+        }
+
+        VM_CASE(PrefixConst) {
+            Value& str = sp[-1];
+            if (str.type_id() != kTypeString) [[unlikely]] {
+                return make_error(ErrorCode::TypeMismatch, pc - 1);
+            }
+            const bool r = str.as_string_view().starts_with(constants[ins.a].as_string_view());
+            str = Value::from_bool(r);
             VM_NEXT();
         }
 
@@ -1247,7 +1433,7 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
 
         VM_CASE(InList) {
             Value& lhs = sp[-2];
-            Value& rhs = sp[-1];
+            const Value& rhs = sp[-1];
             if (rhs.type_id() != kTypeList) [[unlikely]] {
                 return make_error(ErrorCode::TypeMismatch, pc - 1);
             }
@@ -1261,9 +1447,8 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
                     }
                 }
             }
-            rhs.~Value();
+            (--sp)->~Value();
             lhs = Value::from_bool(found);
-            --sp;
             VM_NEXT();
         }
 
@@ -1322,18 +1507,24 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
                 pc = code + ins.b;
                 VM_NEXT();
             }
+            if (max_loop_iters == 0) [[unlikely]] {
+                return make_error(ErrorCode::ExecLoopLimitExceeded, pc - 1);
+            }
             if (lp >= loop_end) [[unlikely]] {
                 return make_error(ErrorCode::DepthLimitExceeded, pc - 1);
             }
+            const Value* const data = list->data();
+            const size_t sz = list->size();
             new (lp++) LoopFrame{
                 list,
-                list->data(),
-                list->size(),
-                0,
-                0,
+                data,
+                sz,
+                1,
+                1,
                 ins.a,
                 ins.b,
             };
+            frame.slot(ins.a) = data[0];
             (--sp)->~Value();
             VM_NEXT();
         }
@@ -1345,11 +1536,11 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
                     return make_error(ErrorCode::ExecLoopLimitExceeded, pc - 1);
                 }
                 ++lf.iterations;
-                frame.slot(lf.slot) = lf.data[lf.idx++];
+                frame.slot(ins.a) = lf.data[lf.idx++];
+                pc = code + ins.b;
                 VM_NEXT();
             }
             (--lp)->~LoopFrame();
-            pc = code + ins.b;
             VM_NEXT();
         }
 

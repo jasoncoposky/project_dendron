@@ -5,6 +5,23 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(DENDRON_ENABLE_LTO "Enable Link-Time Optimization (IPO/LTO) for Release builds" OFF)
+option(DENDRON_ENABLE_NATIVE_ARCH "Enable -march=native for local Release builds" OFF)
+
+if(DENDRON_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _dendron_ipo_ok OUTPUT _dendron_ipo_err)
+    if(_dendron_ipo_ok)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+    else()
+        message(WARNING "DENDRON_ENABLE_LTO requested but IPO not supported: ${_dendron_ipo_err}")
+    endif()
+endif()
+
+if(DENDRON_ENABLE_NATIVE_ARCH AND NOT MSVC)
+    add_compile_options(-march=native)
+endif()
+
 enable_testing()
 
 add_library(dendron_core STATIC

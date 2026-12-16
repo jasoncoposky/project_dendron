@@ -23,6 +23,7 @@ enum class ByteOp : uint8_t {
     Not,              // pop bool -> push !bool
     Neg,              // pop num -> push -num (checked INT64_MIN)
     Add,
+    AddLocal,         // add frame.slot(a) into top of stack in-place (checked i64 / f64 promotion)
     Sub,
     Mul,
     Div,              // pop rhs, lhs -> push result (checked i64 / f64 promotion)
@@ -32,7 +33,14 @@ enum class ByteOp : uint8_t {
     Lte,
     Gt,
     Gte,              // pop rhs, lhs -> push bool (numeric promotion + IEEE-754 NaN)
+    EqConst,
+    NeqConst,
+    LtConst,
+    LteConst,
+    GtConst,
+    GteConst,         // compare top of stack against constants[a] in-place -> bool
     Prefix,           // pop pfx, str -> push bool
+    PrefixConst,      // check top of stack starts_with constants[a] in-place -> bool
     Between,          // pop hi, lo, val -> push bool
     InConstSet,       // pop lhs, probe constants[a] (ValueList, O(log N) binary search if >8, NaN + mixed i64/f64 safe)
     InList,           // pop rhs(list), lhs -> push bool
@@ -40,8 +48,8 @@ enum class ByteOp : uint8_t {
     JmpIfFalse,       // pop bool; if !bool, ip = b
     JmpIfFalseKeep,   // peek bool; if !bool, ip = b; else pop (for short-circuit all_of)
     JmpIfTrueKeep,    // peek bool; if bool, ip = b; else pop (for short-circuit any_of)
-    ForEachInit,      // pop iterable(ValueList) -> push LoopFrame{list, idx=0, slot=a, end_ip=b}
-    ForEachNext,      // advance top LoopFrame; if idx < size: frame.slot(slot) = (*list)[idx++], continue; else pop LoopFrame & ip = b
+    ForEachInit,      // pop iterable(ValueList); if empty ip = b; else check limit, push LoopFrame{idx=1, iters=1, slot=a, end_ip=b}, frame.slot(a)=data[0]
+    ForEachNext,      // top LoopFrame: if idx < size: check limit, ++iters, frame.slot(a)=data[idx++], ip = b; else pop LoopFrame & fall through
     ForEachBreak,     // pop LoopFrame & ip = b (or ExecSignal::Break if outside loop)
     Delay,            // schedule AsyncTask{module, body=b, frame.materialize()} with delay_ms = constants[a].as_i64()
     CallHostExpr,     // call host_expr_calls[b].fn(exec_ctx, NodeView(mod, node_id)) -> push result
