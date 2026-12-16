@@ -98,3 +98,32 @@ target_compile_options(test_codec_lite3 PRIVATE
     -Wextra
 )
 add_test(NAME test_codec_lite3 COMMAND test_codec_lite3)
+
+add_executable(pep_policy_demo examples/pep_policy_demo.cpp)
+target_link_libraries(pep_policy_demo PRIVATE dendron_dialects dendron_codec_lite3)
+target_compile_options(pep_policy_demo PRIVATE
+    -fno-rtti
+    -Wall
+    -Wextra
+)
+add_test(NAME pep_policy_demo COMMAND pep_policy_demo)
+
+add_executable(genquery_demo examples/genquery_demo.cpp)
+target_link_libraries(genquery_demo PRIVATE dendron_dialects)
+target_compile_options(genquery_demo PRIVATE
+    -fno-rtti
+    -fno-exceptions
+    -Wall
+    -Wextra
+)
+add_test(NAME genquery_demo COMMAND genquery_demo)
+
+add_executable(smt_lowering_demo examples/smt_lowering_demo.cpp)
+target_link_libraries(smt_lowering_demo PRIVATE dendron_dialects)
+target_compile_options(smt_lowering_demo PRIVATE
+    -fno-rtti
+    -fno-exceptions
+    -Wall
+    -Wextra
+)
+add_test(NAME smt_lowering_demo COMMAND smt_lowering_demo)
