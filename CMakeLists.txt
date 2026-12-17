@@ -58,43 +58,10 @@ target_compile_options(dendron_dialects PRIVATE
     -Wextra
 )
 
-function(dendron_add_core_test target_name source_file)
-    add_executable(${target_name} ${source_file})
-    target_link_libraries(${target_name} PRIVATE dendron_core)
-    target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_compile_options(${target_name} PRIVATE
-        -fno-rtti
-        -fno-exceptions
-        -Wall
-        -Wextra
-    )
-    add_test(NAME ${target_name} COMMAND ${target_name})
-endfunction()
-
-dendron_add_core_test(test_value_and_ir tests/test_value_and_ir.cpp)
-dendron_add_core_test(test_schema tests/test_schema.cpp)
-dendron_add_core_test(test_validator tests/test_validator.cpp)
-
-function(dendron_add_dialect_test target_name source_file)
-    add_executable(${target_name} ${source_file})
-    target_link_libraries(${target_name} PRIVATE dendron_dialects)
-    target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_compile_options(${target_name} PRIVATE
-        -fno-rtti
-        -fno-exceptions
-        -Wall
-        -Wextra
-    )
-    add_test(NAME ${target_name} COMMAND ${target_name})
-endfunction()
-
-dendron_add_dialect_test(test_passes tests/test_passes.cpp)
-dendron_add_dialect_test(test_engine tests/test_engine.cpp)
-dendron_add_dialect_test(test_zero_alloc tests/test_zero_alloc.cpp)
-dendron_add_dialect_test(test_bytecode tests/test_bytecode.cpp)
-
 set(LITE3CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../lib/lite3-cpp" CACHE PATH "Path to lite3-cpp")
-add_subdirectory(${LITE3CPP_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lite3-cpp EXCLUDE_FROM_ALL)
+if(NOT TARGET lite3-cpp)
+    add_subdirectory(${LITE3CPP_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lite3-cpp EXCLUDE_FROM_ALL)
+endif()
 
 add_library(dendron_codec_lite3 STATIC
     src/codec_lite3/codec_lite3.cpp
@@ -108,49 +75,94 @@ target_compile_options(dendron_codec_lite3 PRIVATE
     -Wextra
 )
 
-add_executable(test_codec_lite3 tests/test_codec_lite3.cpp)
-target_link_libraries(test_codec_lite3 PRIVATE dendron_codec_lite3 dendron_dialects)
-target_include_directories(test_codec_lite3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-target_compile_options(test_codec_lite3 PRIVATE
-    -fno-rtti
-    -Wall
-    -Wextra
-)
-add_test(NAME test_codec_lite3 COMMAND test_codec_lite3)
+set(_dendron_is_top_level OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_dendron_is_top_level ON)
+endif()
+option(DENDRON_BUILD_TESTS "Build project_dendron tests, demos, and benchmarks" ${_dendron_is_top_level})
 
-add_executable(pep_policy_demo examples/pep_policy_demo.cpp)
-target_link_libraries(pep_policy_demo PRIVATE dendron_dialects dendron_codec_lite3)
-target_compile_options(pep_policy_demo PRIVATE
-    -fno-rtti
-    -Wall
-    -Wextra
-)
-add_test(NAME pep_policy_demo COMMAND pep_policy_demo)
+if(DENDRON_BUILD_TESTS)
+    enable_testing()
 
-add_executable(genquery_demo examples/genquery_demo.cpp)
-target_link_libraries(genquery_demo PRIVATE dendron_dialects)
-target_compile_options(genquery_demo PRIVATE
-    -fno-rtti
-    -fno-exceptions
-    -Wall
-    -Wextra
-)
-add_test(NAME genquery_demo COMMAND genquery_demo)
+    function(dendron_add_core_test target_name source_file)
+        add_executable(${target_name} ${source_file})
+        target_link_libraries(${target_name} PRIVATE dendron_core)
+        target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(${target_name} PRIVATE
+            -fno-rtti
+            -fno-exceptions
+            -Wall
+            -Wextra
+        )
+        add_test(NAME ${target_name} COMMAND ${target_name})
+    endfunction()
 
-add_executable(smt_lowering_demo examples/smt_lowering_demo.cpp)
-target_link_libraries(smt_lowering_demo PRIVATE dendron_dialects)
-target_compile_options(smt_lowering_demo PRIVATE
-    -fno-rtti
-    -fno-exceptions
-    -Wall
-    -Wextra
-)
-add_test(NAME smt_lowering_demo COMMAND smt_lowering_demo)
+    dendron_add_core_test(test_value_and_ir tests/test_value_and_ir.cpp)
+    dendron_add_core_test(test_schema tests/test_schema.cpp)
+    dendron_add_core_test(test_validator tests/test_validator.cpp)
 
-add_executable(bench_dendron benchmarks/bench_dendron.cpp)
-target_link_libraries(bench_dendron PRIVATE dendron_dialects dendron_codec_lite3)
-target_compile_options(bench_dendron PRIVATE
-    -fno-rtti
-    -Wall
-    -Wextra
-)
+    function(dendron_add_dialect_test target_name source_file)
+        add_executable(${target_name} ${source_file})
+        target_link_libraries(${target_name} PRIVATE dendron_dialects)
+        target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(${target_name} PRIVATE
+            -fno-rtti
+            -fno-exceptions
+            -Wall
+            -Wextra
+        )
+        add_test(NAME ${target_name} COMMAND ${target_name})
+    endfunction()
+
+    dendron_add_dialect_test(test_passes tests/test_passes.cpp)
+    dendron_add_dialect_test(test_engine tests/test_engine.cpp)
+    dendron_add_dialect_test(test_zero_alloc tests/test_zero_alloc.cpp)
+    dendron_add_dialect_test(test_bytecode tests/test_bytecode.cpp)
+
+    add_executable(test_codec_lite3 tests/test_codec_lite3.cpp)
+    target_link_libraries(test_codec_lite3 PRIVATE dendron_codec_lite3 dendron_dialects)
+    target_include_directories(test_codec_lite3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_options(test_codec_lite3 PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_codec_lite3 COMMAND test_codec_lite3)
+
+    add_executable(pep_policy_demo examples/pep_policy_demo.cpp)
+    target_link_libraries(pep_policy_demo PRIVATE dendron_dialects dendron_codec_lite3)
+    target_compile_options(pep_policy_demo PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+    add_test(NAME pep_policy_demo COMMAND pep_policy_demo)
+
+    add_executable(genquery_demo examples/genquery_demo.cpp)
+    target_link_libraries(genquery_demo PRIVATE dendron_dialects)
+    target_compile_options(genquery_demo PRIVATE
+        -fno-rtti
+        -fno-exceptions
+        -Wall
+        -Wextra
+    )
+    add_test(NAME genquery_demo COMMAND genquery_demo)
+
+    add_executable(smt_lowering_demo examples/smt_lowering_demo.cpp)
+    target_link_libraries(smt_lowering_demo PRIVATE dendron_dialects)
+    target_compile_options(smt_lowering_demo PRIVATE
+        -fno-rtti
+        -fno-exceptions
+        -Wall
+        -Wextra
+    )
+    add_test(NAME smt_lowering_demo COMMAND smt_lowering_demo)
+
+    add_executable(bench_dendron benchmarks/bench_dendron.cpp)
+    target_link_libraries(bench_dendron PRIVATE dendron_dialects dendron_codec_lite3)
+    target_compile_options(bench_dendron PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+endif()
