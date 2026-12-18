@@ -7,6 +7,7 @@
 #include "exception.hpp"
 #include "node.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@ using lite3cpp::HashedKey;
 using lite3cpp::Type;
 
 inline constexpr uint32_t kMaxCopyDepth = 32;
+inline constexpr uint32_t kMaxCopyEntries = 65536;
 inline constexpr size_t kRenameStackBufSize = 256;
 
 inline constexpr uint32_t kHashPath = djb2_hash("path");
@@ -49,6 +51,22 @@ inline bool is_valid_object_view(BufferView view) noexcept {
     const auto* root_packed =
         reinterpret_cast<const lite3cpp::PackedNodeLayout*>(view.data());
     return lite3cpp::NodeView(root_packed).type() == Type::Object;
+}
+
+inline bool view_overlaps_buffer(BufferView view, const Buffer& buf) noexcept {
+    if (view.empty() || view.data() == nullptr || buf.is_view()) {
+        return false;
+    }
+    const uint8_t* bptr = buf.data();
+    const size_t blen = std::max(buf.size(), buf.capacity());
+    if (bptr == nullptr || blen == 0) {
+        return false;
+    }
+    const std::uintptr_t v_lo = reinterpret_cast<std::uintptr_t>(view.data());
+    const std::uintptr_t v_hi = v_lo + view.size();
+    const std::uintptr_t b_lo = reinterpret_cast<std::uintptr_t>(bptr);
+    const std::uintptr_t b_hi = b_lo + blen;
+    return v_lo < b_hi && b_lo < v_hi;
 }
 
 struct ResolvedPath {
@@ -137,162 +155,193 @@ inline Value read_value_from_view(BufferView view,
 // Writing dendron::Value -> lite3cpp::Buffer
 // ============================================================================
 
-bool write_value_to_obj(Buffer& out,
-                        size_t obj_ofs,
-                        const HashedKey& hk,
-                        const Value& val,
-                        uint32_t depth);
+ErrorCode write_value_to_obj(Buffer& out,
+                             size_t obj_ofs,
+                             const HashedKey& hk,
+                             const Value& val,
+                             uint32_t depth,
+                             uint32_t& remaining_ops);
 
-bool append_value_to_arr(Buffer& out, size_t arr_ofs, const Value& val, uint32_t depth) {
+ErrorCode append_value_to_arr(Buffer& out,
+                              size_t arr_ofs,
+                              const Value& val,
+                              uint32_t depth,
+                              uint32_t& remaining_ops) {
     if (depth > kMaxCopyDepth) {
-        return false;
+        return ErrorCode::DepthLimitExceeded;
     }
+    if (remaining_ops == 0) {
+        return ErrorCode::ExecStepLimitExceeded;
+    }
+    --remaining_ops;
+
     switch (val.tag()) {
         case ValueTag::Null:
             out.arr_append_null(arr_ofs);
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::Bool:
             out.arr_append_bool(arr_ofs, val.as_bool());
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::Int64:
             out.arr_append_i64(arr_ofs, val.as_i64());
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::Float64:
             out.arr_append_f64(arr_ofs, val.as_f64());
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::StringView:
         case ValueTag::OwnedString:
             out.arr_append_str(arr_ofs, val.as_string_view());
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::BytesView:
         case ValueTag::OwnedBytes: {
             const BytesView bv = val.as_bytes_view();
             out.arr_append_bytes(
                 arr_ofs,
                 std::span<const std::byte>(reinterpret_cast<const std::byte*>(bv.data), bv.size));
-            return true;
+            return ErrorCode::Ok;
         }
         case ValueTag::List: {
             if (depth >= kMaxCopyDepth) {
-                return false;
+                return ErrorCode::DepthLimitExceeded;
             }
             const size_t child_arr = out.arr_append_arr(arr_ofs);
             if (const auto& list = val.as_list()) {
                 for (const Value& elem : *list) {
-                    if (!append_value_to_arr(out, child_arr, elem, depth + 1)) {
-                        return false;
+                    const ErrorCode ec =
+                        append_value_to_arr(out, child_arr, elem, depth + 1, remaining_ops);
+                    if (ec != ErrorCode::Ok) {
+                        return ec;
                     }
                 }
             }
-            return true;
+            return ErrorCode::Ok;
         }
         case ValueTag::Map: {
             if (depth >= kMaxCopyDepth) {
-                return false;
+                return ErrorCode::DepthLimitExceeded;
             }
             const size_t child_obj = out.arr_append_obj(arr_ofs);
             if (const auto& map = val.as_map()) {
                 for (const auto& [k, v] : *map) {
-                    if (!write_value_to_obj(out, child_obj, HashedKey(k), v, depth + 1)) {
-                        return false;
+                    const ErrorCode ec =
+                        write_value_to_obj(out, child_obj, HashedKey(k), v, depth + 1, remaining_ops);
+                    if (ec != ErrorCode::Ok) {
+                        return ec;
                     }
                 }
             }
-            return true;
+            return ErrorCode::Ok;
         }
         case ValueTag::Opaque:
-            return false;
+            return ErrorCode::TypeMismatch;
     }
-    return false;
+    return ErrorCode::TypeMismatch;
 }
 
-bool write_value_to_obj(Buffer& out,
-                        size_t obj_ofs,
-                        const HashedKey& hk,
-                        const Value& val,
-                        uint32_t depth) {
+ErrorCode write_value_to_obj(Buffer& out,
+                             size_t obj_ofs,
+                             const HashedKey& hk,
+                             const Value& val,
+                             uint32_t depth,
+                             uint32_t& remaining_ops) {
     if (depth > kMaxCopyDepth) {
-        return false;
+        return ErrorCode::DepthLimitExceeded;
     }
+    if (remaining_ops == 0) {
+        return ErrorCode::ExecStepLimitExceeded;
+    }
+    --remaining_ops;
+
     switch (val.tag()) {
         case ValueTag::Null:
             out.set_null(obj_ofs, hk);
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::Bool:
             out.set_bool(obj_ofs, hk, val.as_bool());
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::Int64:
             out.set_i64(obj_ofs, hk, val.as_i64());
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::Float64:
             out.set_f64(obj_ofs, hk, val.as_f64());
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::StringView:
         case ValueTag::OwnedString:
             out.set_str(obj_ofs, hk, val.as_string_view());
-            return true;
+            return ErrorCode::Ok;
         case ValueTag::BytesView:
         case ValueTag::OwnedBytes: {
             const BytesView bv = val.as_bytes_view();
             out.set_bytes(
                 obj_ofs, hk,
                 std::span<const std::byte>(reinterpret_cast<const std::byte*>(bv.data), bv.size));
-            return true;
+            return ErrorCode::Ok;
         }
         case ValueTag::List: {
             if (depth >= kMaxCopyDepth) {
-                return false;
+                return ErrorCode::DepthLimitExceeded;
             }
             const size_t child_arr = out.set_arr(obj_ofs, hk);
             if (const auto& list = val.as_list()) {
                 for (const Value& elem : *list) {
-                    if (!append_value_to_arr(out, child_arr, elem, depth + 1)) {
-                        return false;
+                    const ErrorCode ec =
+                        append_value_to_arr(out, child_arr, elem, depth + 1, remaining_ops);
+                    if (ec != ErrorCode::Ok) {
+                        return ec;
                     }
                 }
             }
-            return true;
+            return ErrorCode::Ok;
         }
         case ValueTag::Map: {
             if (depth >= kMaxCopyDepth) {
-                return false;
+                return ErrorCode::DepthLimitExceeded;
             }
             const size_t child_obj = out.set_obj(obj_ofs, hk);
             if (const auto& map = val.as_map()) {
                 for (const auto& [k, v] : *map) {
-                    if (!write_value_to_obj(out, child_obj, HashedKey(k), v, depth + 1)) {
-                        return false;
+                    const ErrorCode ec =
+                        write_value_to_obj(out, child_obj, HashedKey(k), v, depth + 1, remaining_ops);
+                    if (ec != ErrorCode::Ok) {
+                        return ec;
                     }
                 }
             }
-            return true;
+            return ErrorCode::Ok;
         }
         case ValueTag::Opaque:
-            return false;
+            return ErrorCode::TypeMismatch;
     }
-    return false;
+    return ErrorCode::TypeMismatch;
 }
 
 // ============================================================================
 // Recursive BufferView -> Buffer Subtree Copy (Zero-Intermediate-DOM)
 // ============================================================================
 
-bool copy_object_contents(BufferView src,
-                          size_t src_ofs,
-                          Buffer& dst,
-                          size_t dst_ofs,
-                          uint32_t depth);
+ErrorCode copy_object_contents(BufferView src,
+                               size_t src_ofs,
+                               Buffer& dst,
+                               size_t dst_ofs,
+                               uint32_t depth,
+                               uint32_t& remaining_ops);
 
-bool copy_array_contents(BufferView src,
-                         size_t src_ofs,
-                         Buffer& dst,
-                         size_t dst_ofs,
-                         uint32_t depth) {
+ErrorCode copy_array_contents(BufferView src,
+                              size_t src_ofs,
+                              Buffer& dst,
+                              size_t dst_ofs,
+                              uint32_t depth,
+                              uint32_t& remaining_ops) {
     if (depth > kMaxCopyDepth) {
-        return false;
+        return ErrorCode::DepthLimitExceeded;
     }
     const uint32_t count = src.arr_size(src_ofs);
     for (uint32_t i = 0; i < count; ++i) {
+        if (remaining_ops == 0) {
+            return ErrorCode::ExecStepLimitExceeded;
+        }
+        --remaining_ops;
+
         const Type t = src.arr_get_type(src_ofs, i);
         switch (t) {
             case Type::Null:
@@ -300,141 +349,154 @@ bool copy_array_contents(BufferView src,
                 break;
             case Type::Bool: {
                 const auto v = src.arr_try_get_bool(src_ofs, i);
-                if (!v.has_value()) return false;
+                if (!v.has_value()) return ErrorCode::WireDecodeError;
                 dst.arr_append_bool(dst_ofs, *v);
                 break;
             }
             case Type::Int64: {
                 const auto v = src.arr_try_get_i64(src_ofs, i);
-                if (!v.has_value()) return false;
+                if (!v.has_value()) return ErrorCode::WireDecodeError;
                 dst.arr_append_i64(dst_ofs, *v);
                 break;
             }
             case Type::Float64: {
                 const auto v = src.arr_try_get_f64(src_ofs, i);
-                if (!v.has_value()) return false;
+                if (!v.has_value()) return ErrorCode::WireDecodeError;
                 dst.arr_append_f64(dst_ofs, *v);
                 break;
             }
             case Type::String: {
                 const auto v = src.arr_try_get_str(src_ofs, i);
-                if (!v.has_value()) return false;
+                if (!v.has_value()) return ErrorCode::WireDecodeError;
                 dst.arr_append_str(dst_ofs, *v);
                 break;
             }
             case Type::Bytes: {
                 const auto v = src.arr_try_get_bytes(src_ofs, i);
-                if (!v.has_value()) return false;
+                if (!v.has_value()) return ErrorCode::WireDecodeError;
                 dst.arr_append_bytes(dst_ofs, *v);
                 break;
             }
             case Type::Object: {
-                if (depth >= kMaxCopyDepth) return false;
+                if (depth >= kMaxCopyDepth) return ErrorCode::DepthLimitExceeded;
                 const auto sub_ofs = src.arr_try_get_obj(src_ofs, i);
-                if (!sub_ofs.has_value()) return false;
+                if (!sub_ofs.has_value()) return ErrorCode::WireDecodeError;
                 const size_t dst_sub = dst.arr_append_obj(dst_ofs);
-                if (!copy_object_contents(src, *sub_ofs, dst, dst_sub, depth + 1)) {
-                    return false;
+                const ErrorCode ec =
+                    copy_object_contents(src, *sub_ofs, dst, dst_sub, depth + 1, remaining_ops);
+                if (ec != ErrorCode::Ok) {
+                    return ec;
                 }
                 break;
             }
             case Type::Array: {
-                if (depth >= kMaxCopyDepth) return false;
+                if (depth >= kMaxCopyDepth) return ErrorCode::DepthLimitExceeded;
                 const auto sub_ofs = src.arr_try_get_arr(src_ofs, i);
-                if (!sub_ofs.has_value()) return false;
+                if (!sub_ofs.has_value()) return ErrorCode::WireDecodeError;
                 const size_t dst_sub = dst.arr_append_arr(dst_ofs);
-                if (!copy_array_contents(src, *sub_ofs, dst, dst_sub, depth + 1)) {
-                    return false;
+                const ErrorCode ec =
+                    copy_array_contents(src, *sub_ofs, dst, dst_sub, depth + 1, remaining_ops);
+                if (ec != ErrorCode::Ok) {
+                    return ec;
                 }
                 break;
             }
             default:
-                return false;
+                return ErrorCode::WireDecodeError;
         }
     }
-    return true;
+    return ErrorCode::Ok;
 }
 
-bool copy_field_from_view(BufferView src,
-                          size_t src_obj_ofs,
-                          const HashedKey& src_hk,
-                          Type src_type,
-                          Buffer& dst,
-                          size_t dst_obj_ofs,
-                          const HashedKey& dst_hk,
-                          uint32_t depth) {
+ErrorCode copy_field_from_view(BufferView src,
+                               size_t src_obj_ofs,
+                               const HashedKey& src_hk,
+                               Type src_type,
+                               Buffer& dst,
+                               size_t dst_obj_ofs,
+                               const HashedKey& dst_hk,
+                               uint32_t depth,
+                               uint32_t& remaining_ops) {
     if (depth > kMaxCopyDepth) {
-        return false;
+        return ErrorCode::DepthLimitExceeded;
     }
+    if (remaining_ops == 0) {
+        return ErrorCode::ExecStepLimitExceeded;
+    }
+    --remaining_ops;
+
     switch (src_type) {
         case Type::Null:
             dst.set_null(dst_obj_ofs, dst_hk);
-            return true;
+            return ErrorCode::Ok;
         case Type::Bool: {
             const auto v = src.try_get_bool(src_obj_ofs, src_hk);
-            if (!v.has_value()) return false;
+            if (!v.has_value()) return ErrorCode::WireDecodeError;
             dst.set_bool(dst_obj_ofs, dst_hk, *v);
-            return true;
+            return ErrorCode::Ok;
         }
         case Type::Int64: {
             const auto v = src.try_get_i64(src_obj_ofs, src_hk);
-            if (!v.has_value()) return false;
+            if (!v.has_value()) return ErrorCode::WireDecodeError;
             dst.set_i64(dst_obj_ofs, dst_hk, *v);
-            return true;
+            return ErrorCode::Ok;
         }
         case Type::Float64: {
             const auto v = src.try_get_f64(src_obj_ofs, src_hk);
-            if (!v.has_value()) return false;
+            if (!v.has_value()) return ErrorCode::WireDecodeError;
             dst.set_f64(dst_obj_ofs, dst_hk, *v);
-            return true;
+            return ErrorCode::Ok;
         }
         case Type::String: {
             const auto v = src.try_get_str(src_obj_ofs, src_hk);
-            if (!v.has_value()) return false;
+            if (!v.has_value()) return ErrorCode::WireDecodeError;
             dst.set_str(dst_obj_ofs, dst_hk, *v);
-            return true;
+            return ErrorCode::Ok;
         }
         case Type::Bytes: {
             const auto v = src.try_get_bytes(src_obj_ofs, src_hk);
-            if (!v.has_value()) return false;
+            if (!v.has_value()) return ErrorCode::WireDecodeError;
             dst.set_bytes(dst_obj_ofs, dst_hk, *v);
-            return true;
+            return ErrorCode::Ok;
         }
         case Type::Object: {
-            if (depth >= kMaxCopyDepth) return false;
+            if (depth >= kMaxCopyDepth) return ErrorCode::DepthLimitExceeded;
             const auto sub_ofs = src.try_get_obj(src_obj_ofs, src_hk);
-            if (!sub_ofs.has_value()) return false;
+            if (!sub_ofs.has_value()) return ErrorCode::WireDecodeError;
             const size_t dst_sub = dst.set_obj(dst_obj_ofs, dst_hk);
-            return copy_object_contents(src, *sub_ofs, dst, dst_sub, depth + 1);
+            return copy_object_contents(src, *sub_ofs, dst, dst_sub, depth + 1, remaining_ops);
         }
         case Type::Array: {
-            if (depth >= kMaxCopyDepth) return false;
+            if (depth >= kMaxCopyDepth) return ErrorCode::DepthLimitExceeded;
             const auto sub_ofs = src.try_get_arr(src_obj_ofs, src_hk);
-            if (!sub_ofs.has_value()) return false;
+            if (!sub_ofs.has_value()) return ErrorCode::WireDecodeError;
             const size_t dst_sub = dst.set_arr(dst_obj_ofs, dst_hk);
-            return copy_array_contents(src, *sub_ofs, dst, dst_sub, depth + 1);
+            return copy_array_contents(src, *sub_ofs, dst, dst_sub, depth + 1, remaining_ops);
         }
         default:
-            return false;
+            return ErrorCode::WireDecodeError;
     }
 }
 
-bool copy_object_contents(BufferView src,
-                          size_t src_ofs,
-                          Buffer& dst,
-                          size_t dst_ofs,
-                          uint32_t depth) {
+ErrorCode copy_object_contents(BufferView src,
+                               size_t src_ofs,
+                               Buffer& dst,
+                               size_t dst_ofs,
+                               uint32_t depth,
+                               uint32_t& remaining_ops) {
     if (depth > kMaxCopyDepth) {
-        return false;
+        return ErrorCode::DepthLimitExceeded;
     }
     const auto end = src.end(src_ofs);
     for (auto it = src.begin(src_ofs); it != end; ++it) {
         const HashedKey hk(it->key);
-        if (!copy_field_from_view(src, src_ofs, hk, it->value_type, dst, dst_ofs, hk, depth)) {
-            return false;
+        const ErrorCode ec = copy_field_from_view(
+            src, src_ofs, hk, it->value_type, dst, dst_ofs, hk, depth, remaining_ops);
+        if (ec != ErrorCode::Ok) {
+            return ec;
         }
     }
-    return true;
+    return ErrorCode::Ok;
 }
 
 // ============================================================================
@@ -554,8 +616,10 @@ ExecSignal handle_lens_set(ExecContext& ctx, NodeView node) {
             return ExecSignal::Error;
         }
         const HashedKey hk(key_attr->value.as_string_view());
-        if (!write_value_to_obj(*lctx->out, 0, hk, val, 0)) {
-            ctx.set_error(ErrorCode::DepthLimitExceeded, node.id());
+        uint32_t remaining_ops = kMaxCopyEntries;
+        const ErrorCode ec = write_value_to_obj(*lctx->out, 0, hk, val, 0, remaining_ops);
+        if (ec != ErrorCode::Ok) {
+            ctx.set_error(ec, node.id());
             return ExecSignal::Error;
         }
         return ExecSignal::Continue;
@@ -596,8 +660,10 @@ ExecSignal handle_lens_set_if_missing(ExecContext& ctx, NodeView node) {
         if (ctx.has_error()) {
             return ExecSignal::Error;
         }
-        if (!write_value_to_obj(*lctx->out, 0, hk, val, 0)) {
-            ctx.set_error(ErrorCode::DepthLimitExceeded, node.id());
+        uint32_t remaining_ops = kMaxCopyEntries;
+        const ErrorCode ec = write_value_to_obj(*lctx->out, 0, hk, val, 0, remaining_ops);
+        if (ec != ErrorCode::Ok) {
+            ctx.set_error(ec, node.id());
             return ExecSignal::Error;
         }
         return ExecSignal::Continue;
@@ -643,9 +709,11 @@ ExecSignal handle_lens_copy_field(ExecContext& ctx, NodeView node) {
                 : path_leaf_segment(src_path);
         const HashedKey dst_hk(dst_key);
 
-        if (!copy_field_from_view(
-                lctx->in, rp.parent_ofs, src_hk, src_type, *lctx->out, 0, dst_hk, 0)) {
-            ctx.set_error(ErrorCode::DepthLimitExceeded, node.id());
+        uint32_t remaining_ops = kMaxCopyEntries;
+        const ErrorCode ec = copy_field_from_view(
+            lctx->in, rp.parent_ofs, src_hk, src_type, *lctx->out, 0, dst_hk, 0, remaining_ops);
+        if (ec != ErrorCode::Ok) {
+            ctx.set_error(ec, node.id());
             return ExecSignal::Error;
         }
         return ExecSignal::Continue;
@@ -672,8 +740,10 @@ ExecSignal handle_lens_copy_all(ExecContext& ctx, NodeView node) {
             ctx.set_error(ErrorCode::WireDecodeError, node.id());
             return ExecSignal::Error;
         }
-        if (!copy_object_contents(lctx->in, 0, *lctx->out, 0, 0)) {
-            ctx.set_error(ErrorCode::DepthLimitExceeded, node.id());
+        uint32_t remaining_ops = kMaxCopyEntries;
+        const ErrorCode ec = copy_object_contents(lctx->in, 0, *lctx->out, 0, 0, remaining_ops);
+        if (ec != ErrorCode::Ok) {
+            ctx.set_error(ec, node.id());
             return ExecSignal::Error;
         }
         return ExecSignal::Continue;
@@ -706,6 +776,7 @@ ExecSignal handle_lens_copy_all_except(ExecContext& ctx, NodeView node) {
             return ExecSignal::Error;
         }
         const ValueList& excluded = keys_attr->value.as_list();
+        uint32_t remaining_ops = kMaxCopyEntries;
         const auto end = lctx->in.end(0);
         for (auto it = lctx->in.begin(0); it != end; ++it) {
             const std::string_view key = it->key;
@@ -722,8 +793,10 @@ ExecSignal handle_lens_copy_all_except(ExecContext& ctx, NodeView node) {
                 continue;
             }
             const HashedKey hk(key);
-            if (!copy_field_from_view(lctx->in, 0, hk, it->value_type, *lctx->out, 0, hk, 0)) {
-                ctx.set_error(ErrorCode::DepthLimitExceeded, node.id());
+            const ErrorCode ec = copy_field_from_view(
+                lctx->in, 0, hk, it->value_type, *lctx->out, 0, hk, 0, remaining_ops);
+            if (ec != ErrorCode::Ok) {
+                ctx.set_error(ec, node.id());
                 return ExecSignal::Error;
             }
         }
@@ -865,12 +938,17 @@ ExecSignal handle_lens_rename(ExecContext& ctx, NodeView node) {
             case Type::Array: {
                 Buffer tmp;
                 tmp.init_object();
-                if (!copy_field_from_view(out.view(), 0, from_hk, t, tmp, 0, to_hk, 0)) {
-                    ctx.set_error(ErrorCode::DepthLimitExceeded, node.id());
+                uint32_t remaining_ops = kMaxCopyEntries;
+                ErrorCode ec =
+                    copy_field_from_view(out.view(), 0, from_hk, t, tmp, 0, to_hk, 0, remaining_ops);
+                if (ec != ErrorCode::Ok) {
+                    ctx.set_error(ec, node.id());
                     return ExecSignal::Error;
                 }
-                if (!copy_field_from_view(tmp.view(), 0, to_hk, t, out, 0, to_hk, 0)) {
-                    ctx.set_error(ErrorCode::DepthLimitExceeded, node.id());
+                remaining_ops = kMaxCopyEntries;
+                ec = copy_field_from_view(tmp.view(), 0, to_hk, t, out, 0, to_hk, 0, remaining_ops);
+                if (ec != ErrorCode::Ok) {
+                    ctx.set_error(ec, node.id());
                     return ExecSignal::Error;
                 }
                 break;
@@ -920,8 +998,10 @@ ExecSignal handle_lens_mask(ExecContext& ctx, NodeView node) {
         if (ctx.has_error()) {
             return ExecSignal::Error;
         }
-        if (!write_value_to_obj(*lctx->out, 0, hk, replacement, 0)) {
-            ctx.set_error(ErrorCode::DepthLimitExceeded, node.id());
+        uint32_t remaining_ops = kMaxCopyEntries;
+        const ErrorCode ec = write_value_to_obj(*lctx->out, 0, hk, replacement, 0, remaining_ops);
+        if (ec != ErrorCode::Ok) {
+            ctx.set_error(ec, node.id());
             return ExecSignal::Error;
         }
         return ExecSignal::Continue;
@@ -1168,6 +1248,10 @@ ExecResult CompiledLens::apply(lite3cpp::BufferView in,
     err.error = ErrorCode::WireDecodeError;
 
     try {
+        if (view_overlaps_buffer(in, out) || view_overlaps_buffer(ctx, out)) {
+            err.error = ErrorCode::DomainValidationFailed;
+            return err;
+        }
         if (!program_) {
             out.clear();
             err.error = ErrorCode::MissingHandler;

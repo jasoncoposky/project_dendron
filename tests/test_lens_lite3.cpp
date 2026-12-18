@@ -2,7 +2,9 @@
 
 #include "dendron/ast.hpp"
 #include "dendron/codec_lite3.hpp"
+#include "dendron/dialects.hpp"
 #include "dendron/lens_lite3.hpp"
+#include "dendron/pass.hpp"
 
 #include "buffer.hpp"
 
@@ -447,5 +449,336 @@ TEST(lens_reusable_output_buffer_and_error_safety) {
         ExecResult res = compiled.value()->apply(arr_buf, out);
         ASSERT_FALSE(res.ok());
         ASSERT_EQ(out.size(), 0u);
+    }
+}
+
+TEST(lens_aliasing_rejection) {
+    auto schema = default_lens_schema();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    AstBuilder b;
+    NodeId root = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+    b.add_root(root);
+
+    auto compiled = CompiledLens::compile(b.build_mutable(), schema);
+    ASSERT_TRUE(compiled.ok());
+
+    // 1. in aliases out: apply(buf, buf) must fail with DomainValidationFailed without wiping buf.
+    {
+        lite3cpp::Buffer buf;
+        buf.init_object();
+        buf.set_str(0, hk("keep"), "intact");
+        buf.set_i64(0, hk("num"), 42);
+
+        ExecResult res = compiled.value()->apply(buf, buf);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.signal, ExecSignal::Error);
+        ASSERT_EQ(res.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(*buf.try_get_str(0, hk("keep")), "intact");
+        ASSERT_EQ(*buf.try_get_i64(0, hk("num")), 42);
+    }
+
+    // 2. ctx aliases out: apply(in, out, &out) must fail with DomainValidationFailed without wiping out.
+    {
+        lite3cpp::Buffer in;
+        in.init_object();
+        in.set_str(0, hk("a"), "b");
+
+        lite3cpp::Buffer out;
+        out.init_object();
+        out.set_str(0, hk("role"), "admin");
+
+        ExecResult res = compiled.value()->apply(in, out, &out);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.signal, ExecSignal::Error);
+        ASSERT_EQ(res.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(*out.try_get_str(0, hk("role")), "admin");
+    }
+}
+
+TEST(lens_rename_all_types_and_edge_cases) {
+    auto schema = default_lens_schema();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    const std::string long_str(512, 'X');
+    std::vector<std::byte> long_bytes(512);
+    for (size_t i = 0; i < long_bytes.size(); ++i) {
+        long_bytes[i] = static_cast<std::byte>(i & 0xFFu);
+    }
+
+    lite3cpp::Buffer in;
+    in.init_object();
+    const size_t obj_ofs = in.set_obj(0, hk("old_obj"));
+    in.set_str(obj_ofs, hk("nested_k"), "nested_v");
+    const size_t arr_ofs = in.set_arr(0, hk("old_arr"));
+    in.arr_append_i64(arr_ofs, 10);
+    in.arr_append_i64(arr_ofs, 20);
+    in.set_str(0, hk("old_long_str"), long_str);
+    in.set_bytes(0, hk("old_long_bytes"), long_bytes);
+    in.set_i64(0, hk("same_key"), 77);
+
+    AstBuilder b;
+    NodeId c_all = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+    NodeId r_obj = b.node(op("lite3.lens.rename"), NodeCategory::Stmt)
+                       .attr("from", Value::from_string_view("old_obj"))
+                       .attr("to", Value::from_string_view("new_obj"))
+                       .build();
+    NodeId r_arr = b.node(op("lite3.lens.rename"), NodeCategory::Stmt)
+                       .attr("from", Value::from_string_view("old_arr"))
+                       .attr("to", Value::from_string_view("new_arr"))
+                       .build();
+    NodeId r_str = b.node(op("lite3.lens.rename"), NodeCategory::Stmt)
+                       .attr("from", Value::from_string_view("old_long_str"))
+                       .attr("to", Value::from_string_view("new_long_str"))
+                       .build();
+    NodeId r_bytes = b.node(op("lite3.lens.rename"), NodeCategory::Stmt)
+                         .attr("from", Value::from_string_view("old_long_bytes"))
+                         .attr("to", Value::from_string_view("new_long_bytes"))
+                         .build();
+    NodeId r_missing = b.node(op("lite3.lens.rename"), NodeCategory::Stmt)
+                           .attr("from", Value::from_string_view("does_not_exist"))
+                           .attr("to", Value::from_string_view("should_not_appear"))
+                           .build();
+    NodeId r_noop = b.node(op("lite3.lens.rename"), NodeCategory::Stmt)
+                        .attr("from", Value::from_string_view("same_key"))
+                        .attr("to", Value::from_string_view("same_key"))
+                        .build();
+
+    NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                      .child(c_all)
+                      .child(r_obj)
+                      .child(r_arr)
+                      .child(r_str)
+                      .child(r_bytes)
+                      .child(r_missing)
+                      .child(r_noop)
+                      .build();
+    b.add_root(root);
+
+    auto compiled = CompiledLens::compile(b.build_mutable(), schema);
+    ASSERT_TRUE(compiled.ok());
+
+    lite3cpp::Buffer out;
+    ASSERT_TRUE(compiled.value()->apply(in, out).ok());
+
+    // Nested object renamed
+    ASSERT_EQ(out.get_type_noexcept(0, hk("old_obj")), lite3cpp::Type::Invalid);
+    auto new_obj = out.try_get_obj(0, hk("new_obj"));
+    ASSERT_TRUE(new_obj.has_value());
+    ASSERT_EQ(*out.try_get_str(*new_obj, hk("nested_k")), "nested_v");
+
+    // Nested array renamed
+    ASSERT_EQ(out.get_type_noexcept(0, hk("old_arr")), lite3cpp::Type::Invalid);
+    auto new_arr = out.try_get_arr(0, hk("new_arr"));
+    ASSERT_TRUE(new_arr.has_value());
+    ASSERT_EQ(out.view().arr_size(*new_arr), 2u);
+    ASSERT_EQ(*out.arr_try_get_i64(*new_arr, 0), 10);
+    ASSERT_EQ(*out.arr_try_get_i64(*new_arr, 1), 20);
+
+    // >256B string renamed
+    ASSERT_EQ(out.get_type_noexcept(0, hk("old_long_str")), lite3cpp::Type::Invalid);
+    ASSERT_EQ(*out.try_get_str(0, hk("new_long_str")), long_str);
+
+    // >256B bytes renamed
+    ASSERT_EQ(out.get_type_noexcept(0, hk("old_long_bytes")), lite3cpp::Type::Invalid);
+    auto out_bytes = out.try_get_bytes(0, hk("new_long_bytes"));
+    ASSERT_TRUE(out_bytes.has_value());
+    ASSERT_EQ(out_bytes->size(), long_bytes.size());
+    ASSERT_EQ(std::memcmp(out_bytes->data(), long_bytes.data(), long_bytes.size()), 0);
+
+    // Missing key & from == to no-ops
+    ASSERT_EQ(out.get_type_noexcept(0, hk("should_not_appear")), lite3cpp::Type::Invalid);
+    ASSERT_EQ(*out.try_get_i64(0, hk("same_key")), 77);
+}
+
+TEST(lens_copy_all_except_validation_rejects_non_string) {
+    auto schema = default_lens_schema();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    ValueListEntries bad_keys;
+    bad_keys.push_back(Value::from_string("ok_key"));
+    bad_keys.push_back(Value::from_i64(123));
+
+    AstBuilder b;
+    NodeId root = b.node(op("lite3.lens.copy_all_except"), NodeCategory::Stmt)
+                      .attr("keys", Value::from_list(std::move(bad_keys)))
+                      .build();
+    b.add_root(root);
+
+    auto compiled = CompiledLens::compile(b.build_mutable(), schema);
+    ASSERT_FALSE(compiled.ok());
+    ASSERT_FALSE(compiled.diagnostics().empty());
+    ASSERT_EQ(compiled.diagnostics()[0].code, ErrorCode::AttrTypeMismatch);
+}
+
+TEST(lens_invalid_ctx_buffer_fails_cleanly) {
+    auto schema = default_lens_schema();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    AstBuilder b;
+    NodeId root = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+    b.add_root(root);
+
+    auto compiled = CompiledLens::compile(b.build_mutable(), schema);
+    ASSERT_TRUE(compiled.ok());
+
+    lite3cpp::Buffer in;
+    in.init_object();
+    in.set_str(0, hk("k"), "v");
+
+    lite3cpp::Buffer out;
+    out.init_object();
+    out.set_str(0, hk("stale"), "data");
+
+    // 1. Truncated non-empty ctx fails cleanly and clears out.
+    {
+        const std::array<uint8_t, 8> truncated = {1, 2, 3, 4, 5, 6, 7, 8};
+        lite3cpp::BufferView bad_ctx(truncated.data(), truncated.size());
+        ExecResult res = compiled.value()->apply(in.view(), out, bad_ctx);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.error, ErrorCode::WireDecodeError);
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 2. Array-root ctx fails cleanly and clears out.
+    {
+        out.init_object();
+        out.set_str(0, hk("stale"), "data");
+
+        lite3cpp::Buffer arr_ctx;
+        arr_ctx.init_array();
+        arr_ctx.arr_append_str(0, "admin");
+
+        ExecResult res = compiled.value()->apply(in, out, &arr_ctx);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.error, ErrorCode::WireDecodeError);
+        ASSERT_EQ(out.size(), 0u);
+    }
+}
+
+TEST(lens_set_and_mask_containers_and_opaque_type_mismatch) {
+    // 1. set with ValueList and ValueMap, mask with ValueMap
+    {
+        auto schema = default_lens_schema();
+        const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+        ValueListEntries list_entries;
+        list_entries.push_back(Value::from_i64(1));
+        list_entries.push_back(Value::from_string("two"));
+
+        ValueMapEntries map_entries;
+        map_entries.emplace_back("flag", Value::from_bool(true));
+        map_entries.emplace_back("count", Value::from_i64(7));
+
+        ValueMapEntries mask_map;
+        mask_map.emplace_back("redacted", Value::from_bool(true));
+
+        AstBuilder b;
+        NodeId c_all = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+        NodeId lit_list = b.node(op("core.literal.list"), NodeCategory::Expr)
+                              .attr("value", Value::from_list(std::move(list_entries)))
+                              .build();
+        NodeId set_list = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                              .attr("key", Value::from_string_view("items"))
+                              .child(lit_list)
+                              .build();
+        NodeId lit_map = b.node(op("core.literal.map"), NodeCategory::Expr)
+                             .attr("value", Value::from_map(std::move(map_entries)))
+                             .build();
+        NodeId set_map = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                             .attr("key", Value::from_string_view("cfg"))
+                             .child(lit_map)
+                             .build();
+        NodeId lit_mask_map = b.node(op("core.literal.map"), NodeCategory::Expr)
+                                  .attr("value", Value::from_map(std::move(mask_map)))
+                                  .build();
+        NodeId mask_secret = b.node(op("lite3.lens.mask"), NodeCategory::Stmt)
+                                 .attr("key", Value::from_string_view("secret"))
+                                 .child(lit_mask_map)
+                                 .build();
+
+        NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                          .child(c_all)
+                          .child(set_list)
+                          .child(set_map)
+                          .child(mask_secret)
+                          .build();
+        b.add_root(root);
+
+        auto compiled = CompiledLens::compile(b.build_mutable(), schema);
+        ASSERT_TRUE(compiled.ok());
+
+        lite3cpp::Buffer in;
+        in.init_object();
+        in.set_str(0, hk("secret"), "top-secret");
+
+        lite3cpp::Buffer out;
+        ASSERT_TRUE(compiled.value()->apply(in, out).ok());
+
+        auto items_ofs = out.try_get_arr(0, hk("items"));
+        ASSERT_TRUE(items_ofs.has_value());
+        ASSERT_EQ(out.view().arr_size(*items_ofs), 2u);
+        ASSERT_EQ(*out.arr_try_get_i64(*items_ofs, 0), 1);
+        ASSERT_EQ(*out.arr_try_get_str(*items_ofs, 1), "two");
+
+        auto cfg_ofs = out.try_get_obj(0, hk("cfg"));
+        ASSERT_TRUE(cfg_ofs.has_value());
+        ASSERT_EQ(*out.try_get_bool(*cfg_ofs, hk("flag")), true);
+        ASSERT_EQ(*out.try_get_i64(*cfg_ofs, hk("count")), 7);
+
+        auto sec_ofs = out.try_get_obj(0, hk("secret"));
+        ASSERT_TRUE(sec_ofs.has_value());
+        ASSERT_EQ(*out.try_get_bool(*sec_ofs, hk("redacted")), true);
+    }
+
+    // 2. Opaque value written via lite3.lens.set returns ErrorCode::TypeMismatch.
+    {
+        SchemaRegistry reg;
+        register_all_core_dialects(reg);
+        register_lite3_lens_dialect(reg);
+        auto td = reg.dialect("test.opaque", 1);
+        const TypeId handle_type = td.opaque_type("test.opaque.handle");
+        td.op("test.opaque.make", NodeCategory::Expr).returns(kTypeAny);
+        auto schema = reg.freeze().value();
+        const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+        AstBuilder b;
+        NodeId mk = b.node(op("test.opaque.make"), NodeCategory::Expr).build();
+        NodeId root = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                          .attr("key", Value::from_string_view("bad"))
+                          .child(mk)
+                          .build();
+        b.add_root(root);
+
+        PassManager pm;
+        auto mod = pm.run(b.build_mutable(), *schema).value();
+
+        ExecutionEngine engine(*schema);
+        bind_lite3_lens_handlers(engine, *schema);
+        static const int dummy_handle = 1;
+        static TypeId g_handle_type = kTypeVoid;
+        g_handle_type = handle_type;
+        engine.bind_expr(op("test.opaque.make"),
+                         [](ExecContext&, NodeView) -> Value {
+                             return Value::from_opaque(g_handle_type, &dummy_handle);
+                         });
+
+        auto prog = compile_bytecode(mod, mod->roots[0], *schema, engine);
+        ASSERT_TRUE(prog.ok());
+
+        lite3cpp::Buffer in;
+        in.init_object();
+        lite3cpp::Buffer out;
+        out.init_object();
+
+        LensContext lctx{in.view(), &out, {}};
+        HostContext host;
+        host.set(kLensContextHostSlot, &lctx);
+        EvalFrame frame;
+
+        ExecResult res = BytecodeVM::run(*prog.value(), frame, host);
+        ASSERT_FALSE(res.ok());
+        ASSERT_EQ(res.signal, ExecSignal::Error);
+        ASSERT_EQ(res.error, ErrorCode::TypeMismatch);
     }
 }
