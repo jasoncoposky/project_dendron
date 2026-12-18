@@ -3,6 +3,7 @@
 #include "dendron/codec_lite3.hpp"
 #include "dendron/dialects.hpp"
 #include "dendron/engine.hpp"
+#include "dendron/lens_lite3.hpp"
 #include "dendron/pass.hpp"
 #include "dendron/schema.hpp"
 #include "dendron/validator.hpp"
@@ -528,6 +529,248 @@ void bench_codec_and_validate() {
                 dec_nospan_us, dec_val_nospan_us, nodes_dec);
 }
 
+void bench_lens_lite3() {
+    auto schema = default_lens_schema();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+    const auto hk = [](std::string_view s) { return lite3cpp::HashedKey(s); };
+
+    constexpr int kWarmup = 5'000;
+    constexpr int kIters = 200'000;
+
+    // -------------------------------------------------------------------------
+    // 1. bench_lens_projection: 12-field wide record -> 4-field projected + computed
+    // -------------------------------------------------------------------------
+    {
+        lite3cpp::Buffer in;
+        in.init_object();
+        in.set_str(0, hk("id"), "obj-9001");
+        in.set_i64(0, hk("size"), 65536);
+        in.set_str(0, hk("mime"), "application/octet-stream");
+        in.set_bool(0, hk("archived"), false);
+        in.set_f64(0, hk("score"), 98.5);
+        in.set_str(0, hk("region"), "us-east-1");
+        in.set_str(0, hk("bucket"), "genomics-raw");
+        in.set_i64(0, hk("replicas"), 3);
+        in.set_str(0, hk("storage_class"), "standard");
+        in.set_null(0, hk("deleted_at"));
+        const std::byte digest[4] = {std::byte{0xCA}, std::byte{0xFE}, std::byte{0xBA}, std::byte{0xBE}};
+        in.set_bytes(0, hk("digest"), digest);
+        const size_t meta_ofs = in.set_obj(0, hk("meta"));
+        in.set_str(meta_ofs, hk("owner"), "dr-smith");
+        in.set_str(meta_ofs, hk("project"), "alpha");
+
+        AstBuilder b;
+        NodeId c1 = b.node(op("lite3.lens.copy_field"), NodeCategory::Stmt)
+                        .attr("src", Value::from_string_view("id"))
+                        .build();
+        NodeId c2 = b.node(op("lite3.lens.copy_field"), NodeCategory::Stmt)
+                        .attr("src", Value::from_string_view("meta.owner"))
+                        .attr("dst", Value::from_string_view("owner_name"))
+                        .build();
+        NodeId c3 = b.node(op("lite3.lens.copy_field"), NodeCategory::Stmt)
+                        .attr("src", Value::from_string_view("digest"))
+                        .build();
+        NodeId get_sz = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                            .attr("path", Value::from_string_view("size"))
+                            .build();
+        NodeId lit_1024 = b.node(op("core.literal.i64"), NodeCategory::Expr)
+                              .attr("value", Value::from_i64(1024))
+                              .build();
+        NodeId div_kb = b.node(op("core.arith.div"), NodeCategory::Expr)
+                            .child(get_sz)
+                            .child(lit_1024)
+                            .build();
+        NodeId s4 = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                        .attr("key", Value::from_string_view("size_kb"))
+                        .child(div_kb)
+                        .build();
+        NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                          .child(c1).child(c2).child(c3).child(s4).build();
+        b.add_root(root);
+
+        auto lens = CompiledLens::compile(b.build_mutable(), schema).value();
+        const lite3cpp::BufferView in_view = in.view();
+        lite3cpp::Buffer out;
+        out.reserve(1024);
+
+        for (int i = 0; i < kWarmup; ++i) {
+            auto r = lens->apply(in_view, out);
+            do_not_optimize(r);
+        }
+
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_count_allocs.store(true, std::memory_order_relaxed);
+        auto t0 = Clock::now();
+        uint64_t ok_cnt = 0;
+        for (int i = 0; i < kIters; ++i) {
+            auto r = lens->apply(in_view, out);
+            ok_cnt += r.ok() ? 1u : 0u;
+        }
+        auto t1 = Clock::now();
+        g_count_allocs.store(false, std::memory_order_relaxed);
+        const uint64_t allocs = g_alloc_count.load(std::memory_order_relaxed);
+
+        const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+        std::printf("[bench_lens_projection]  %7.1f ns/xform (%6.2f M/s)        allocs=%llu  ok=%llu\n",
+                    ns, 1000.0 / ns, static_cast<unsigned long long>(allocs),
+                    static_cast<unsigned long long>(ok_cnt));
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. bench_lens_redaction: clearance-aware copy_all_except + conditional mask
+    // -------------------------------------------------------------------------
+    {
+        lite3cpp::Buffer in;
+        in.init_object();
+        in.set_str(0, hk("user"), "alice");
+        in.set_str(0, hk("email"), "alice@example.org");
+        in.set_str(0, hk("ssn"), "123-45-6789");
+        in.set_str(0, hk("secret_token"), "tok_live_999");
+        in.set_i64(0, hk("age"), 34);
+
+        lite3cpp::Buffer guest_ctx;
+        guest_ctx.init_object();
+        guest_ctx.set_str(0, hk("role"), "guest");
+
+        AstBuilder b;
+        NodeId ctx_role = b.node(op("lite3.lens.ctx_get"), NodeCategory::Expr)
+                              .attr("path", Value::from_string_view("role"))
+                              .build();
+        NodeId lit_admin = b.node(op("core.literal.str"), NodeCategory::Expr)
+                               .attr("value", Value::from_string_view("admin"))
+                               .build();
+        NodeId is_admin = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                              .child(ctx_role).child(lit_admin).build();
+        NodeId admin_branch = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+
+        ValueListEntries excl;
+        excl.push_back(Value::from_string("secret_token"));
+        NodeId copy_exc = b.node(op("lite3.lens.copy_all_except"), NodeCategory::Stmt)
+                              .attr("keys", Value::from_list(std::move(excl)))
+                              .build();
+        NodeId mask_val = b.node(op("core.literal.str"), NodeCategory::Expr)
+                              .attr("value", Value::from_string_view("***-**-****"))
+                              .build();
+        NodeId mask_ssn = b.node(op("lite3.lens.mask"), NodeCategory::Stmt)
+                              .attr("key", Value::from_string_view("ssn"))
+                              .child(mask_val)
+                              .build();
+        NodeId guest_branch = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                                  .child(copy_exc).child(mask_ssn).build();
+        NodeId root = b.node(op("core.control.if"), NodeCategory::Stmt)
+                          .child(is_admin).child(admin_branch).child(guest_branch).build();
+        b.add_root(root);
+
+        auto lens = CompiledLens::compile(b.build_mutable(), schema).value();
+        const lite3cpp::BufferView in_view = in.view();
+        const lite3cpp::BufferView ctx_view = guest_ctx.view();
+        lite3cpp::Buffer out;
+        out.reserve(1024);
+
+        for (int i = 0; i < kWarmup; ++i) {
+            auto r = lens->apply(in_view, out, ctx_view);
+            do_not_optimize(r);
+        }
+
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_count_allocs.store(true, std::memory_order_relaxed);
+        auto t0 = Clock::now();
+        uint64_t ok_cnt = 0;
+        for (int i = 0; i < kIters; ++i) {
+            auto r = lens->apply(in_view, out, ctx_view);
+            ok_cnt += r.ok() ? 1u : 0u;
+        }
+        auto t1 = Clock::now();
+        g_count_allocs.store(false, std::memory_order_relaxed);
+        const uint64_t allocs = g_alloc_count.load(std::memory_order_relaxed);
+
+        const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+        std::printf("[bench_lens_redaction]   %7.1f ns/xform (%6.2f M/s)        allocs=%llu  ok=%llu\n",
+                    ns, 1000.0 / ns, static_cast<unsigned long long>(allocs),
+                    static_cast<unsigned long long>(ok_cnt));
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. bench_lens_migration: v1 -> v2 schema migration
+    // -------------------------------------------------------------------------
+    {
+        lite3cpp::Buffer v1;
+        v1.init_object();
+        v1.set_i64(0, hk("schema_version"), 1);
+        v1.set_str(0, hk("owner_uid"), "alice");
+        v1.set_i64(0, hk("bytes"), 2048);
+        v1.set_str(0, hk("path"), "/zone/projects/sample.bam");
+
+        AstBuilder b;
+        NodeId copy_all = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+        NodeId get_ver = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                             .attr("path", Value::from_string_view("schema_version"))
+                             .build();
+        NodeId lit_2_cmp = b.node(op("core.literal.i64"), NodeCategory::Expr)
+                               .attr("value", Value::from_i64(2))
+                               .build();
+        NodeId is_v1 = b.node(op("core.cmp.lt"), NodeCategory::Expr)
+                           .child(get_ver).child(lit_2_cmp).build();
+        NodeId ren_owner = b.node(op("lite3.lens.rename"), NodeCategory::Stmt)
+                               .attr("from", Value::from_string_view("owner_uid"))
+                               .attr("to", Value::from_string_view("principal_id"))
+                               .build();
+        NodeId ren_bytes = b.node(op("lite3.lens.rename"), NodeCategory::Stmt)
+                               .attr("from", Value::from_string_view("bytes"))
+                               .attr("to", Value::from_string_view("size_bytes"))
+                               .build();
+        NodeId lit_hot = b.node(op("core.literal.str"), NodeCategory::Expr)
+                             .attr("value", Value::from_string_view("hot"))
+                             .build();
+        NodeId set_tier = b.node(op("lite3.lens.set_if_missing"), NodeCategory::Stmt)
+                              .attr("key", Value::from_string_view("tier"))
+                              .child(lit_hot)
+                              .build();
+        NodeId lit_2_set = b.node(op("core.literal.i64"), NodeCategory::Expr)
+                               .attr("value", Value::from_i64(2))
+                               .build();
+        NodeId set_ver = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                             .attr("key", Value::from_string_view("schema_version"))
+                             .child(lit_2_set)
+                             .build();
+        NodeId migrate_body = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                                  .child(ren_owner).child(ren_bytes)
+                                  .child(set_tier).child(set_ver).build();
+        NodeId if_v1 = b.node(op("core.control.if"), NodeCategory::Stmt)
+                           .child(is_v1).child(migrate_body).build();
+        NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                          .child(copy_all).child(if_v1).build();
+        b.add_root(root);
+
+        auto lens = CompiledLens::compile(b.build_mutable(), schema).value();
+        const lite3cpp::BufferView in_view = v1.view();
+        lite3cpp::Buffer out;
+        out.reserve(1024);
+
+        for (int i = 0; i < kWarmup; ++i) {
+            auto r = lens->apply(in_view, out);
+            do_not_optimize(r);
+        }
+
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_count_allocs.store(true, std::memory_order_relaxed);
+        auto t0 = Clock::now();
+        uint64_t ok_cnt = 0;
+        for (int i = 0; i < kIters; ++i) {
+            auto r = lens->apply(in_view, out);
+            ok_cnt += r.ok() ? 1u : 0u;
+        }
+        auto t1 = Clock::now();
+        g_count_allocs.store(false, std::memory_order_relaxed);
+        const uint64_t allocs = g_alloc_count.load(std::memory_order_relaxed);
+
+        const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+        std::printf("[bench_lens_migration]   %7.1f ns/xform (%6.2f M/s)        allocs=%llu  ok=%llu\n",
+                    ns, 1000.0 / ns, static_cast<unsigned long long>(allocs),
+                    static_cast<unsigned long long>(ok_cnt));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -538,5 +781,6 @@ int main() {
     bench_genquery_rows();
     bench_arith_loop();
     bench_codec_and_validate();
+    bench_lens_lite3();
     return 0;
 }

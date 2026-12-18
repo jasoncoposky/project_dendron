@@ -75,6 +75,18 @@ target_compile_options(dendron_codec_lite3 PRIVATE
     -Wextra
 )
 
+add_library(dendron_lens_lite3 STATIC
+    src/lens_lite3/lens_lite3.cpp
+)
+
+target_link_libraries(dendron_lens_lite3 PUBLIC dendron_dialects dendron_codec_lite3)
+
+target_compile_options(dendron_lens_lite3 PRIVATE
+    -fno-rtti
+    -Wall
+    -Wextra
+)
+
 set(_dendron_is_top_level OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_dendron_is_top_level ON)
@@ -129,6 +141,16 @@ if(DENDRON_BUILD_TESTS)
     )
     add_test(NAME test_codec_lite3 COMMAND test_codec_lite3)
 
+    add_executable(test_lens_lite3 tests/test_lens_lite3.cpp)
+    target_link_libraries(test_lens_lite3 PRIVATE dendron_lens_lite3)
+    target_include_directories(test_lens_lite3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_options(test_lens_lite3 PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_lens_lite3 COMMAND test_lens_lite3)
+
     add_executable(pep_policy_demo examples/pep_policy_demo.cpp)
     target_link_libraries(pep_policy_demo PRIVATE dendron_dialects dendron_codec_lite3)
     target_compile_options(pep_policy_demo PRIVATE
@@ -159,7 +181,7 @@ if(DENDRON_BUILD_TESTS)
     add_test(NAME smt_lowering_demo COMMAND smt_lowering_demo)
 
     add_executable(bench_dendron benchmarks/bench_dendron.cpp)
-    target_link_libraries(bench_dendron PRIVATE dendron_dialects dendron_codec_lite3)
+    target_link_libraries(bench_dendron PRIVATE dendron_dialects dendron_codec_lite3 dendron_lens_lite3)
     target_compile_options(bench_dendron PRIVATE
         -fno-rtti
         -Wall
