@@ -1008,6 +1008,9 @@ int compare_versions(std::string_view a, std::string_view b) noexcept {
 
         if (a_num && b_num) {
             if (na != nb) return na < nb ? -1 : 1;
+        } else if (a_num != b_num) {
+            // Consistent strict weak order: numeric segments sort after non-numeric/pre-release segments.
+            return a_num ? 1 : -1;
         } else {
             const int cmp = sa.compare(sb);
             if (cmp != 0) return cmp < 0 ? -1 : 1;
@@ -1073,10 +1076,22 @@ Result<void> validate_field_spec(const FieldSpec& spec, std::vector<std::string>
             ErrorCode::DomainValidationFailed,
             "Unsupported FieldSpec type for field '" + spec.name + "'"));
     }
+    if ((spec.min_i64.has_value() || spec.max_i64.has_value()) &&
+        spec.type != kTypeInt64 && spec.type != kTypeAny) {
+        return Result<void>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Field '" + spec.name + "' specifies int64 bounds on an incompatible field type"));
+    }
     if (spec.min_i64.has_value() && spec.max_i64.has_value() && *spec.min_i64 > *spec.max_i64) {
         return Result<void>::failure(make_error(
             ErrorCode::DomainValidationFailed,
             "Field '" + spec.name + "' has min_i64 > max_i64"));
+    }
+    if ((spec.min_f64.has_value() || spec.max_f64.has_value()) &&
+        spec.type != kTypeFloat64 && spec.type != kTypeInt64 && spec.type != kTypeAny) {
+        return Result<void>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Field '" + spec.name + "' specifies float64 bounds on an incompatible field type"));
     }
     if ((spec.min_f64.has_value() && std::isnan(*spec.min_f64)) ||
         (spec.max_f64.has_value() && std::isnan(*spec.max_f64))) {
@@ -1250,6 +1265,7 @@ struct MixinCollector {
     Diagnostic error;
 
     MixinCollectStatus collect(const std::vector<std::string>& refs, uint32_t depth) {
+        bool missing_transitive = false;
         for (const std::string& ref : refs) {
             if (ref.empty()) {
                 error = make_error(ErrorCode::DomainValidationFailed, "Empty mixin reference");
@@ -1272,7 +1288,8 @@ struct MixinCollector {
                                        "Mixin '" + ref + "' requires a non-null ActiveTypeRegistry");
                     return MixinCollectStatus::Error;
                 }
-                return MixinCollectStatus::MissingTransitive;
+                missing_transitive = true;
+                continue;
             }
 
             std::shared_ptr<const ActiveType> resolved =
@@ -1283,7 +1300,8 @@ struct MixinCollector {
                                        "Mixin '" + ref + "' not found in ActiveTypeRegistry");
                     return MixinCollectStatus::Error;
                 }
-                return MixinCollectStatus::MissingTransitive;
+                missing_transitive = true;
+                continue;
             }
 
             const std::string& qname = resolved->qualified_name();
@@ -1297,6 +1315,7 @@ struct MixinCollector {
             }
 
             pinned.push_back(resolved);
+            const size_t defs_checkpoint = ordered_defs.size();
             visiting.insert(qname);
             const MixinCollectStatus sub = collect(resolved->def().mixins, depth + 1);
             visiting.erase(qname);
@@ -1306,14 +1325,15 @@ struct MixinCollector {
             }
             visited.insert(qname);
             if (sub == MixinCollectStatus::MissingTransitive) {
-                // Fallback to the mixin's already-flattened definition when an ancestor
+                // Fallback cleanly to the mixin's already-flattened definition when an ancestor
                 // mixin is no longer present in the registry.
+                ordered_defs.resize(defs_checkpoint);
                 ordered_defs.push_back(&resolved->flattened_def());
             } else {
                 ordered_defs.push_back(&resolved->def());
             }
         }
-        return MixinCollectStatus::Ok;
+        return missing_transitive ? MixinCollectStatus::MissingTransitive : MixinCollectStatus::Ok;
     }
 };
 
@@ -1330,10 +1350,10 @@ Result<CompiledAstPair> compile_single_ast(
     const PassManager& pm,
     const std::unordered_map<std::string, std::shared_ptr<const AstModule>>& prop_map,
     std::string_view label) {
-    if (raw_ast.roots.empty()) {
+    if (raw_ast.roots.size() != 1) {
         return Result<CompiledAstPair>::failure(make_error(
             ErrorCode::DomainValidationFailed,
-            "AST for '" + std::string(label) + "' has no root node"));
+            "AST for '" + std::string(label) + "' must have exactly 1 root node"));
     }
     const NodeId raw_root = raw_ast.roots[0];
     if (raw_root >= raw_ast.nodes.size()) {
@@ -1435,10 +1455,10 @@ Result<std::shared_ptr<const ActiveType>> ActiveType::compile(
         std::unordered_map<std::string, std::shared_ptr<const AstModule>> prop_map;
         prop_map.reserve(flattened.properties.size());
         for (const auto& [pname, past] : flattened.properties) {
-            if (!past || past->roots.empty()) {
+            if (!past || past->roots.size() != 1) {
                 return Result<std::shared_ptr<const ActiveType>>::failure(make_error(
                     ErrorCode::DomainValidationFailed,
-                    "Property '" + pname + "' has null or empty AST"));
+                    "Property '" + pname + "' must have exactly 1 root node"));
             }
             const NodeId root_id = past->roots[0];
             if (root_id >= past->nodes.size()) {
@@ -2120,8 +2140,8 @@ std::shared_ptr<const ActiveType> ActiveTypeRegistry::resolve_from_buffer(
         if (!is_valid_object_view(view)) {
             return nullptr;
         }
-        static const HashedKey kHkFp("__fp");
-        static const HashedKey kHkType("__type");
+        static constexpr HashedKey kHkFp("__fp");
+        static constexpr HashedKey kHkType("__type");
 
         const auto fp_opt = view.try_get_i64(0, kHkFp);
         std::shared_lock lock(mu_);

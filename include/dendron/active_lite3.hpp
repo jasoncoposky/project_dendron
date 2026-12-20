@@ -108,6 +108,11 @@ class ActiveTypeRegistry;
 /// Immutable, thread-safe compiled Active Object type with pre-hashed shape specs and BytecodeVM programs.
 class ActiveType {
 public:
+    ActiveType(const ActiveType&) = delete;
+    ActiveType& operator=(const ActiveType&) = delete;
+    ActiveType(ActiveType&&) = delete;
+    ActiveType& operator=(ActiveType&&) = delete;
+
     static Result<std::shared_ptr<const ActiveType>> compile(
         const ActiveTypeDef& def,
         const ActiveTypeRegistry* mixin_registry = nullptr,

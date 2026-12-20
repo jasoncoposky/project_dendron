@@ -15,11 +15,19 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
+
+static_assert(!std::is_copy_constructible_v<dendron::ActiveType>, "ActiveType must not be copyable");
+static_assert(!std::is_copy_assignable_v<dendron::ActiveType>, "ActiveType must not be copy-assignable");
+static_assert(!std::is_move_constructible_v<dendron::ActiveType>, "ActiveType must not be movable");
+static_assert(!std::is_move_assignable_v<dendron::ActiveType>, "ActiveType must not be move-assignable");
 
 namespace {
 
@@ -1460,4 +1468,487 @@ TEST(active_type_registry_resolution) {
     ASSERT_EQ(reg.size(), 0u);
     ASSERT_TRUE(reg.find_latest("demo.Order") == nullptr);
     ASSERT_TRUE(reg.find_by_name_version("demo.Order@1") == nullptr);
+}
+
+TEST(active_type_edge_cases_types_ctx_nan_and_mixin_merges) {
+    auto schema = default_active_schema();
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    auto make_field = [](std::string name,
+                         TypeId type,
+                         bool required = false,
+                         std::vector<std::string> enums = {},
+                         std::optional<int64_t> min_i = std::nullopt,
+                         std::optional<int64_t> max_i = std::nullopt,
+                         std::optional<double> min_f = std::nullopt,
+                         std::optional<double> max_f = std::nullopt) {
+        FieldSpec f;
+        f.name = std::move(name);
+        f.type = type;
+        f.required = required;
+        f.enum_values = std::move(enums);
+        f.min_i64 = min_i;
+        f.max_i64 = max_i;
+        f.min_f64 = min_f;
+        f.max_f64 = max_f;
+        return f;
+    };
+
+    // 1. All FieldSpec types (Bool, Bytes, Map, List, Any, Float64 with NaN check) + ctx_get
+    ActiveTypeDef rich_def;
+    rich_def.name = "edge.Rich";
+    rich_def.version = "1";
+    rich_def.fields.push_back(make_field("flag", kTypeBool, true));
+    rich_def.fields.push_back(make_field("blob", kTypeBytes, true));
+    rich_def.fields.push_back(make_field("nested", kTypeMap, true));
+    rich_def.fields.push_back(make_field("items", kTypeList, true));
+    rich_def.fields.push_back(make_field("extra", kTypeAny, false));
+    rich_def.fields.push_back(
+        make_field("ratio", kTypeFloat64, true, {}, std::nullopt, std::nullopt, 0.0, 1.0));
+    rich_def.fields.push_back(make_field("expires_us", kTypeInt64, true, {}, 0));
+
+    // Invariant using ctx_get: get("expires_us") > ctx_get("now_us")
+    {
+        AstBuilder b;
+        NodeId gt = b.node(op("core.cmp.gt"), NodeCategory::Expr)
+                        .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                   .attr("path", Value::from_string("expires_us"))
+                                   .build())
+                        .child(b.node(op("lite3.lens.ctx_get"), NodeCategory::Expr)
+                                   .attr("path", Value::from_string("now_us"))
+                                   .build())
+                        .build();
+        b.add_root(gt);
+        rich_def.invariants.emplace_back("not_expired", b.finish());
+    }
+    // Property using ctx_get: remaining_us := get("expires_us") - ctx_get("now_us")
+    {
+        AstBuilder b;
+        NodeId sub = b.node(op("core.arith.sub"), NodeCategory::Expr)
+                         .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                    .attr("path", Value::from_string("expires_us"))
+                                    .build())
+                         .child(b.node(op("lite3.lens.ctx_get"), NodeCategory::Expr)
+                                    .attr("path", Value::from_string("now_us"))
+                                    .build())
+                         .build();
+        b.add_root(sub);
+        rich_def.properties.emplace_back("remaining_us", b.finish());
+    }
+
+    auto rich_res = ActiveType::compile(rich_def, nullptr, schema);
+    ASSERT_TRUE(rich_res.ok());
+    const auto& rich = *rich_res.value();
+
+    auto make_rich_buf = []() {
+        lite3cpp::Buffer b(512);
+        b.init_object();
+        b.set_bool(0, hk("flag"), true);
+        const std::array<std::byte, 2> raw = {std::byte{0xAB}, std::byte{0xCD}};
+        b.set_bytes(0, hk("blob"), raw);
+        const size_t nested = b.set_obj(0, hk("nested"));
+        b.set_i64(nested, hk("k"), 1);
+        const size_t arr = b.set_arr(0, hk("items"));
+        b.arr_append_i64(arr, 7);
+        b.set_str(0, hk("extra"), "anything");
+        b.set_f64(0, hk("ratio"), 0.5);
+        b.set_i64(0, hk("expires_us"), 5000);
+        return b;
+    };
+
+    lite3cpp::Buffer ctx_ok(128), ctx_late(128);
+    ctx_ok.init_object();
+    ctx_ok.set_i64(0, hk("now_us"), 1000);
+    ctx_late.init_object();
+    ctx_late.set_i64(0, hk("now_us"), 6000);
+
+    EvalFrame frame;
+    {
+        auto b = make_rich_buf();
+        ASSERT_TRUE(rich.validate_shape(b.view()).ok);
+        ASSERT_TRUE(rich.validate(b.view(), frame, ctx_ok.view()).ok);
+
+        auto pr = rich.eval_property(b.view(), "remaining_us", frame, ctx_ok.view());
+        ASSERT_TRUE(pr.ok());
+        ASSERT_EQ(pr.value.as_i64(), 4000);
+
+        auto vr_exp = rich.validate(b.view(), frame, ctx_late.view());
+        ASSERT_FALSE(vr_exp.ok);
+        ASSERT_EQ(vr_exp.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(vr_exp.check_name, "not_expired");
+    }
+
+    // NaN float64 rejected by bounded float field
+    {
+        auto b = make_rich_buf();
+        b.set_f64(0, hk("ratio"), std::numeric_limits<double>::quiet_NaN());
+        auto sr = rich.validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(sr.check_name, "ratio");
+    }
+
+    // TypeMismatch checks for Bool, Bytes, Map, List
+    {
+        auto b = make_rich_buf();
+        b.set_i64(0, hk("flag"), 1);
+        auto sr = rich.validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::TypeMismatch);
+        ASSERT_EQ(sr.check_name, "flag");
+    }
+    {
+        auto b = make_rich_buf();
+        b.set_str(0, hk("blob"), "not_bytes");
+        auto sr = rich.validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::TypeMismatch);
+        ASSERT_EQ(sr.check_name, "blob");
+    }
+    {
+        auto b = make_rich_buf();
+        b.set_i64(0, hk("nested"), 99);
+        auto sr = rich.validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::TypeMismatch);
+        ASSERT_EQ(sr.check_name, "nested");
+    }
+    {
+        auto b = make_rich_buf();
+        b.set_str(0, hk("items"), "not_list");
+        auto sr = rich.validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::TypeMismatch);
+        ASSERT_EQ(sr.check_name, "items");
+    }
+
+    // 2. Numeric bounds on incompatible field types rejected at compile time
+    {
+        ActiveTypeDef bad;
+        bad.name = "edge.BadI64BoundOnStr";
+        bad.version = "1";
+        bad.fields.push_back(make_field("s", kTypeString, false, {}, 0, 10));
+        auto r = ActiveType::compile(bad, nullptr, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+    {
+        ActiveTypeDef bad;
+        bad.name = "edge.BadI64BoundOnF64";
+        bad.version = "1";
+        bad.fields.push_back(make_field("x", kTypeFloat64, false, {}, 0, 10));
+        auto r = ActiveType::compile(bad, nullptr, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+    {
+        ActiveTypeDef bad;
+        bad.name = "edge.BadF64BoundOnBool";
+        bad.version = "1";
+        bad.fields.push_back(
+            make_field("b", kTypeBool, false, {}, std::nullopt, std::nullopt, 0.0, 1.0));
+        auto r = ActiveType::compile(bad, nullptr, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+
+    // 3. Multi-root AST rejected
+    {
+        ActiveTypeDef multi_root;
+        multi_root.name = "edge.MultiRoot";
+        multi_root.version = "1";
+        AstBuilder b;
+        NodeId r1 = b.node(op("core.literal.bool"), NodeCategory::Expr)
+                        .attr("value", Value::from_bool(true))
+                        .build();
+        NodeId r2 = b.node(op("core.literal.bool"), NodeCategory::Expr)
+                        .attr("value", Value::from_bool(true))
+                        .build();
+        b.add_root(r1);
+        b.add_root(r2);
+        multi_root.invariants.emplace_back("two_roots", b.finish());
+        auto r = ActiveType::compile(multi_root, nullptr, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+
+    // 4. Mixin field merge edge cases: kTypeAny tightening, bound tightening, bound conflict, empty enum intersection
+    ActiveTypeRegistry reg;
+    {
+        ActiveTypeDef base_def;
+        base_def.name = "merge.Base";
+        base_def.version = "1";
+        base_def.fields.push_back(make_field("tag", kTypeAny, false, {"a", "b", "c"}));
+        base_def.fields.push_back(make_field("count", kTypeInt64, false, {}, 0, 100));
+        auto base = ActiveType::compile(base_def, nullptr, schema);
+        ASSERT_TRUE(base.ok());
+        ASSERT_TRUE(reg.register_type(base.value()));
+    }
+    // kTypeAny -> kTypeString tightening + narrowed bounds [10, 50]
+    {
+        ActiveTypeDef sub_def;
+        sub_def.name = "merge.Sub";
+        sub_def.version = "1";
+        sub_def.mixins = {"merge.Base@1"};
+        sub_def.fields.push_back(make_field("tag", kTypeString, true, {"b", "c"}));
+        sub_def.fields.push_back(make_field("count", kTypeInt64, true, {}, 10, 50));
+        auto sub_res = ActiveType::compile(sub_def, &reg, schema);
+        ASSERT_TRUE(sub_res.ok());
+        const auto& sub = *sub_res.value();
+
+        lite3cpp::Buffer b(256);
+        b.init_object();
+        b.set_str(0, hk("tag"), "b");
+        b.set_i64(0, hk("count"), 25);
+        ASSERT_TRUE(sub.validate_shape(b.view()).ok);
+
+        // Narrowed lower bound (5 < 10) fails
+        b.set_i64(0, hk("count"), 5);
+        ASSERT_EQ(sub.validate_shape(b.view()).error, ErrorCode::DomainValidationFailed);
+
+        // Narrowed upper bound (75 > 50) fails
+        b.set_i64(0, hk("count"), 75);
+        ASSERT_EQ(sub.validate_shape(b.view()).error, ErrorCode::DomainValidationFailed);
+
+        // Narrowed enum ("a" dropped) fails
+        b.set_i64(0, hk("count"), 25);
+        b.set_str(0, hk("tag"), "a");
+        ASSERT_EQ(sub.validate_shape(b.view()).error, ErrorCode::EnumConstraintViolation);
+    }
+    // Empty enum intersection rejected
+    {
+        ActiveTypeDef bad_enum;
+        bad_enum.name = "merge.EmptyEnum";
+        bad_enum.version = "1";
+        bad_enum.mixins = {"merge.Base@1"};
+        bad_enum.fields.push_back(make_field("tag", kTypeString, false, {"z"}));
+        auto r = ActiveType::compile(bad_enum, &reg, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+    // Incompatible bound merge (min=120 > base max=100) rejected
+    {
+        ActiveTypeDef bad_bounds;
+        bad_bounds.name = "merge.BadBounds";
+        bad_bounds.version = "1";
+        bad_bounds.mixins = {"merge.Base@1"};
+        bad_bounds.fields.push_back(make_field("count", kTypeInt64, false, {}, 120, 200));
+        auto r = ActiveType::compile(bad_bounds, &reg, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+
+    // 5. Missing transitive sibling must NOT bypass cycle detection on subsequent sibling
+    {
+        ActiveTypeRegistry cyc_reg;
+        ActiveTypeDef ghost_def;
+        ghost_def.name = "cyc.Ghost";
+        ghost_def.version = "1";
+        ASSERT_TRUE(cyc_reg.register_type(ActiveType::compile(ghost_def, nullptr, schema).value()));
+
+        ActiveTypeDef a_init;
+        a_init.name = "cyc.A";
+        a_init.version = "1";
+        ASSERT_TRUE(cyc_reg.register_type(ActiveType::compile(a_init, nullptr, schema).value()));
+
+        ActiveTypeDef b_def;
+        b_def.name = "cyc.B";
+        b_def.version = "1";
+        b_def.mixins = {"cyc.Ghost@1", "cyc.A@1"};
+        ASSERT_TRUE(cyc_reg.register_type(ActiveType::compile(b_def, &cyc_reg, schema).value()));
+
+        // Remove cyc.Ghost@1 so first transitive sibling of cyc.B@1 is missing
+        ASSERT_TRUE(cyc_reg.unregister_type("cyc.Ghost", "1"));
+
+        // Recompiling cyc.A@1 with mixin cyc.B@1 must STILL detect cyc.A@1 -> cyc.B@1 -> cyc.A@1!
+        ActiveTypeDef a_cyc;
+        a_cyc.name = "cyc.A";
+        a_cyc.version = "1";
+        a_cyc.mixins = {"cyc.B@1"};
+        auto r = ActiveType::compile(a_cyc, &cyc_reg, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::CycleDetected);
+    }
+}
+
+TEST(active_type_registry_overwrite_version_ordering_and_concurrency) {
+    auto schema = default_active_schema();
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    auto compile_simple = [&](std::string name, std::string ver, int64_t max_val) {
+        ActiveTypeDef def;
+        def.name = std::move(name);
+        def.version = std::move(ver);
+        FieldSpec f;
+        f.name = "v";
+        f.type = kTypeInt64;
+        f.required = true;
+        f.min_i64 = 0;
+        f.max_i64 = max_val;
+        def.fields.push_back(std::move(f));
+
+        AstBuilder b;
+        NodeId gt = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                        .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                   .attr("path", Value::from_string("v"))
+                                   .build())
+                        .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                   .attr("value", Value::from_i64(0))
+                                   .build())
+                        .build();
+        b.add_root(gt);
+        def.invariants.emplace_back("nonneg", b.finish());
+
+        AstBuilder pb;
+        NodeId doubled = pb.node(op("core.arith.mul"), NodeCategory::Expr)
+                             .child(pb.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                        .attr("path", Value::from_string("v"))
+                                        .build())
+                             .child(pb.node(op("core.literal.i64"), NodeCategory::Expr)
+                                        .attr("value", Value::from_i64(2))
+                                        .build())
+                             .build();
+        pb.add_root(doubled);
+        def.properties.emplace_back("doubled", pb.finish());
+
+        return ActiveType::compile(def, nullptr, schema).value();
+    };
+
+    // 1. Overwrite existing name@version: old fp evicted, latest updated or preserved properly
+    {
+        ActiveTypeRegistry reg;
+        auto v1_old = compile_simple("ver.Item", "1", 10);
+        auto v1_new = compile_simple("ver.Item", "1", 20);
+        auto v2 = compile_simple("ver.Item", "2", 30);
+        ASSERT_NE(v1_old->type_fingerprint(), v1_new->type_fingerprint());
+
+        ASSERT_TRUE(reg.register_type(v1_old));
+        ASSERT_EQ(reg.find_by_fingerprint(v1_old->type_fingerprint()), v1_old);
+        ASSERT_EQ(reg.find_latest("ver.Item"), v1_old);
+
+        // Overwrite v1 while v1 is latest -> latest becomes v1_new, old fp evicted
+        ASSERT_TRUE(reg.register_type(v1_new));
+        ASSERT_EQ(reg.size(), 1u);
+        ASSERT_TRUE(reg.find_by_fingerprint(v1_old->type_fingerprint()) == nullptr);
+        ASSERT_EQ(reg.find_by_fingerprint(v1_new->type_fingerprint()), v1_new);
+        ASSERT_EQ(reg.find_latest("ver.Item"), v1_new);
+
+        // Register v2, then overwrite v1 again -> latest MUST remain v2!
+        ASSERT_TRUE(reg.register_type(v2));
+        ASSERT_EQ(reg.find_latest("ver.Item"), v2);
+        ASSERT_TRUE(reg.register_type(v1_old));
+        ASSERT_EQ(reg.size(), 2u);
+        ASSERT_EQ(reg.find_latest("ver.Item"), v2);
+        ASSERT_EQ(reg.find_by_name_version("ver.Item@1"), v1_old);
+        ASSERT_TRUE(reg.find_by_fingerprint(v1_new->type_fingerprint()) == nullptr);
+    }
+
+    // 2. Multi-digit numeric & mixed numeric/alphanumeric version ordering + strict weak order
+    {
+        ActiveTypeRegistry reg;
+        auto v_alpha = compile_simple("ver.Rel", "alpha", 1);
+        auto v_beta = compile_simple("ver.Rel", "beta", 2);
+        auto v_1 = compile_simple("ver.Rel", "1", 3);
+        auto v_2 = compile_simple("ver.Rel", "2", 4);
+        auto v_10 = compile_simple("ver.Rel", "10", 5);
+
+        // Register in deliberately scrambled order
+        ASSERT_TRUE(reg.register_type(v_2));
+        ASSERT_TRUE(reg.register_type(v_alpha));
+        ASSERT_TRUE(reg.register_type(v_10));
+        ASSERT_TRUE(reg.register_type(v_1));
+        ASSERT_TRUE(reg.register_type(v_beta));
+
+        // Expected strict total order: "alpha" < "beta" < "1" < "2" < "10"
+        ASSERT_EQ(reg.find_latest("ver.Rel"), v_10);
+        ASSERT_TRUE(reg.unregister_type("ver.Rel", "10"));
+        ASSERT_EQ(reg.find_latest("ver.Rel"), v_2);
+        ASSERT_TRUE(reg.unregister_type("ver.Rel", "2"));
+        ASSERT_EQ(reg.find_latest("ver.Rel"), v_1);
+        ASSERT_TRUE(reg.unregister_type("ver.Rel", "1"));
+        ASSERT_EQ(reg.find_latest("ver.Rel"), v_beta);
+        ASSERT_TRUE(reg.unregister_type("ver.Rel", "beta"));
+        ASSERT_EQ(reg.find_latest("ver.Rel"), v_alpha);
+        ASSERT_TRUE(reg.unregister_type("ver.Rel", "alpha"));
+        ASSERT_TRUE(reg.find_latest("ver.Rel") == nullptr);
+    }
+
+    // 3. Multi-threaded ActiveTypeRegistry & concurrent ActiveType::validate / eval_property
+    {
+        ActiveTypeRegistry reg;
+        auto pinned = compile_simple("mt.Pinned", "1", 10000);
+        ASSERT_TRUE(reg.register_type(pinned));
+
+        std::vector<std::shared_ptr<const ActiveType>> churn_types;
+        for (int i = 0; i < 8; ++i) {
+            churn_types.push_back(compile_simple("mt.Churn", std::to_string(i + 1), 100 + i));
+        }
+
+        lite3cpp::Buffer pinned_buf(256);
+        pinned_buf.init_object();
+        pinned_buf.set_i64(0, hk("__fp"), static_cast<int64_t>(pinned->type_fingerprint()));
+        pinned_buf.set_i64(0, hk("v"), 42);
+        const lite3cpp::BufferView pinned_view = pinned_buf.view();
+
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> threads;
+
+        // 2 writer threads churning mt.Churn@1..8
+        for (int w = 0; w < 2; ++w) {
+            threads.emplace_back([&, w]() {
+                for (int iter = 0; iter < 200; ++iter) {
+                    const size_t idx = static_cast<size_t>((iter + w * 3) % churn_types.size());
+                    reg.register_type(churn_types[idx]);
+                    if ((iter & 3) == 0) {
+                        reg.unregister_type("mt.Churn", std::to_string(idx + 1));
+                    }
+                }
+            });
+        }
+
+        // 4 reader/evaluator threads resolving from registry + validating/evaluating with per-thread EvalFrame
+        for (int r = 0; r < 4; ++r) {
+            threads.emplace_back([&, r]() {
+                EvalFrame local_frame;
+                for (int iter = 0; iter < 500; ++iter) {
+                    auto resolved = reg.resolve_from_buffer(pinned_view);
+                    if (resolved != pinned) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (reg.find_by_name_version("mt.Pinned@1") != pinned ||
+                        reg.find_by_fingerprint(pinned->type_fingerprint()) != pinned ||
+                        reg.find_latest("mt.Pinned") != pinned) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    (void)reg.find_latest("mt.Churn");
+                    if ((iter & 31) == 0) {
+                        auto all = reg.list_types();
+                        if (all.empty() || reg.size() == 0) {
+                            failed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+
+                    auto vr = resolved->validate(pinned_view, local_frame);
+                    if (!vr.ok) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    auto pr = resolved->eval_property(pinned_view, "doubled", local_frame);
+                    if (!pr.ok() || pr.value.as_i64() != 84) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    (void)r;
+                }
+            });
+        }
+
+        for (auto& t : threads) {
+            t.join();
+        }
+        ASSERT_FALSE(failed.load(std::memory_order_relaxed));
+    }
 }
