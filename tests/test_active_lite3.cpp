@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -3808,5 +3809,32 @@ TEST(active_envelope_single_batch_cache_hit_and_tamper_rejection) {
         ASSERT_EQ(r_nonbytes.diagnostics()[0].code, ErrorCode::WireDecodeError);
         ASSERT_TRUE(out.type == nullptr);
         ASSERT_TRUE(out.items.empty());
+
+        // Truncated/non-object bytes inside 'data' fails closed
+        lite3cpp::Buffer bad_data_env(256);
+        bad_data_env.init_object();
+        bad_data_env.set_i64(0, hk("__envelope"), 1);
+        bad_data_env.set_i64(0, hk("type_fp"), static_cast<int64_t>(msg_ty->type_fingerprint()));
+        bad_data_env.set_bytes(
+            0, hk("data"),
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(tiny.data()), tiny.size()));
+        auto r_bad_data_payload = ActiveEnvelope::unpack(bad_data_env.view(), receiver_reg, out);
+        ASSERT_FALSE(r_bad_data_payload.ok());
+        ASSERT_EQ(r_bad_data_payload.diagnostics()[0].code, ErrorCode::WireDecodeError);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
+
+        // Corrupt cold-path 'type_def' bytes fail closed and do not pollute registry
+        lite3cpp::Buffer bad_td_env(single_env);
+        bad_td_env.set_bytes(
+            0, hk("type_def"),
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(tiny.data()), tiny.size()));
+        ActiveTypeRegistry cold_corrupt_reg;
+        auto r_bad_td = ActiveEnvelope::unpack(bad_td_env.view(), cold_corrupt_reg, out);
+        ASSERT_FALSE(r_bad_td.ok());
+        ASSERT_EQ(r_bad_td.diagnostics()[0].code, ErrorCode::WireDecodeError);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
+        ASSERT_EQ(cold_corrupt_reg.size(), 0u);
     }
 }

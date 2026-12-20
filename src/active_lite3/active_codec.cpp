@@ -32,6 +32,7 @@ using lite3cpp::Type;
 
 inline constexpr int64_t kActiveEnvelopeVersion = 1;
 inline constexpr uint32_t kMaxActiveElements = 65536;
+inline constexpr uint32_t kInitialReserveCap = 256;
 
 // Pre-computed hashed keys for ActiveTypeDef JSON/Lite3 codec.
 inline constexpr HashedKey kKeyName("name");
@@ -240,7 +241,7 @@ Result<std::shared_ptr<const AstModule>> decode_ast_from_nested_val_ofs(
     size_t val_ofs,
     const Schema& schema,
     std::string_view context) {
-    if (val_ofs >= buf.size() || static_cast<Type>(buf.data()[val_ofs]) != Type::Object) {
+    if (val_ofs == 0 || val_ofs >= buf.size() || static_cast<Type>(buf.data()[val_ofs]) != Type::Object) {
         return Result<std::shared_ptr<const AstModule>>::failure(make_error(
             ErrorCode::WireDecodeError,
             "Corrupt AST object offset for '" + std::string(context) + "'"));
@@ -401,12 +402,12 @@ Result<FieldSpec> decode_field_spec(const Buffer& buf, BufferView view, size_t f
                 prefix + " ('" + fs.name + "') failed to read 'enum' array"));
         }
         const uint32_t ecount = view.arr_size(*enum_ofs);
-        if (ecount > kMaxActiveElements) {
+        if (ecount > kMaxActiveElements || ecount > view.size()) {
             return Result<FieldSpec>::failure(make_error(
                 ErrorCode::WireDecodeError,
                 prefix + " ('" + fs.name + "') 'enum' array exceeds limit"));
         }
-        fs.enum_values.reserve(ecount);
+        fs.enum_values.reserve(std::min<uint32_t>(ecount, kInitialReserveCap));
         for (uint32_t i = 0; i < ecount; ++i) {
             const auto ev = buf.arr_try_get_str(*enum_ofs, i);
             if (!ev.has_value()) {
@@ -589,12 +590,12 @@ Result<ActiveTypeDef> decode_active_type_def(const Buffer& buf, const Schema& sc
                 "Failed to access 'mixins' array"));
         }
         const uint32_t mcount = view.arr_size(*mixins_ofs);
-        if (mcount > kMaxActiveElements) {
+        if (mcount > kMaxActiveElements || mcount > view.size()) {
             return Result<ActiveTypeDef>::failure(make_error(
                 ErrorCode::WireDecodeError,
                 "ActiveTypeDef 'mixins' array exceeds limit"));
         }
-        def.mixins.reserve(mcount);
+        def.mixins.reserve(std::min<uint32_t>(mcount, kInitialReserveCap));
         for (uint32_t i = 0; i < mcount; ++i) {
             const auto entry = buf.arr_try_get_str(*mixins_ofs, i);
             if (!entry.has_value() || entry->empty()) {
@@ -619,12 +620,12 @@ Result<ActiveTypeDef> decode_active_type_def(const Buffer& buf, const Schema& sc
                 "Failed to access 'fields' array"));
         }
         const uint32_t fcount = view.arr_size(*fields_ofs);
-        if (fcount > kMaxActiveElements) {
+        if (fcount > kMaxActiveElements || fcount > view.size()) {
             return Result<ActiveTypeDef>::failure(make_error(
                 ErrorCode::WireDecodeError,
                 "ActiveTypeDef 'fields' array exceeds limit"));
         }
-        def.fields.reserve(fcount);
+        def.fields.reserve(std::min<uint32_t>(fcount, kInitialReserveCap));
         for (uint32_t i = 0; i < fcount; ++i) {
             const auto f_obj = buf.arr_try_get_obj(*fields_ofs, i);
             if (!f_obj.has_value()) {
@@ -690,12 +691,12 @@ Result<ActiveTypeDef> decode_active_type_def(const Buffer& buf, const Schema& sc
                 "Failed to access 'methods' array"));
         }
         const uint32_t mcount = view.arr_size(*methods_ofs);
-        if (mcount > kMaxActiveElements) {
+        if (mcount > kMaxActiveElements || mcount > view.size()) {
             return Result<ActiveTypeDef>::failure(make_error(
                 ErrorCode::WireDecodeError,
                 "ActiveTypeDef 'methods' array exceeds limit"));
         }
-        def.methods.reserve(mcount);
+        def.methods.reserve(std::min<uint32_t>(mcount, kInitialReserveCap));
         for (uint32_t i = 0; i < mcount; ++i) {
             const auto m_obj = buf.arr_try_get_obj(*methods_ofs, i);
             if (!m_obj.has_value()) {
@@ -1453,7 +1454,7 @@ Result<void> ActiveEnvelope::unpack(lite3cpp::BufferView env,
                     ErrorCode::WireDecodeError,
                     "ActiveEnvelope 'batch' length exceeds bounds"));
             }
-            items.reserve(count);
+            items.reserve(std::min<uint32_t>(count, kInitialReserveCap));
             for (uint32_t i = 0; i < count; ++i) {
                 const auto item_bytes = env.arr_try_get_bytes(*batch_ofs, i);
                 if (!item_bytes.has_value()) {
