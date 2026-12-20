@@ -202,6 +202,7 @@ struct CoreOpIds {
     OpId logic_all_of = kInvalidOp;
     OpId logic_any_of = kInvalidOp;
     OpId logic_not = kInvalidOp;
+    OpId logic_ite = kInvalidOp;
     // core.cmp (9)
     OpId cmp_eq = kInvalidOp;
     OpId cmp_neq = kInvalidOp;
@@ -247,6 +248,7 @@ struct CoreOpIds {
         c.logic_all_of = find("core.logic.all_of");
         c.logic_any_of = find("core.logic.any_of");
         c.logic_not = find("core.logic.not");
+        c.logic_ite = find("core.logic.ite");
 
         c.cmp_eq = find("core.cmp.eq");
         c.cmp_neq = find("core.cmp.neq");
@@ -515,6 +517,26 @@ private:
             }
             if (!compile_expr(children[0], static_cast<uint16_t>(depth + 1))) return false;
             emit(Instruction{ByteOp::Not, 0, 0, 0}, id);
+            return true;
+        }
+
+        // 12b. core.logic.ite (short-circuit conditional expression)
+        if (op != kInvalidOp && op == ops_.logic_ite) {
+            const auto children = nv.children();
+            if (children.size() < 3) {
+                fail(ErrorCode::ArityMismatch, "core.logic.ite requires 3 children", id);
+                return false;
+            }
+            if (!compile_expr(children[0], static_cast<uint16_t>(depth + 1))) return false;
+            const uint32_t j_else = emit(Instruction{ByteOp::JmpIfFalse, 0, 0, 0}, id);
+            adjust_stack(-1);
+            const int32_t branch_base = cur_stack_;
+            if (!compile_expr(children[1], static_cast<uint16_t>(depth + 1))) return false;
+            const uint32_t j_end = emit(Instruction{ByteOp::Jmp, 0, 0, 0}, id);
+            prog_.code[j_else].b = static_cast<uint32_t>(prog_.code.size());
+            cur_stack_ = branch_base;
+            if (!compile_expr(children[2], static_cast<uint16_t>(depth + 1))) return false;
+            prog_.code[j_end].b = static_cast<uint32_t>(prog_.code.size());
             return true;
         }
 

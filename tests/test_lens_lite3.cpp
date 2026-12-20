@@ -782,3 +782,99 @@ TEST(lens_set_and_mask_containers_and_opaque_type_mismatch) {
         ASSERT_EQ(res.error, ErrorCode::TypeMismatch);
     }
 }
+
+TEST(lens_caller_frame_reuse_and_single_probe_types) {
+    auto schema = default_lens_schema();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    // Copy all and compute clamped_score = ite(score > 100, 100, score) plus check bool/f64/str/null.
+    AstBuilder b;
+    NodeId c_all = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+    NodeId get_score = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                           .attr("path", Value::from_string_view("score"))
+                           .build();
+    NodeId lit_100a = b.node(op("core.literal.i64"), NodeCategory::Expr)
+                          .attr("value", Value::from_i64(100))
+                          .build();
+    NodeId gt_100 = b.node(op("core.cmp.gt"), NodeCategory::Expr)
+                        .child(get_score)
+                        .child(lit_100a)
+                        .build();
+    NodeId lit_100b = b.node(op("core.literal.i64"), NodeCategory::Expr)
+                          .attr("value", Value::from_i64(100))
+                          .build();
+    NodeId get_score2 = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                            .attr("path", Value::from_string_view("score"))
+                            .build();
+    NodeId ite = b.node(op("core.logic.ite"), NodeCategory::Expr)
+                     .child(gt_100)
+                     .child(lit_100b)
+                     .child(get_score2)
+                     .build();
+    NodeId set_clamped = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                             .attr("key", Value::from_string_view("clamped"))
+                             .child(ite)
+                             .build();
+    NodeId get_ratio = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                           .attr("path", Value::from_string_view("ratio"))
+                           .build();
+    NodeId set_ratio2 = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                            .attr("key", Value::from_string_view("ratio_copy"))
+                            .child(get_ratio)
+                            .build();
+    NodeId get_flag = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                          .attr("path", Value::from_string_view("flag"))
+                          .build();
+    NodeId set_flag2 = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string_view("flag_copy"))
+                           .child(get_flag)
+                           .build();
+    NodeId get_tag = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                         .attr("path", Value::from_string_view("tag"))
+                         .build();
+    NodeId set_tag2 = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                          .attr("key", Value::from_string_view("tag_copy"))
+                          .child(get_tag)
+                          .build();
+    NodeId get_nil = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                         .attr("path", Value::from_string_view("nil"))
+                         .build();
+    NodeId set_nil2 = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                          .attr("key", Value::from_string_view("nil_copy"))
+                          .child(get_nil)
+                          .build();
+
+    NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                      .child(c_all)
+                      .child(set_clamped)
+                      .child(set_ratio2)
+                      .child(set_flag2)
+                      .child(set_tag2)
+                      .child(set_nil2)
+                      .build();
+    b.add_root(root);
+
+    auto compiled = CompiledLens::compile(b.build_mutable(), schema);
+    ASSERT_TRUE(compiled.ok());
+
+    EvalFrame reusable_frame;
+    lite3cpp::Buffer out;
+
+    for (int i = 0; i < 64; ++i) {
+        lite3cpp::Buffer in;
+        in.init_object();
+        in.set_i64(0, hk("score"), 80 + i);
+        in.set_f64(0, hk("ratio"), 1.5 + static_cast<double>(i));
+        in.set_bool(0, hk("flag"), (i & 1) == 0);
+        in.set_str(0, hk("tag"), i % 2 == 0 ? "even" : "odd");
+        in.set_null(0, hk("nil"));
+
+        ExecResult res = compiled.value()->apply(in.view(), out, reusable_frame);
+        ASSERT_TRUE(res.ok());
+        ASSERT_EQ(*out.try_get_i64(0, hk("clamped")), (80 + i > 100) ? 100 : (80 + i));
+        ASSERT_EQ(*out.try_get_f64(0, hk("ratio_copy")), 1.5 + static_cast<double>(i));
+        ASSERT_EQ(*out.try_get_bool(0, hk("flag_copy")), (i & 1) == 0);
+        ASSERT_EQ(*out.try_get_str(0, hk("tag_copy")), (i % 2 == 0 ? "even" : "odd"));
+        ASSERT_EQ(out.get_type_noexcept(0, hk("nil_copy")), lite3cpp::Type::Null);
+    }
+}

@@ -78,8 +78,8 @@ flowchart TB
   - `include/dendron/active_lite3.hpp`
   - `include/dendron/active_z3.hpp` (available when `dendron_smt_z3` is enabled)
 
-### 3.2 Dialect Extension: `lite3.active@1` (Approach A)
-Builds directly on `core.*` + `lite3.lens@1` (via `default_active_schema()`):
+### 3.2 Dialect Extension: `lite3.active@1` (Approach A) & `core.logic.ite`
+Adds expression-level ternary conditional `core.logic.ite(cond, then_expr, else_expr)` to `core.logic@1` (supported natively in `ExecutionEngine`, `BytecodeVM`, and `dendron_smt_z3`) and builds `lite3.active@1` directly on `core.*` + `lite3.lens@1` (via `default_active_schema()`):
 
 | Op Name | Category | Attributes | Return | Semantics |
 |---|---|---|---|---|
@@ -134,10 +134,12 @@ struct ActiveTypeDef {
     std::string name;               // e.g. "lithos.Branch", "clinical.Study"
     std::string version = "1";      // e.g. "1", "2026.1"
     std::string description;
+    std::vector<std::string> mixins; // Optional trait/base type refs ("name@ver") flattened at compile time
     std::vector<FieldSpec> fields;
     std::vector<std::pair<std::string, std::shared_ptr<const AstModule>>> invariants;
     std::vector<std::pair<std::string, std::shared_ptr<const AstModule>>> properties;
     std::vector<std::pair<std::string, std::shared_ptr<const AstModule>>> transition_guards;
+    std::optional<ActiveMethodDef> constructor; // Optional create_object(args_ctx -> out_buf) initializer
     std::vector<ActiveMethodDef> methods;
     std::vector<std::pair<std::string, std::shared_ptr<const AstModule>>> migrations; // from_version -> lens
 };
@@ -150,11 +152,15 @@ struct ActiveValidationResult {
 };
 ```
 
+**Compile-Time Mixin / Trait Flattening**:
+- When `ActiveTypeDef::mixins` lists reusable traits (e.g., `["traits.WormLockable@1", "traits.Auditable@1"]`), `ActiveType::compile(def, registry)` resolves and flattens all mixin fields, invariants, properties, transition guards, and methods at compile time (detecting field type conflicts or cyclic mixins with `ErrorCode::DomainValidationFailed` / `CycleDetected`) — incurring **zero runtime inheritance overhead**.
+
 **`ActiveType` Runtime Operations** (all `const`, thread-safe, 0 hot-path heap allocations on read/validate/guard paths):
-- `ActiveType::compile(const ActiveTypeDef& def, std::shared_ptr<const Schema> schema = nullptr, ExecLimits limits = {})`
+- `ActiveType::compile(const ActiveTypeDef& def, const ActiveTypeRegistry* mixin_registry = nullptr, std::shared_ptr<const Schema> schema = nullptr, ExecLimits limits = {})`
 - `ActiveType::compile_json(std::string_view json, ...)` / `compile_lite3(const lite3cpp::Buffer& buf, ...)`
 - `encode_json()` / `encode_lite3(lite3cpp::Buffer& out)` / `export_schema_json()`
 - `uint64_t type_fingerprint() const noexcept` — deterministic 64-bit hash over `name`, `version`, canonicalized fields, and all compiled AST fingerprints.
+- `ActiveValidationResult create_object(lite3cpp::Buffer& out, EvalFrame& frame, lite3cpp::BufferView args_ctx = {}, bool stamp_type_tags = true) const noexcept` — executes optional `constructor` lens from an empty object + `args_ctx` (stamping `"__type"` and `"__fp"` when `stamp_type_tags == true`), validates post-state `validate(out.view(), frame, args_ctx)`, and clears `out` fail-closed on any violation.
 - `ActiveValidationResult validate_shape(lite3cpp::BufferView view) const noexcept` — linear scan over pre-hashed `CompiledFieldSpec` vector (`HashedKey` segments computed once at compile time).
 - `ActiveValidationResult validate(lite3cpp::BufferView view, EvalFrame& frame, lite3cpp::BufferView ctx = {}) const noexcept` — runs `validate_shape` then all compiled `invariants`.
 - `ExecResult eval_property(lite3cpp::BufferView view, std::string_view prop_name, EvalFrame& frame, lite3cpp::BufferView ctx = {}) const noexcept` — evaluates named computed property.
@@ -216,6 +222,8 @@ Reuses `Engine::node_rmw_locks_` (64 key-striped mutexes) for deadlock-free sing
   - Under stripe lock: reads current `old_view` (returning error if absent), runs `type->invoke_method(old_view, method_name, out, frame, ctx)`, writes `out` back to `store_`, invalidates node cache if `n:{hex}`.
 - **Strict Interception on Bound Prefixes**:
   - `Engine::put_node` and `Engine::transform_blob` check `if (has_active_prefixes_.load(std::memory_order_relaxed)) [[unlikely]]`: when `key` matches a bound prefix, both validate the new payload and check `can_transition(old_view, new_view)` before persisting (fail-closed!).
+- **Computed-Property Bridge into `ShardPushdown` & `PepEngine`**:
+  - `CompiledShardPredicate::compile(..., const ActiveType* active_type = nullptr)` runs `inline_active_properties` so shard pushdown predicates can reference `lite3.active.prop("is_durable")` or `lite3.active.prop("is_worm_locked")` with zero runtime call overhead (and `ShardAggRequest` can group or aggregate over an `ActiveType` computed property!). Similarly, `project_lithos` PEP rules can invoke registered Active Type computed properties directly on entity buffers.
 
 ### 4.3 Wire Protocol (`l3kvg_server` `ACTIVE_CALL` Opcode)
 - `ACTIVE_CALL` receives a binary Lite3 envelope:
@@ -234,7 +242,7 @@ Operate directly on existing `RefRecord` and `ReplicaRecord` Lite3 field layouts
    - **Invariant (`non_negative_worm`)**: `worm >= 0`.
    - **Computed Properties**:
      - `is_worm_locked`: `worm > ctx_get("now_us")`
-     - `worm_years_remaining`: `(worm > ctx_get("now_us")) ? ((worm - ctx_get("now_us")) / 31536000000000) : 0`
+     - `worm_years_remaining`: `core.logic.ite(worm > ctx_get("now_us"), (worm - ctx_get("now_us")) / 31536000000000, 0)`
    - **Transition Guards**:
      - `worm_monotonic`: `(!old_prop("is_worm_locked")) || (new_get("worm") >= old_get("worm"))` (an active WORM lock can never shorten).
      - `immutable_ratchet`: `(!old_get("imm")) || new_get("imm")` (an immutable branch can never be unlocked).

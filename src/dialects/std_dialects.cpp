@@ -141,6 +141,18 @@ void register_core_logic(SchemaRegistry& reg) {
     d.op("core.logic.not", NodeCategory::Expr)
         .child("operand", NodeCategory::Expr, kTypeBool)
         .returns(kTypeBool);
+
+    d.op("core.logic.ite", NodeCategory::Expr)
+        .child("cond", NodeCategory::Expr, kTypeBool)
+        .child("then", NodeCategory::Expr, kTypeAny)
+        .child("else", NodeCategory::Expr, kTypeAny)
+        .returns(kTypeAny)
+        .type_infer([](NodeView, std::span<const TypeId> ct, DiagnosticSink&) -> TypeId {
+            if (ct.size() >= 3 && ct[1] == ct[2]) {
+                return ct[1];
+            }
+            return kTypeAny;
+        });
 }
 
 void register_core_cmp(SchemaRegistry& reg) {
@@ -428,6 +440,23 @@ Value handle_logic_not(ExecContext& ctx, NodeView node) {
         return Value::null();
     }
     return Value::from_bool(!v.as_bool());
+}
+
+Value handle_logic_ite(ExecContext& ctx, NodeView node) {
+    const auto children = node.children();
+    if (children.size() < 3) {
+        ctx.set_error(ErrorCode::ArityMismatch, node.id());
+        return Value::null();
+    }
+    const Value cond = ctx.eval_expr(children[0]);
+    if (ctx.has_error()) {
+        return Value::null();
+    }
+    if (cond.type_id() != kTypeBool) {
+        ctx.set_error(ErrorCode::TypeMismatch, node.id());
+        return Value::null();
+    }
+    return ctx.eval_expr(cond.as_bool() ? children[1] : children[2]);
 }
 
 // ============================================================================
@@ -912,10 +941,11 @@ void register_core_handlers(ExecutionEngine& engine, const Schema& schema) {
     bind_expr_if_present(engine, schema, "core.literal.list", &handle_literal_value);
     bind_expr_if_present(engine, schema, "core.literal.map", &handle_literal_value);
 
-    // core.logic (3 ops)
+    // core.logic (4 ops)
     bind_expr_if_present(engine, schema, "core.logic.all_of", &handle_logic_all_of);
     bind_expr_if_present(engine, schema, "core.logic.any_of", &handle_logic_any_of);
     bind_expr_if_present(engine, schema, "core.logic.not", &handle_logic_not);
+    bind_expr_if_present(engine, schema, "core.logic.ite", &handle_logic_ite);
 
     // core.cmp (9 ops)
     bind_expr_if_present(engine, schema, "core.cmp.eq", &handle_cmp_binary<CmpKind::Eq>);

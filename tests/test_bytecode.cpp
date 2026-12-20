@@ -649,3 +649,79 @@ TEST(bytecode_zero_allocations) {
     ASSERT_EQ(allow_cnt, 500);
     ASSERT_EQ(deny_cnt, 500);
 }
+
+TEST(bytecode_logic_ite_short_circuit_and_parity) {
+    SchemaRegistry reg;
+    register_all_core_dialects(reg);
+    auto hd = reg.dialect("host", 1);
+    hd.op("host.flag", NodeCategory::Expr).returns(kTypeBool);
+    hd.op("host.tick", NodeCategory::Expr).attr("tag", kTypeInt64, true).returns(kTypeInt64);
+    auto schema = reg.freeze().value();
+
+    struct IteState {
+        bool flag{true};
+        int then_calls{0};
+        int else_calls{0};
+    };
+
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+    engine.bind_expr(op_of(*schema, "host.flag"), [](ExecContext& ctx, NodeView) -> Value {
+        return Value::from_bool(ctx.host().get<IteState>(0)->flag);
+    });
+    engine.bind_expr(op_of(*schema, "host.tick"), [](ExecContext& ctx, NodeView n) -> Value {
+        auto* st = ctx.host().get<IteState>(0);
+        const int64_t tag = n.find_attr("tag")->value.as_i64();
+        if (tag == 1) {
+            ++st->then_calls;
+            return Value::from_i64(100);
+        }
+        ++st->else_calls;
+        return Value::from_i64(200);
+    });
+
+    AstBuilder b;
+    NodeId cond = b.node(op_of(*schema, "host.flag"), NodeCategory::Expr).build();
+    NodeId then_e = b.node(op_of(*schema, "host.tick"), NodeCategory::Expr).attr("tag", Value::from_i64(1)).build();
+    NodeId else_e = b.node(op_of(*schema, "host.tick"), NodeCategory::Expr).attr("tag", Value::from_i64(2)).build();
+    NodeId ite = b.node(op_of(*schema, "core.logic.ite"), NodeCategory::Expr)
+                     .child(cond)
+                     .child(then_e)
+                     .child(else_e)
+                     .build();
+    NodeId ret = b.node(op_of(*schema, "core.control.return"), NodeCategory::Stmt).child(ite).build();
+    b.add_root(ret);
+
+    auto mod = seal_module(b, *schema);
+    auto prog = compile_bytecode(mod, mod->roots[0], *schema, engine).value();
+
+    // True branch: only then_e evaluated (both interpreter and BytecodeVM)
+    for (bool use_vm : {false, true}) {
+        IteState st{true, 0, 0};
+        HostContext host;
+        host.set(0, &st);
+        EvalFrame frame;
+        ExecResult r = use_vm ? BytecodeVM::run(*prog, frame, host)
+                              : engine.exec(*mod, mod->roots[0], frame, host);
+        ASSERT_TRUE(r.ok());
+        ASSERT_EQ(r.signal, ExecSignal::Return);
+        ASSERT_EQ(r.value.as_i64(), 100);
+        ASSERT_EQ(st.then_calls, 1);
+        ASSERT_EQ(st.else_calls, 0);
+    }
+
+    // False branch: only else_e evaluated (both interpreter and BytecodeVM)
+    for (bool use_vm : {false, true}) {
+        IteState st{false, 0, 0};
+        HostContext host;
+        host.set(0, &st);
+        EvalFrame frame;
+        ExecResult r = use_vm ? BytecodeVM::run(*prog, frame, host)
+                              : engine.exec(*mod, mod->roots[0], frame, host);
+        ASSERT_TRUE(r.ok());
+        ASSERT_EQ(r.signal, ExecSignal::Return);
+        ASSERT_EQ(r.value.as_i64(), 200);
+        ASSERT_EQ(st.then_calls, 0);
+        ASSERT_EQ(st.else_calls, 1);
+    }
+}

@@ -96,8 +96,9 @@ TEST(register_all_core_dialects_freeze_cleanly) {
     ASSERT_TRUE(schema.find_op("core.control.break").has_value());
     ASSERT_TRUE(schema.find_op("core.control.halt").has_value());
     ASSERT_TRUE(schema.find_op("core.control.delay").has_value());
+    ASSERT_TRUE(schema.find_op("core.logic.ite").has_value());
 
-    ASSERT_EQ(schema.op_count(), 34u);
+    ASSERT_EQ(schema.op_count(), 35u);
 }
 
 TEST(core_arith_type_inference) {

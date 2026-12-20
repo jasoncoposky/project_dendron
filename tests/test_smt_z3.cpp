@@ -382,3 +382,38 @@ TEST(in_list_child_and_error_reporting) {
     ASSERT_FALSE(r_err.ok());
     ASSERT_EQ(r_err.error_node, unbound);
 }
+
+TEST(core_logic_ite_z3_lowering_and_clamping_proof) {
+    auto schema = make_test_schema();
+    ASSERT_TRUE(schema != nullptr);
+
+    // clamped = ite(x > 0, x, 0) => prove clamped >= 0 for ALL x (UNSAT for clamped < 0)
+    AstBuilder b;
+    const NodeId x = b.node(*schema->find_op("test.sym.i64"), NodeCategory::Expr)
+                         .attr("name", Value::from_string("x"))
+                         .build();
+    const NodeId zero = b.node(*schema->find_op("core.literal.i64"), NodeCategory::Expr)
+                            .attr("value", Value::from_i64(0))
+                            .build();
+    const NodeId gt0 = b.node(*schema->find_op("core.cmp.gt"), NodeCategory::Expr)
+                           .child(x)
+                           .child(zero)
+                           .build();
+    const NodeId clamped = b.node(*schema->find_op("core.logic.ite"), NodeCategory::Expr)
+                               .child(gt0)
+                               .child(x)
+                               .child(zero)
+                               .build();
+    b.add_root(clamped);
+    auto mod = b.finish();
+
+    z3::context zctx;
+    Z3LoweringContext lctx(zctx, *schema);
+    attach_test_sym_lowerer(lctx, *schema);
+
+    auto r = lctx.lower_expr(*mod, clamped);
+    ASSERT_TRUE(r.ok());
+    z3::solver s(zctx);
+    s.add(*r.expr < 0);
+    ASSERT_EQ(s.check(), z3::unsat);
+}

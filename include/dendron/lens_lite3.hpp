@@ -53,6 +53,11 @@ public:
     /// and writes the transformed Lite3 object into `out`. Clears `out` on error.
     ExecResult apply(lite3cpp::BufferView in,
                      lite3cpp::Buffer& out,
+                     EvalFrame& frame,
+                     lite3cpp::BufferView ctx = {}) const noexcept;
+
+    ExecResult apply(lite3cpp::BufferView in,
+                     lite3cpp::Buffer& out,
                      lite3cpp::BufferView ctx = {}) const noexcept;
 
     ExecResult apply(const lite3cpp::Buffer& in,

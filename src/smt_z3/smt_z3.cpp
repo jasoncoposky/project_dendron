@@ -228,6 +228,7 @@ Z3LoweringContext::Z3LoweringContext(z3::context& z3_ctx, const Schema& schema)
     op_all_of_ = find_op_or_invalid(schema, "core.logic.all_of");
     op_any_of_ = find_op_or_invalid(schema, "core.logic.any_of");
     op_not_ = find_op_or_invalid(schema, "core.logic.not");
+    op_ite_ = find_op_or_invalid(schema, "core.logic.ite");
 
     op_eq_ = find_op_or_invalid(schema, "core.cmp.eq");
     op_neq_ = find_op_or_invalid(schema, "core.cmp.neq");
@@ -424,6 +425,24 @@ LowerResult Z3LoweringContext::lower_expr(NodeView node) {
         auto r = lower_expr(*active_mod_, children[0]);
         if (!r.ok()) return r;
         return LowerResult::success(!coerce_to_bool(z3_ctx_, *r.expr), r.has_uninterpreted);
+    }
+    if (op == op_ite_) {
+        if (children.size() < 3) {
+            return LowerResult::failure(node.id(), "core.logic.ite requires 3 operands");
+        }
+        auto cr = lower_expr(*active_mod_, children[0]);
+        if (!cr.ok()) return cr;
+        auto tr = lower_expr(*active_mod_, children[1]);
+        if (!tr.ok()) return tr;
+        auto er = lower_expr(*active_mod_, children[2]);
+        if (!er.ok()) return er;
+        const bool uninterp = cr.has_uninterpreted || tr.has_uninterpreted || er.has_uninterpreted;
+        z3::expr tv = *tr.expr;
+        z3::expr ev = *er.expr;
+        if (!Z3_is_eq_sort(z3_ctx_, tv.get_sort(), ev.get_sort())) {
+            align_numeric_sorts(z3_ctx_, tv, ev);
+        }
+        return LowerResult::success(z3::ite(coerce_to_bool(z3_ctx_, *cr.expr), tv, ev), uninterp);
     }
 
     // Comparisons

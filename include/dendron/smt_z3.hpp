@@ -119,6 +119,7 @@ private:
     OpId op_all_of_ = kInvalidOp;
     OpId op_any_of_ = kInvalidOp;
     OpId op_not_ = kInvalidOp;
+    OpId op_ite_ = kInvalidOp;
 
     OpId op_eq_ = kInvalidOp;
     OpId op_neq_ = kInvalidOp;

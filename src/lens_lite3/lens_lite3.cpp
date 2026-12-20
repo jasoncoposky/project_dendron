@@ -113,39 +113,65 @@ inline std::string_view path_leaf_segment(std::string_view path) noexcept {
     return path.substr(dot + 1);
 }
 
+struct FastKeySlot {
+    char bytes[32]{};
+    uint8_t len = 0;
+    bool has_dot = false;
+    uint32_t hash = 0;
+};
+
+/// Content-verified, ABA-free thread-local cache eliminating per-record djb2 hashing
+/// and '.' scanning for repeated single-segment paths (up to 32 bytes).
+inline bool try_fast_simple_key(std::string_view path, HashedKey& out_hk) noexcept {
+    if (path.empty() || path.size() > 32) {
+        return false;
+    }
+    thread_local std::array<FastKeySlot, 32> cache{};
+    const size_t idx =
+        (static_cast<size_t>(static_cast<unsigned char>(path.front())) * 31u ^
+         static_cast<size_t>(static_cast<unsigned char>(path.back())) * 17u ^
+         path.size()) &
+        31u;
+    FastKeySlot& slot = cache[idx];
+    if (slot.len == path.size() && std::memcmp(slot.bytes, path.data(), path.size()) == 0) {
+        if (slot.has_dot) return false;
+        out_hk = HashedKey(path, slot.hash);
+        return true;
+    }
+    const bool has_dot = (path.find('.') != std::string_view::npos);
+    std::memcpy(slot.bytes, path.data(), path.size());
+    slot.len = static_cast<uint8_t>(path.size());
+    slot.has_dot = has_dot;
+    if (has_dot) {
+        slot.hash = 0;
+        return false;
+    }
+    const HashedKey hk(path);
+    slot.hash = hk.hash;
+    out_hk = hk;
+    return true;
+}
+
 inline Value read_value_from_view(BufferView view,
                                   size_t obj_ofs,
                                   const HashedKey& hk) noexcept {
-    const Type t = view.get_type_noexcept(obj_ofs, hk);
-    switch (t) {
+    const lite3cpp::ViewValue vv = view.try_get_value(obj_ofs, hk);
+    switch (vv.type) {
         case Type::Null:
             return Value::null();
-        case Type::Bool: {
-            const auto v = view.try_get_bool(obj_ofs, hk);
-            return v.has_value() ? Value::from_bool(*v) : Value::null();
-        }
-        case Type::Int64: {
-            const auto v = view.try_get_i64(obj_ofs, hk);
-            return v.has_value() ? Value::from_i64(*v) : Value::null();
-        }
-        case Type::Float64: {
-            const auto v = view.try_get_f64(obj_ofs, hk);
-            return v.has_value() ? Value::from_f64(*v) : Value::null();
-        }
-        case Type::String: {
-            const auto v = view.try_get_str(obj_ofs, hk);
-            return v.has_value() ? Value::from_string_view(*v) : Value::null();
-        }
-        case Type::Bytes: {
-            const auto v = view.try_get_bytes(obj_ofs, hk);
-            if (!v.has_value()) {
-                return Value::null();
-            }
+        case Type::Bool:
+            return Value::from_bool(vv.scalar.b);
+        case Type::Int64:
+            return Value::from_i64(vv.scalar.i64);
+        case Type::Float64:
+            return Value::from_f64(vv.scalar.f64);
+        case Type::String:
+            return Value::from_string_view(vv.str);
+        case Type::Bytes:
             return Value::from_bytes_view(BytesView{
-                reinterpret_cast<const uint8_t*>(v->data()),
-                v->size(),
+                reinterpret_cast<const uint8_t*>(vv.bytes.data()),
+                vv.bytes.size(),
             });
-        }
         default:
             return Value::null();
     }
@@ -536,7 +562,13 @@ Value handle_lens_get(ExecContext& ctx, NodeView node) {
         if (!lctx) return Value::null();
         const AttrEntry* attr = node.find_attr_hashed(kHashPath, "path");
         if (!attr) return Value::null();
-        const ResolvedPath rp = resolve_dotted_path(lctx->in, attr->value.as_string_view());
+        const std::string_view path = attr->value.as_string_view();
+        HashedKey fast_hk;
+        if (try_fast_simple_key(path, fast_hk)) [[likely]] {
+            if (!is_valid_object_view(lctx->in)) return Value::null();
+            return read_value_from_view(lctx->in, 0, fast_hk);
+        }
+        const ResolvedPath rp = resolve_dotted_path(lctx->in, path);
         if (!rp.valid) return Value::null();
         return read_value_from_view(lctx->in, rp.parent_ofs, HashedKey(rp.leaf_key));
     } catch (const lite3cpp::exception&) {
@@ -557,7 +589,13 @@ Value handle_lens_has(ExecContext& ctx, NodeView node) {
         if (!lctx) return Value::from_bool(false);
         const AttrEntry* attr = node.find_attr_hashed(kHashPath, "path");
         if (!attr) return Value::from_bool(false);
-        const ResolvedPath rp = resolve_dotted_path(lctx->in, attr->value.as_string_view());
+        const std::string_view path = attr->value.as_string_view();
+        HashedKey fast_hk;
+        if (try_fast_simple_key(path, fast_hk)) [[likely]] {
+            if (!is_valid_object_view(lctx->in)) return Value::from_bool(false);
+            return Value::from_bool(lctx->in.get_type_noexcept(0, fast_hk) != Type::Invalid);
+        }
+        const ResolvedPath rp = resolve_dotted_path(lctx->in, path);
         if (!rp.valid) return Value::from_bool(false);
         const Type t = lctx->in.get_type_noexcept(rp.parent_ofs, HashedKey(rp.leaf_key));
         return Value::from_bool(t != Type::Invalid);
@@ -579,7 +617,13 @@ Value handle_lens_ctx_get(ExecContext& ctx, NodeView node) {
         if (!lctx || lctx->ctx.empty()) return Value::null();
         const AttrEntry* attr = node.find_attr_hashed(kHashPath, "path");
         if (!attr) return Value::null();
-        const ResolvedPath rp = resolve_dotted_path(lctx->ctx, attr->value.as_string_view());
+        const std::string_view path = attr->value.as_string_view();
+        HashedKey fast_hk;
+        if (try_fast_simple_key(path, fast_hk)) [[likely]] {
+            if (!is_valid_object_view(lctx->ctx)) return Value::null();
+            return read_value_from_view(lctx->ctx, 0, fast_hk);
+        }
+        const ResolvedPath rp = resolve_dotted_path(lctx->ctx, path);
         if (!rp.valid) return Value::null();
         return read_value_from_view(lctx->ctx, rp.parent_ofs, HashedKey(rp.leaf_key));
     } catch (const lite3cpp::exception&) {
@@ -1242,6 +1286,7 @@ Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile_lite3(
 
 ExecResult CompiledLens::apply(lite3cpp::BufferView in,
                                lite3cpp::Buffer& out,
+                               EvalFrame& frame,
                                lite3cpp::BufferView ctx) const noexcept {
     ExecResult err;
     err.signal = ExecSignal::Error;
@@ -1272,7 +1317,6 @@ ExecResult CompiledLens::apply(lite3cpp::BufferView in,
         LensContext lens_ctx{in, &out, ctx};
         HostContext host;
         host.set(kLensContextHostSlot, &lens_ctx);
-        EvalFrame frame;
 
         ExecResult res = BytecodeVM::run(*program_, frame, host, limits_);
         if (!res.ok()) {
@@ -1289,6 +1333,13 @@ ExecResult CompiledLens::apply(lite3cpp::BufferView in,
         out.clear();
         return err;
     }
+}
+
+ExecResult CompiledLens::apply(lite3cpp::BufferView in,
+                               lite3cpp::Buffer& out,
+                               lite3cpp::BufferView ctx) const noexcept {
+    EvalFrame frame;
+    return apply(in, out, frame, ctx);
 }
 
 ExecResult CompiledLens::apply(const lite3cpp::Buffer& in,
