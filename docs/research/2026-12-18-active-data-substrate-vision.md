@@ -1,7 +1,7 @@
 # The `lite3-cpp` + `project_dendron` Active-Data Substrate
 
-**Date**: 2026-12-18  
-**Scope**: Cross-ecosystem research & architectural roadmap across `lite3-cpp`, `l3kvg`, `project_dendron`, `project_lithos`, `project_insight`, and `agentic_blackboard`.
+**Date**: 2026-12-18 *(Updated 2026-12-20)*  
+**Scope**: Cross-ecosystem research & architectural roadmap across `lite3-cpp`, `L3KV`, `l3kvg`, `project_dendron`, `project_lithos`, `project_insight`, and `agentic_blackboard`.
 
 ---
 
@@ -89,12 +89,12 @@ A compact `lite3.lens@1` dialect in `dendron` for sandboxed, schema-validated **
 
 ---
 
-## 3. Suggested Exploration Order
+## 3. Rollout Progress & Exploration Order
 
-| Priority | Direction | Effort | Immediate Leverage |
+| Priority | Direction | Status | Delivered Artifacts & Verified Benchmarks |
 |---|---|---|---|
-| **1 (Next)** | **#4 Zero-Copy Data Lenses (`lite3.lens@1`)** | Low (1–2 days) | Immediate use in `project_lithos` (redaction, projection, schema migration) & `l3kvg` |
-| **2** | **#1 Formal Policy Verification (PEP → Z3)** | Low–Medium | High-impact security differentiator; bridges `project_lithos` + `project_insight` directly |
-| **3** | **#3 `l3kvg` Storage-Shard Pushdown** | Medium | 10M+ rec/s predicate & lens pushdown inside `l3kvg` |
-| **4** | **#2 Active Objects (`lite3-cpp` + `dendron`)** | Medium–High | Unifies entity schema validation + invariants across services |
-| **5** | **#5 Agent-Safe Executable Synthesis** | Medium | Safe autonomous rule/query/lens generation on `agentic_blackboard` |
+| **1** | **#4 Zero-Copy Data Lenses (`lite3.lens@1`)** | **Delivered** | `dendron_lens_lite3` (`project_dendron`), PEP response redaction (`lithos.pep.apply_lens`, `PepResponseLensRegistry`, `/fed/ref` redaction in `project_lithos`), server-side `Query::with_lens*` / `Engine::transform_blob` / `TRANSFORM` opcode (`l3kvg`), and `CpgLens` (`project_insight`). |
+| **2** | **#1 Formal Policy Verification (PEP → Z3)** | **Delivered** | Optional `dendron_smt_z3` (`project_dendron`) shared by both `project_insight` (`SMTPathVerifier`) and `project_lithos` (`PepFormalVerifier`: safety invariants, mandatory redaction proofs, dead/shadowed/halt-unreachable detection, monotonic tightening, policy equivalence, `POST /admin/policy-sets/verify`, `--monotonic`/`--strict` activation gates, live BytecodeVM counterexample replay). |
+| **3** | **#3 `l3kvg` Storage-Shard Pushdown** | **Delivered** | Zero-copy `L3KV::Engine::visit_shard_prefix_views`, `CompiledShardPredicate` (0 hot-path allocs), parallel 8-shard `Engine::pushdown_scan` & `Engine::pushdown_aggregate` (**12.38 M rec/s**, **13.8x speedup** vs naive scan), `Query::with_predicate*`, and wire `PUSHDOWN` opcode (`l3kvg`). |
+| **4 (Next)** | **#2 Active Objects (`lite3-cpp` + `dendron`)** | Planned | Unified entity data schema + computed properties, invariants, and state-transition guards directly on `lite3cpp::Buffer`. |
+| **5** | **#5 Agent-Safe Executable Synthesis** | Planned | Schema-constrained AST synthesis (`export_schema_json()`) + Z3 formal verification for autonomous AI swarms on `agentic_blackboard`. |
