@@ -590,7 +590,7 @@ TEST(active_z3_conditional_lens_and_string_fields) {
         body.add_root(seq);
         ops_def.methods.push_back(ActiveMethodDef{"wrong_type", nullptr, std::make_shared<AstModule>(body.build_mutable()), ""});
     }
-    // Method `with_loop`: includes core.control.for_each -> exact == false without crashing
+    // Method `with_loop`: includes core.control.for_each dropping required field -> must NOT fail-open!
     {
         AstBuilder body;
         NodeId c_all = body.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
@@ -599,11 +599,13 @@ TEST(active_z3_conditional_lens_and_string_fields) {
         NodeId lst = body.node(op("core.literal.list"), NodeCategory::Expr)
                          .attr("value", Value::from_list(std::move(items)))
                          .build();
-        NodeId noop = body.node(op("core.control.seq"), NodeCategory::Stmt).build();
+        NodeId drp = body.node(op("lite3.lens.drop"), NodeCategory::Stmt)
+                         .attr("key", Value::from_string("tier"))
+                         .build();
         NodeId loop = body.node(op("core.control.for_each"), NodeCategory::Stmt)
                           .attr("var", Value::from_string("i"))
                           .child(lst)
-                          .child(noop)
+                          .child(drp)
                           .build();
         NodeId seq = body.node(op("core.control.seq"), NodeCategory::Stmt)
                          .child(c_all)
@@ -612,14 +614,43 @@ TEST(active_z3_conditional_lens_and_string_fields) {
         body.add_root(seq);
         ops_def.methods.push_back(ActiveMethodDef{"with_loop", nullptr, std::make_shared<AstModule>(body.build_mutable()), ""});
     }
+    // Method `with_early_return`: returns early before setting required field -> must NOT fail-open!
+    {
+        AstBuilder body;
+        NodeId ret = body.node(op("core.control.return"), NodeCategory::Stmt).build();
+        NodeId set_t = body.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("tier"))
+                           .child(body.node(op("core.literal.str"), NodeCategory::Expr)
+                                      .attr("value", Value::from_string("hot"))
+                                      .build())
+                           .build();
+        NodeId set_k = body.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("keep"))
+                           .child(body.node(op("core.literal.i64"), NodeCategory::Expr)
+                                      .attr("value", Value::from_i64(1))
+                                      .build())
+                           .build();
+        NodeId seq = body.node(op("core.control.seq"), NodeCategory::Stmt)
+                         .child(ret)
+                         .child(set_t)
+                         .child(set_k)
+                         .build();
+        body.add_root(seq);
+        ops_def.methods.push_back(ActiveMethodDef{"with_early_return", nullptr, std::make_shared<AstModule>(body.build_mutable()), ""});
+    }
     auto ops_type = ActiveType::compile(ops_def);
     ASSERT_TRUE(ops_type.ok());
     ASSERT_TRUE(verifier.prove_method_preserves_invariants(*ops_type.value(), "redact").is_proven());
     auto wt_res = verifier.prove_method_preserves_invariants(*ops_type.value(), "wrong_type");
     ASSERT_EQ(wt_res.status, ActiveProofStatus::Counterexample);
     auto loop_res = verifier.prove_method_preserves_invariants(*ops_type.value(), "with_loop");
-    ASSERT_TRUE(loop_res.is_proven());
+    ASSERT_EQ(loop_res.status, ActiveProofStatus::Unknown);
+    ASSERT_FALSE(loop_res.is_proven());
     ASSERT_FALSE(loop_res.exact);
+    auto ret_res = verifier.prove_method_preserves_invariants(*ops_type.value(), "with_early_return");
+    ASSERT_EQ(ret_res.status, ActiveProofStatus::Unknown);
+    ASSERT_FALSE(ret_res.is_proven());
+    ASSERT_FALSE(ret_res.exact);
 }
 
 TEST(active_z3_migration_soundness_and_unsound_counterexample) {
@@ -706,4 +737,240 @@ TEST(active_z3_migration_soundness_and_unsound_counterexample) {
     ASSERT_TRUE(v2_no_mig.ok());
     ASSERT_EQ(verifier.prove_migration_soundness(*v1.value(), *v2_no_mig.value()).status,
               ActiveProofStatus::Error);
+
+    // 5. Migration with early return before setting required field must return Unknown (fail-closed)
+    ActiveTypeDef v2_ret_mig_def = v1_def;
+    v2_ret_mig_def.version = "2";
+    v2_ret_mig_def.fields.push_back(FieldSpec{"tier", kTypeString, true, {"hot", "cold"}, {}, {}, {}, {}});
+    {
+        AstBuilder mig;
+        NodeId c_all = mig.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+        NodeId ret = mig.node(op("core.control.return"), NodeCategory::Stmt).build();
+        NodeId set_t = mig.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("tier"))
+                           .child(mig.node(op("core.literal.str"), NodeCategory::Expr)
+                                      .attr("value", Value::from_string("hot"))
+                                      .build())
+                           .build();
+        NodeId seq = mig.node(op("core.control.seq"), NodeCategory::Stmt)
+                         .child(c_all)
+                         .child(ret)
+                         .child(set_t)
+                         .build();
+        mig.add_root(seq);
+        v2_ret_mig_def.migrations.emplace_back("1", std::make_shared<AstModule>(mig.build_mutable()));
+    }
+    auto v2_ret_mig = ActiveType::compile(v2_ret_mig_def);
+    ASSERT_TRUE(v2_ret_mig.ok());
+    auto ret_mig_res = verifier.prove_migration_soundness(*v1.value(), *v2_ret_mig.value());
+    ASSERT_EQ(ret_mig_res.status, ActiveProofStatus::Unknown);
+    ASSERT_FALSE(ret_mig_res.is_proven());
+    ASSERT_FALSE(ret_mig_res.exact);
+}
+
+TEST(active_z3_guard_unqualified_reads_new_and_ktype_any_post_state) {
+    auto schema = default_active_schema();
+    ASSERT_TRUE(schema != nullptr);
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    // 1. Transition guard with unqualified lite3.lens.get and lite3.active.prop MUST read new_view
+    //    (matching runtime ActiveType::can_transition semantics!).
+    ActiveTypeDef guard_def;
+    guard_def.name = "z3.GuardNewView";
+    guard_def.version = "1";
+    guard_def.fields.push_back(FieldSpec{"ver", kTypeInt64, true, {}, int64_t{0}, {}, {}, {}});
+    // Property: is_positive := get("ver") > 0
+    {
+        AstBuilder b;
+        NodeId p = b.node(op("core.cmp.gt"), NodeCategory::Expr)
+                       .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                  .attr("path", Value::from_string("ver"))
+                                  .build())
+                       .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                  .attr("value", Value::from_i64(0))
+                                  .build())
+                       .build();
+        b.add_root(p);
+        guard_def.properties.emplace_back("is_positive", std::make_shared<AstModule>(b.build_mutable()));
+    }
+    // Guard: get("ver") >= old_get("ver") && prop("is_positive")
+    // (unqualified get("ver") and prop("is_positive") read new_view at runtime!)
+    {
+        AstBuilder b;
+        NodeId mono = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                          .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                     .attr("path", Value::from_string("ver"))
+                                     .build())
+                          .child(b.node(op("lite3.active.old_get"), NodeCategory::Expr)
+                                     .attr("path", Value::from_string("ver"))
+                                     .build())
+                          .build();
+        NodeId pos = b.node(op("lite3.active.prop"), NodeCategory::Expr)
+                         .attr("name", Value::from_string("is_positive"))
+                         .build();
+        NodeId both = b.node(op("core.logic.all_of"), NodeCategory::Expr)
+                          .child(mono)
+                          .child(pos)
+                          .build();
+        b.add_root(both);
+        guard_def.transition_guards.emplace_back("monotonic_and_pos", std::make_shared<AstModule>(b.build_mutable()));
+    }
+    // Safe method `bump`: sets ver = old.ver + 1 (always >= 1 > 0 and >= old.ver)
+    {
+        AstBuilder body;
+        NodeId sum = body.node(op("core.arith.add"), NodeCategory::Expr)
+                         .child(body.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                    .attr("path", Value::from_string("ver"))
+                                    .build())
+                         .child(body.node(op("core.literal.i64"), NodeCategory::Expr)
+                                    .attr("value", Value::from_i64(1))
+                                    .build())
+                         .build();
+        NodeId set_v = body.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("ver"))
+                           .child(sum)
+                           .build();
+        body.add_root(set_v);
+        guard_def.methods.push_back(ActiveMethodDef{"bump", nullptr, std::make_shared<AstModule>(body.build_mutable()), ""});
+    }
+    // Buggy method `zero_out`: sets ver = 0 (violates unqualified prop("is_positive") on new_view!)
+    {
+        AstBuilder body;
+        NodeId set_v = body.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("ver"))
+                           .child(body.node(op("core.literal.i64"), NodeCategory::Expr)
+                                      .attr("value", Value::from_i64(0))
+                                      .build())
+                           .build();
+        body.add_root(set_v);
+        guard_def.methods.push_back(ActiveMethodDef{"zero_out", nullptr, std::make_shared<AstModule>(body.build_mutable()), ""});
+    }
+
+    auto guard_type = ActiveType::compile(guard_def);
+    ASSERT_TRUE(guard_type.ok());
+
+    // Confirm runtime can_transition rejects old.ver=5 -> new.ver=0 and accepts old.ver=0 -> new.ver=1
+    {
+        lite3cpp::Buffer b_old(128), b_new(128);
+        b_old.init_object();
+        b_old.set_i64(0, lite3cpp::HashedKey("ver"), 5);
+        b_new.init_object();
+        b_new.set_i64(0, lite3cpp::HashedKey("ver"), 0);
+        EvalFrame frame;
+        ASSERT_FALSE(guard_type.value()->can_transition(b_old.view(), b_new.view(), frame).ok);
+
+        b_old.set_i64(0, lite3cpp::HashedKey("ver"), 0);
+        b_new.set_i64(0, lite3cpp::HashedKey("ver"), 1);
+        ASSERT_TRUE(guard_type.value()->can_transition(b_old.view(), b_new.view(), frame).ok);
+    }
+
+    ActiveTypeVerifier verifier;
+    // Transition property: guard implies new.ver > 0 (would FAIL if guard mistakenly read old.ver!)
+    auto tp = verifier.prove_transition_property(*guard_type.value(), [](SymbolicActiveEnv& env) {
+        return (env.new_field("ver") > 0) && (env.new_field("ver") >= env.old_field("ver"));
+    });
+    ASSERT_TRUE(tp.is_proven());
+    // Must NOT falsely prove old.ver > 0 (since old.ver == 0 is valid!)
+    auto tp_old = verifier.prove_transition_property(*guard_type.value(), [](SymbolicActiveEnv& env) {
+        return env.old_field("ver") > 0;
+    });
+    ASSERT_EQ(tp_old.status, ActiveProofStatus::Counterexample);
+
+    ASSERT_TRUE(verifier.prove_method_preserves_invariants(*guard_type.value(), "bump").is_proven());
+    ASSERT_EQ(verifier.prove_method_preserves_invariants(*guard_type.value(), "zero_out").status,
+              ActiveProofStatus::Counterexample);
+
+    // 2. kTypeAny field written to a string or bool in a method and checked by a post-state invariant
+    //    (verifies collect_shape_axioms does NOT clobber all_vars["new.<k>"] with int_const!).
+    ActiveTypeDef any_def;
+    any_def.name = "z3.AnyPayload";
+    any_def.version = "1";
+    any_def.fields.push_back(FieldSpec{"tag", kTypeAny, true, {}, {}, {}, {}, {}});
+    any_def.fields.push_back(FieldSpec{"ok", kTypeAny, true, {}, {}, {}, {}, {}});
+    // Invariant: get("tag") == "sealed" && get("ok") == true
+    {
+        AstBuilder b;
+        NodeId eq_tag = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                            .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                       .attr("path", Value::from_string("tag"))
+                                       .build())
+                            .child(b.node(op("core.literal.str"), NodeCategory::Expr)
+                                       .attr("value", Value::from_string("sealed"))
+                                       .build())
+                            .build();
+        NodeId eq_ok = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                           .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                      .attr("path", Value::from_string("ok"))
+                                      .build())
+                           .child(b.node(op("core.literal.bool"), NodeCategory::Expr)
+                                      .attr("value", Value::from_bool(true))
+                                      .build())
+                           .build();
+        NodeId both = b.node(op("core.logic.all_of"), NodeCategory::Expr)
+                          .child(eq_tag)
+                          .child(eq_ok)
+                          .build();
+        b.add_root(both);
+        any_def.invariants.emplace_back("sealed_and_ok", std::make_shared<AstModule>(b.build_mutable()));
+    }
+    // Safe method `seal`: uses core.control.let + sets tag="sealed", ok=true
+    {
+        AstBuilder body;
+        NodeId let_s = body.node(op("core.control.let"), NodeCategory::Stmt)
+                           .attr("name", Value::from_string("lbl"))
+                           .child(body.node(op("core.literal.str"), NodeCategory::Expr)
+                                      .attr("value", Value::from_string("sealed"))
+                                      .build())
+                           .build();
+        NodeId set_tag = body.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                             .attr("key", Value::from_string("tag"))
+                             .child(body.node(op("core.control.var"), NodeCategory::Expr)
+                                        .attr("name", Value::from_string("lbl"))
+                                        .build())
+                             .build();
+        NodeId set_ok = body.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                            .attr("key", Value::from_string("ok"))
+                            .child(body.node(op("core.literal.bool"), NodeCategory::Expr)
+                                       .attr("value", Value::from_bool(true))
+                                       .build())
+                            .build();
+        NodeId seq = body.node(op("core.control.seq"), NodeCategory::Stmt)
+                         .child(let_s)
+                         .child(set_tag)
+                         .child(set_ok)
+                         .build();
+        body.add_root(seq);
+        any_def.methods.push_back(ActiveMethodDef{"seal", nullptr, std::make_shared<AstModule>(body.build_mutable()), ""});
+    }
+    // Buggy method `corrupt`: sets tag="broken", ok=false -> Counterexample!
+    {
+        AstBuilder body;
+        NodeId set_tag = body.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                             .attr("key", Value::from_string("tag"))
+                             .child(body.node(op("core.literal.str"), NodeCategory::Expr)
+                                        .attr("value", Value::from_string("broken"))
+                                        .build())
+                             .build();
+        NodeId set_ok = body.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                            .attr("key", Value::from_string("ok"))
+                            .child(body.node(op("core.literal.bool"), NodeCategory::Expr)
+                                       .attr("value", Value::from_bool(false))
+                                       .build())
+                            .build();
+        NodeId seq = body.node(op("core.control.seq"), NodeCategory::Stmt)
+                         .child(set_tag)
+                         .child(set_ok)
+                         .build();
+        body.add_root(seq);
+        any_def.methods.push_back(ActiveMethodDef{"corrupt", nullptr, std::make_shared<AstModule>(body.build_mutable()), ""});
+    }
+
+    auto any_type = ActiveType::compile(any_def);
+    ASSERT_TRUE(any_type.ok());
+    ASSERT_TRUE(verifier.prove_method_preserves_invariants(*any_type.value(), "seal").is_proven());
+    auto corrupt_res = verifier.prove_method_preserves_invariants(*any_type.value(), "corrupt");
+    ASSERT_EQ(corrupt_res.status, ActiveProofStatus::Counterexample);
+    ASSERT_TRUE(corrupt_res.counterexample.has_value());
+    ASSERT_EQ(corrupt_res.counterexample->assignments.at("new.tag"), "broken");
+    ASSERT_EQ(corrupt_res.counterexample->assignments.at("new.ok"), "false");
 }

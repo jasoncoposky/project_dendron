@@ -442,6 +442,11 @@ struct SymbolicActiveEnv::Impl {
         full.append(prefix_for(view));
         full.push_back('.');
         full.append(name);
+        if (!explicit_type.has_value()) {
+            if (auto it = all_vars.find(full); it != all_vars.end()) {
+                return it->second;
+            }
+        }
         const TypeId t = explicit_type.value_or(lookup_field_type(view, name));
         return get_or_create_var(full, t);
     }
@@ -958,7 +963,9 @@ struct SymbolicActiveEnv::Impl {
         for (const FieldSpec& fs : type.flattened_def().fields) {
             const TypeId eff_type = effective_field_type(fs);
             z3::expr has_e = get_state_has_var(view, fs.name);
-            z3::expr val_e = get_state_field_var(view, fs.name, eff_type);
+            const std::optional<TypeId> explicit_type =
+                is_concrete_scalar_type(eff_type) ? std::optional<TypeId>(eff_type) : std::nullopt;
+            z3::expr val_e = get_state_field_var(view, fs.name, explicit_type);
 
             if (fs.required) {
                 out.push_back(has_e);
@@ -1399,6 +1406,9 @@ struct SymbolicActiveEnv::Impl {
                 }
 
                 if (compatible) {
+                    if (expected == kTypeAny && is_concrete_scalar_type(var_type)) {
+                        new_field_types.insert_or_assign(k, var_type);
+                    }
                     z3::expr new_v = get_state_field_var(StateView::New, k, var_type);
                     solver.add(new_v == aligned_val);
                 } else {
@@ -1407,6 +1417,9 @@ struct SymbolicActiveEnv::Impl {
                 }
             } else {
                 const TypeId var_type = type_from_z3_expr(pval);
+                if (is_concrete_scalar_type(var_type)) {
+                    new_field_types.insert_or_assign(k, var_type);
+                }
                 z3::expr new_v = get_state_field_var(StateView::New, k, var_type);
                 solver.add(new_v == pval);
             }
@@ -1477,12 +1490,12 @@ struct SymbolicActiveEnv::Impl {
                 return "Failed to inline transition guard '" + gname + "': " +
                        format_diagnostics(inl.diagnostics());
             }
-            prescan_ast(inl.value(), old_ops, StateView::Old);
+            prescan_ast(inl.value(), old_ops, StateView::New);
             inlined_guards.emplace_back(gname, std::move(inl.value()));
         }
 
         for (const auto& [gname, inl_mod] : inlined_guards) {
-            auto r = lower_inlined_expr(inl_mod, StateView::Old, false);
+            auto r = lower_inlined_expr(inl_mod, StateView::New, false);
             if (!r.ok()) {
                 return "Failed to lower transition guard '" + gname + "': " + r.error;
             }
@@ -1618,11 +1631,19 @@ ActiveProofResult ActiveTypeVerifier::check_satisfiable(const ActiveType& type) 
 
         const z3::check_result cr = solver.check();
         if (cr == z3::sat) {
+            if (!impl.exact) {
+                return ActiveProofResult{
+                    ActiveProofStatus::Unknown,
+                    std::nullopt,
+                    "Satisfiability check is inconclusive: unmodeled or uninterpreted operations prevented an exact check",
+                    false,
+                };
+            }
             return ActiveProofResult{
                 ActiveProofStatus::Proven,
                 std::nullopt,
                 "ActiveType constraints are satisfiable",
-                impl.exact,
+                true,
             };
         }
         if (cr == z3::unsat) {
@@ -1682,11 +1703,19 @@ ActiveProofResult ActiveTypeVerifier::prove_invariant_implies(
 
         const z3::check_result cr = solver.check();
         if (cr == z3::unsat) {
+            if (!impl.exact) {
+                return ActiveProofResult{
+                    ActiveProofStatus::Unknown,
+                    std::nullopt,
+                    "Cannot prove property: unmodeled or uninterpreted operations prevented a sound proof",
+                    false,
+                };
+            }
             return ActiveProofResult{
                 ActiveProofStatus::Proven,
                 std::nullopt,
                 "Property is implied by ActiveType shape and invariants",
-                impl.exact,
+                true,
             };
         }
         if (cr == z3::sat) {
@@ -1729,7 +1758,8 @@ ActiveProofResult ActiveTypeVerifier::prove_transition_property(
         }
 
         // Pre-inline & prescan invariants and guards together for cross-AST sort inference
-        std::vector<AstModule> prescan_mods;
+        std::vector<AstModule> inv_mods;
+        std::vector<AstModule> guard_mods;
         std::vector<SymbolicActiveEnv::Impl::PrescanItem> prescan_items;
         for (const auto& [iname, iast] : type.flattened_def().invariants) {
             if (!iast) continue;
@@ -1738,7 +1768,7 @@ ActiveProofResult ActiveTypeVerifier::prove_transition_property(
                 return make_error_result("Failed to inline invariant '" + iname + "': " +
                                          format_diagnostics(inl.diagnostics()));
             }
-            prescan_mods.push_back(std::move(inl.value()));
+            inv_mods.push_back(std::move(inl.value()));
         }
         for (const auto& [gname, gast] : type.flattened_def().transition_guards) {
             if (!gast) continue;
@@ -1747,11 +1777,15 @@ ActiveProofResult ActiveTypeVerifier::prove_transition_property(
                 return make_error_result("Failed to inline transition guard '" + gname + "': " +
                                          format_diagnostics(inl.diagnostics()));
             }
-            prescan_mods.push_back(std::move(inl.value()));
+            guard_mods.push_back(std::move(inl.value()));
         }
-        prescan_items.reserve(prescan_mods.size());
-        for (const AstModule& m : prescan_mods) {
+        prescan_items.reserve(inv_mods.size() * 2 + guard_mods.size());
+        for (const AstModule& m : inv_mods) {
             prescan_items.push_back({&m, &impl.old_ops, StateView::Old});
+            prescan_items.push_back({&m, &impl.old_ops, StateView::New});
+        }
+        for (const AstModule& m : guard_mods) {
+            prescan_items.push_back({&m, &impl.old_ops, StateView::New});
         }
         impl.prescan_batch(prescan_items);
 
@@ -1780,11 +1814,19 @@ ActiveProofResult ActiveTypeVerifier::prove_transition_property(
 
         const z3::check_result cr = solver.check();
         if (cr == z3::unsat) {
+            if (!impl.exact) {
+                return ActiveProofResult{
+                    ActiveProofStatus::Unknown,
+                    std::nullopt,
+                    "Cannot prove transition property: unmodeled or uninterpreted operations prevented a sound proof",
+                    false,
+                };
+            }
             return ActiveProofResult{
                 ActiveProofStatus::Proven,
                 std::nullopt,
                 "Transition property is implied by ActiveType invariants and guards",
-                impl.exact,
+                true,
             };
         }
         if (cr == z3::sat) {
@@ -1861,7 +1903,8 @@ ActiveProofResult ActiveTypeVerifier::prove_method_preserves_invariants(
         impl.prescan_ast(body_inl.value(), impl.old_ops, StateView::Old);
 
         // Prescan invariants, guards, precondition, and body together for cross-AST sort inference
-        std::vector<AstModule> prescan_mods;
+        std::vector<AstModule> inv_mods;
+        std::vector<AstModule> guard_mods;
         for (const auto& [iname, iast] : type.flattened_def().invariants) {
             if (!iast) continue;
             auto r = impl.inline_for_type(*iast, false);
@@ -1869,7 +1912,7 @@ ActiveProofResult ActiveTypeVerifier::prove_method_preserves_invariants(
                 return make_error_result("Failed to inline invariant '" + iname + "': " +
                                          format_diagnostics(r.diagnostics()));
             }
-            prescan_mods.push_back(std::move(r.value()));
+            inv_mods.push_back(std::move(r.value()));
         }
         for (const auto& [gname, gast] : type.flattened_def().transition_guards) {
             if (!gast) continue;
@@ -1878,15 +1921,19 @@ ActiveProofResult ActiveTypeVerifier::prove_method_preserves_invariants(
                 return make_error_result("Failed to inline transition guard '" + gname + "': " +
                                          format_diagnostics(r.diagnostics()));
             }
-            prescan_mods.push_back(std::move(r.value()));
+            guard_mods.push_back(std::move(r.value()));
         }
         std::vector<SymbolicActiveEnv::Impl::PrescanItem> prescan_items;
         if (inlined_pre.has_value()) {
             prescan_items.push_back({&(*inlined_pre), &impl.old_ops, StateView::Old});
         }
         prescan_items.push_back({&body_inl.value(), &impl.old_ops, StateView::Old});
-        for (const AstModule& m : prescan_mods) {
+        for (const AstModule& m : inv_mods) {
             prescan_items.push_back({&m, &impl.old_ops, StateView::Old});
+            prescan_items.push_back({&m, &impl.old_ops, StateView::New});
+        }
+        for (const AstModule& m : guard_mods) {
+            prescan_items.push_back({&m, &impl.old_ops, StateView::New});
         }
         impl.prescan_batch(prescan_items);
 
@@ -1914,6 +1961,7 @@ ActiveProofResult ActiveTypeVerifier::prove_method_preserves_invariants(
                 body_inl.value(), body_inl.value().roots[0], impl.old_ops, impl.lctx_old, post_state)) {
             return make_error_result(*err, impl.exact);
         }
+        impl.lctx_old.set_locals({});
 
         z3::solver solver(zctx);
         configure_solver(zctx, solver, timeout_ms_);
@@ -1938,12 +1986,21 @@ ActiveProofResult ActiveTypeVerifier::prove_method_preserves_invariants(
 
         const z3::check_result cr = solver.check();
         if (cr == z3::unsat) {
+            if (!impl.exact) {
+                return ActiveProofResult{
+                    ActiveProofStatus::Unknown,
+                    std::nullopt,
+                    "Cannot prove method '" + std::string(method_name) +
+                        "': dynamic or unmodeled control-flow operations prevented a sound proof",
+                    false,
+                };
+            }
             return ActiveProofResult{
                 ActiveProofStatus::Proven,
                 std::nullopt,
                 "Method '" + std::string(method_name) +
                     "' preserves all shape constraints, invariants, and transition guards",
-                impl.exact,
+                true,
             };
         }
         if (cr == z3::sat) {
@@ -2052,6 +2109,7 @@ ActiveProofResult ActiveTypeVerifier::prove_migration_soundness(
                 mig_inl.value(), mig_inl.value().roots[0], impl.new_ops, impl.lctx_new, post_state)) {
             return make_error_result(*err, impl.exact);
         }
+        impl.lctx_new.set_locals({});
 
         z3::solver solver(zctx);
         configure_solver(zctx, solver, timeout_ms_);
@@ -2073,12 +2131,22 @@ ActiveProofResult ActiveTypeVerifier::prove_migration_soundness(
 
         const z3::check_result cr = solver.check();
         if (cr == z3::unsat) {
+            if (!impl.exact) {
+                return ActiveProofResult{
+                    ActiveProofStatus::Unknown,
+                    std::nullopt,
+                    "Cannot prove migration soundness from " + v1.qualified_name() + " to " +
+                        v2.qualified_name() +
+                        ": dynamic or unmodeled control-flow operations prevented a sound proof",
+                    false,
+                };
+            }
             return ActiveProofResult{
                 ActiveProofStatus::Proven,
                 std::nullopt,
                 "Migration from " + v1.qualified_name() + " to " + v2.qualified_name() +
                     " is sound",
-                impl.exact,
+                true,
             };
         }
         if (cr == z3::sat) {
