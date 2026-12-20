@@ -1332,6 +1332,48 @@ TEST(active_type_zero_alloc_hot_path) {
         b.add_root(ite);
         def.properties.emplace_back("tier", b.finish());
     }
+    // Transition guard: new_get("amount") >= old_get("amount")
+    //                   && new_prop("tier") == old_prop("tier")
+    //                   && (new_get("amount") - old_get("amount")) <= ctx_get("max_delta")
+    {
+        AstBuilder b;
+        NodeId amt_ok = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                            .child(b.node(op("lite3.active.new_get"), NodeCategory::Expr)
+                                       .attr("path", Value::from_string("amount"))
+                                       .build())
+                            .child(b.node(op("lite3.active.old_get"), NodeCategory::Expr)
+                                       .attr("path", Value::from_string("amount"))
+                                       .build())
+                            .build();
+        NodeId tier_eq = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                             .child(b.node(op("lite3.active.new_prop"), NodeCategory::Expr)
+                                        .attr("name", Value::from_string("tier"))
+                                        .build())
+                             .child(b.node(op("lite3.active.old_prop"), NodeCategory::Expr)
+                                        .attr("name", Value::from_string("tier"))
+                                        .build())
+                             .build();
+        NodeId delta_ok = b.node(op("core.cmp.lte"), NodeCategory::Expr)
+                              .child(b.node(op("core.arith.sub"), NodeCategory::Expr)
+                                         .child(b.node(op("lite3.active.new_get"), NodeCategory::Expr)
+                                                    .attr("path", Value::from_string("amount"))
+                                                    .build())
+                                         .child(b.node(op("lite3.active.old_get"), NodeCategory::Expr)
+                                                    .attr("path", Value::from_string("amount"))
+                                                    .build())
+                                         .build())
+                              .child(b.node(op("lite3.lens.ctx_get"), NodeCategory::Expr)
+                                         .attr("path", Value::from_string("max_delta"))
+                                         .build())
+                              .build();
+        NodeId all_ok = b.node(op("core.logic.all_of"), NodeCategory::Expr)
+                            .child(amt_ok)
+                            .child(tier_eq)
+                            .child(delta_ok)
+                            .build();
+        b.add_root(all_ok);
+        def.transition_guards.emplace_back("amount_monotonic_same_tier", b.finish());
+    }
 
     auto compiled = ActiveType::compile(def, nullptr, schema);
     ASSERT_TRUE(compiled.ok());
@@ -1345,23 +1387,42 @@ TEST(active_type_zero_alloc_hot_path) {
     buf.set_i64(0, hk("discount"), 50);
     const lite3cpp::BufferView view = buf.view();
 
+    lite3cpp::Buffer buf2(512);
+    buf2.init_object();
+    const size_t meta2 = buf2.set_obj(0, hk("meta"));
+    buf2.set_str(meta2, hk("region"), "us-east-1");
+    buf2.set_i64(0, hk("amount"), 900);
+    buf2.set_i64(0, hk("discount"), 50);
+    const lite3cpp::BufferView view2 = buf2.view();
+
+    lite3cpp::Buffer ctx_b(128);
+    ctx_b.init_object();
+    ctx_b.set_i64(0, hk("max_delta"), 500);
+    const lite3cpp::BufferView ctx_view = ctx_b.view();
+
     EvalFrame frame;
     // Warmup
-    ASSERT_TRUE(type.validate(view, frame).ok);
-    auto warm_p = type.eval_property(view, "tier", frame);
+    ASSERT_TRUE(type.validate(view, frame, ctx_view).ok);
+    auto warm_p = type.eval_property(view, "tier", frame, ctx_view);
     ASSERT_TRUE(warm_p.ok());
     ASSERT_EQ(warm_p.value.as_string_view(), "high");
+    ASSERT_TRUE(type.can_transition(view, view2, frame, ctx_view).ok);
 
     g_allocs.store(0, std::memory_order_relaxed);
     g_counting.store(true, std::memory_order_relaxed);
     for (int i = 0; i < 10000; ++i) {
-        auto vr = type.validate(view, frame);
+        auto vr = type.validate(view, frame, ctx_view);
         if (!vr.ok) {
             g_counting.store(false, std::memory_order_relaxed);
             ASSERT_TRUE(false);
         }
-        auto pr = type.eval_property(view, "tier", frame);
+        auto pr = type.eval_property(view, "tier", frame, ctx_view);
         if (!pr.ok() || pr.value.as_string_view() != "high") {
+            g_counting.store(false, std::memory_order_relaxed);
+            ASSERT_TRUE(false);
+        }
+        auto gr = type.can_transition(view, view2, frame, ctx_view);
+        if (!gr.ok) {
             g_counting.store(false, std::memory_order_relaxed);
             ASSERT_TRUE(false);
         }
@@ -1950,5 +2011,944 @@ TEST(active_type_registry_overwrite_version_ordering_and_concurrency) {
             t.join();
         }
         ASSERT_FALSE(failed.load(std::memory_order_relaxed));
+    }
+}
+
+TEST(active_type_constructor_methods_guards_and_migration) {
+    auto schema = default_active_schema();
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    auto lit_str = [&](AstBuilder& b, std::string_view s) {
+        return b.node(op("core.literal.str"), NodeCategory::Expr)
+            .attr("value", Value::from_string_view(s))
+            .build();
+    };
+    auto lit_i64 = [&](AstBuilder& b, int64_t v) {
+        return b.node(op("core.literal.i64"), NodeCategory::Expr)
+            .attr("value", Value::from_i64(v))
+            .build();
+    };
+    auto get_p = [&](AstBuilder& b, std::string_view p) {
+        return b.node(op("lite3.lens.get"), NodeCategory::Expr)
+            .attr("path", Value::from_string_view(p))
+            .build();
+    };
+    auto ctx_get_p = [&](AstBuilder& b, std::string_view p) {
+        return b.node(op("lite3.lens.ctx_get"), NodeCategory::Expr)
+            .attr("path", Value::from_string_view(p))
+            .build();
+    };
+    auto old_get_p = [&](AstBuilder& b, std::string_view p) {
+        return b.node(op("lite3.active.old_get"), NodeCategory::Expr)
+            .attr("path", Value::from_string_view(p))
+            .build();
+    };
+    auto new_get_p = [&](AstBuilder& b, std::string_view p) {
+        return b.node(op("lite3.active.new_get"), NodeCategory::Expr)
+            .attr("path", Value::from_string_view(p))
+            .build();
+    };
+    auto prop_p = [&](AstBuilder& b, std::string_view n) {
+        return b.node(op("lite3.active.prop"), NodeCategory::Expr)
+            .attr("name", Value::from_string_view(n))
+            .build();
+    };
+    auto old_prop_p = [&](AstBuilder& b, std::string_view n) {
+        return b.node(op("lite3.active.old_prop"), NodeCategory::Expr)
+            .attr("name", Value::from_string_view(n))
+            .build();
+    };
+    auto new_prop_p = [&](AstBuilder& b, std::string_view n) {
+        return b.node(op("lite3.active.new_prop"), NodeCategory::Expr)
+            .attr("name", Value::from_string_view(n))
+            .build();
+    };
+    auto set_k = [&](AstBuilder& b, std::string_view key, NodeId expr) {
+        return b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+            .attr("key", Value::from_string_view(key))
+            .child(expr)
+            .build();
+    };
+    auto make_field = [](std::string name,
+                         TypeId type,
+                         bool required = false,
+                         std::vector<std::string> enums = {},
+                         std::optional<int64_t> min_i = std::nullopt,
+                         std::optional<int64_t> max_i = std::nullopt) {
+        FieldSpec f;
+        f.name = std::move(name);
+        f.type = type;
+        f.required = required;
+        f.enum_values = std::move(enums);
+        f.min_i64 = min_i;
+        f.max_i64 = max_i;
+        return f;
+    };
+
+    // ------------------------------------------------------------------------
+    // 1. Define lithos.Branch@1 with constructor, properties, invariants,
+    //    transition guards, and methods.
+    // ------------------------------------------------------------------------
+    ActiveTypeDef v1_def;
+    v1_def.name = "lithos.Branch";
+    v1_def.version = "1";
+    v1_def.fields.push_back(make_field("name", kTypeString, true));
+    v1_def.fields.push_back(make_field("status", kTypeString, true, {"active", "frozen", "archived"}));
+    v1_def.fields.push_back(make_field("worm_until_us", kTypeInt64, true, {}, 0));
+    v1_def.fields.push_back(make_field("epoch", kTypeInt64, true, {}, 0));
+    v1_def.fields.push_back(make_field("head_oid", kTypeString, true));
+
+    // Property: is_locked := get("worm_until_us") > ctx_get("now_us")
+    {
+        AstBuilder b;
+        NodeId gt = b.node(op("core.cmp.gt"), NodeCategory::Expr)
+                        .child(get_p(b, "worm_until_us"))
+                        .child(ctx_get_p(b, "now_us"))
+                        .build();
+        b.add_root(gt);
+        v1_def.properties.emplace_back("is_locked", b.finish());
+    }
+
+    // Invariant: head_nonempty := get("head_oid") != ""
+    {
+        AstBuilder b;
+        NodeId neq = b.node(op("core.cmp.neq"), NodeCategory::Expr)
+                         .child(get_p(b, "head_oid"))
+                         .child(lit_str(b, ""))
+                         .build();
+        b.add_root(neq);
+        v1_def.invariants.emplace_back("head_nonempty", b.finish());
+    }
+
+    // Guard 1: worm_monotonic := (!old_prop("is_locked")) || (new_get("worm_until_us") >= old_get("worm_until_us"))
+    {
+        AstBuilder b;
+        NodeId not_locked = b.node(op("core.logic.not"), NodeCategory::Expr)
+                                .child(old_prop_p(b, "is_locked"))
+                                .build();
+        NodeId gte = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                         .child(new_get_p(b, "worm_until_us"))
+                         .child(old_get_p(b, "worm_until_us"))
+                         .build();
+        NodeId ok = b.node(op("core.logic.any_of"), NodeCategory::Expr)
+                        .child(not_locked)
+                        .child(gte)
+                        .build();
+        b.add_root(ok);
+        v1_def.transition_guards.emplace_back("worm_monotonic", b.finish());
+    }
+    // Guard 2: epoch_monotonic := new_get("epoch") >= old_get("epoch")
+    {
+        AstBuilder b;
+        NodeId gte = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                         .child(new_get_p(b, "epoch"))
+                         .child(old_get_p(b, "epoch"))
+                         .build();
+        b.add_root(gte);
+        v1_def.transition_guards.emplace_back("epoch_monotonic", b.finish());
+    }
+    // Guard 3: freeze_requires_lock := (new_get("status") != "frozen") || new_prop("is_locked")
+    {
+        AstBuilder b;
+        NodeId not_frozen = b.node(op("core.cmp.neq"), NodeCategory::Expr)
+                                .child(new_get_p(b, "status"))
+                                .child(lit_str(b, "frozen"))
+                                .build();
+        NodeId ok = b.node(op("core.logic.any_of"), NodeCategory::Expr)
+                        .child(not_frozen)
+                        .child(new_prop_p(b, "is_locked"))
+                        .build();
+        b.add_root(ok);
+        v1_def.transition_guards.emplace_back("freeze_requires_lock", b.finish());
+    }
+
+    // Constructor:
+    //   precondition: ctx_get("name") != "" && ctx_get("worm_until_us") >= 0
+    //   body: set name, status="active", worm_until_us, epoch=1, head_oid
+    {
+        ActiveMethodDef ctor;
+        {
+            AstBuilder b;
+            NodeId name_ok = b.node(op("core.cmp.neq"), NodeCategory::Expr)
+                                 .child(ctx_get_p(b, "name"))
+                                 .child(lit_str(b, ""))
+                                 .build();
+            NodeId worm_ok = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                                 .child(ctx_get_p(b, "worm_until_us"))
+                                 .child(lit_i64(b, 0))
+                                 .build();
+            NodeId both = b.node(op("core.logic.all_of"), NodeCategory::Expr)
+                              .child(name_ok)
+                              .child(worm_ok)
+                              .build();
+            b.add_root(both);
+            ctor.precondition = b.finish();
+        }
+        {
+            AstBuilder b;
+            NodeId s1 = set_k(b, "name", ctx_get_p(b, "name"));
+            NodeId s2 = set_k(b, "status", lit_str(b, "active"));
+            NodeId s3 = set_k(b, "worm_until_us", ctx_get_p(b, "worm_until_us"));
+            NodeId s4 = set_k(b, "epoch", lit_i64(b, 1));
+            NodeId s5 = set_k(b, "head_oid", ctx_get_p(b, "head_oid"));
+            NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                             .child(s1)
+                             .child(s2)
+                             .child(s3)
+                             .child(s4)
+                             .child(s5)
+                             .build();
+            b.add_root(seq);
+            ctor.body = b.finish();
+        }
+        v1_def.constructor = std::move(ctor);
+    }
+
+    // Method: advance_head (explicitly drops __type/__fp via copy_all_except to prove
+    // invoke_method re-stamps tags for tagged inputs and keeps untagged inputs untagged!)
+    {
+        ActiveMethodDef m;
+        m.name = "advance_head";
+        {
+            AstBuilder b;
+            NodeId active = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                                .child(get_p(b, "status"))
+                                .child(lit_str(b, "active"))
+                                .build();
+            NodeId head_ok = b.node(op("core.cmp.neq"), NodeCategory::Expr)
+                                 .child(ctx_get_p(b, "new_head"))
+                                 .child(lit_str(b, ""))
+                                 .build();
+            NodeId both = b.node(op("core.logic.all_of"), NodeCategory::Expr)
+                              .child(active)
+                              .child(head_ok)
+                              .build();
+            b.add_root(both);
+            m.precondition = b.finish();
+        }
+        {
+            AstBuilder b;
+            ValueListEntries excl;
+            excl.push_back(Value::from_string("__type"));
+            excl.push_back(Value::from_string("__fp"));
+            NodeId cp = b.node(op("lite3.lens.copy_all_except"), NodeCategory::Stmt)
+                            .attr("keys", Value::from_list(std::move(excl)))
+                            .build();
+            NodeId s_head = set_k(b, "head_oid", ctx_get_p(b, "new_head"));
+            NodeId inc_ep = b.node(op("core.arith.add"), NodeCategory::Expr)
+                                .child(get_p(b, "epoch"))
+                                .child(lit_i64(b, 1))
+                                .build();
+            NodeId s_ep = set_k(b, "epoch", inc_ep);
+            NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                             .child(cp)
+                             .child(s_head)
+                             .child(s_ep)
+                             .build();
+            b.add_root(seq);
+            m.body = b.finish();
+        }
+        v1_def.methods.push_back(std::move(m));
+    }
+
+    // Method: set_worm
+    {
+        ActiveMethodDef m;
+        m.name = "set_worm";
+        {
+            AstBuilder b;
+            NodeId nonneg = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                                .child(ctx_get_p(b, "new_worm"))
+                                .child(lit_i64(b, 0))
+                                .build();
+            b.add_root(nonneg);
+            m.precondition = b.finish();
+        }
+        {
+            AstBuilder b;
+            NodeId cp = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+            NodeId s_worm = set_k(b, "worm_until_us", ctx_get_p(b, "new_worm"));
+            NodeId s_ep = set_k(b, "epoch",
+                                b.node(op("core.arith.add"), NodeCategory::Expr)
+                                    .child(get_p(b, "epoch"))
+                                    .child(lit_i64(b, 1))
+                                    .build());
+            NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                             .child(cp)
+                             .child(s_worm)
+                             .child(s_ep)
+                             .build();
+            b.add_root(seq);
+            m.body = b.finish();
+        }
+        v1_def.methods.push_back(std::move(m));
+    }
+
+    // Method: archive (precondition: !prop("is_locked"))
+    {
+        ActiveMethodDef m;
+        m.name = "archive";
+        {
+            AstBuilder b;
+            NodeId not_locked = b.node(op("core.logic.not"), NodeCategory::Expr)
+                                    .child(prop_p(b, "is_locked"))
+                                    .build();
+            b.add_root(not_locked);
+            m.precondition = b.finish();
+        }
+        {
+            AstBuilder b;
+            NodeId cp = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+            NodeId s_st = set_k(b, "status", lit_str(b, "archived"));
+            NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                             .child(cp)
+                             .child(s_st)
+                             .build();
+            b.add_root(seq);
+            m.body = b.finish();
+        }
+        v1_def.methods.push_back(std::move(m));
+    }
+
+    // Method: corrupt_head (passes shape, violates head_nonempty invariant)
+    {
+        ActiveMethodDef m;
+        m.name = "corrupt_head";
+        AstBuilder b;
+        NodeId cp = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+        NodeId s_head = set_k(b, "head_oid", lit_str(b, ""));
+        NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                         .child(cp)
+                         .child(s_head)
+                         .build();
+        b.add_root(seq);
+        m.body = b.finish();
+        v1_def.methods.push_back(std::move(m));
+    }
+
+    // Method: drop_name (violates validate_shape MissingRequiredAttr)
+    {
+        ActiveMethodDef m;
+        m.name = "drop_name";
+        AstBuilder b;
+        ValueListEntries excl;
+        excl.push_back(Value::from_string("name"));
+        NodeId cp = b.node(op("lite3.lens.copy_all_except"), NodeCategory::Stmt)
+                        .attr("keys", Value::from_list(std::move(excl)))
+                        .build();
+        b.add_root(cp);
+        m.body = b.finish();
+        v1_def.methods.push_back(std::move(m));
+    }
+
+    // Method: regress_epoch (valid post-state, violates epoch_monotonic transition guard)
+    {
+        ActiveMethodDef m;
+        m.name = "regress_epoch";
+        AstBuilder b;
+        NodeId cp = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+        NodeId s_ep = set_k(b, "epoch",
+                            b.node(op("core.arith.sub"), NodeCategory::Expr)
+                                .child(get_p(b, "epoch"))
+                                .child(lit_i64(b, 1))
+                                .build());
+        NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                         .child(cp)
+                         .child(s_ep)
+                         .build();
+        b.add_root(seq);
+        m.body = b.finish();
+        v1_def.methods.push_back(std::move(m));
+    }
+
+    auto v1_res = ActiveType::compile(v1_def, nullptr, schema);
+    ASSERT_TRUE(v1_res.ok());
+    auto v1 = v1_res.value();
+
+    // ------------------------------------------------------------------------
+    // 2. Define lithos.Branch@2 with v1 -> v2 migration
+    // ------------------------------------------------------------------------
+    ActiveTypeDef v2_def;
+    v2_def.name = "lithos.Branch";
+    v2_def.version = "2";
+    v2_def.fields.push_back(make_field("name", kTypeString, true));
+    v2_def.fields.push_back(make_field("status", kTypeString, true, {"active", "frozen", "archived"}));
+    v2_def.fields.push_back(make_field("worm_until_us", kTypeInt64, true, {}, 0));
+    v2_def.fields.push_back(make_field("epoch", kTypeInt64, true, {}, 0));
+    v2_def.fields.push_back(make_field("tip_oid", kTypeString, true));
+    v2_def.fields.push_back(make_field("schema_rev", kTypeInt64, true, {}, 2));
+    v2_def.fields.push_back(make_field("region", kTypeString, false));
+    {
+        AstBuilder b;
+        NodeId neq = b.node(op("core.cmp.neq"), NodeCategory::Expr)
+                         .child(get_p(b, "tip_oid"))
+                         .child(lit_str(b, ""))
+                         .build();
+        b.add_root(neq);
+        v2_def.invariants.emplace_back("tip_nonempty", b.finish());
+    }
+    // Migration from "1": rename head_oid -> tip_oid, set schema_rev = 2, default region from ctx
+    {
+        AstBuilder b;
+        ValueListEntries excl;
+        excl.push_back(Value::from_string("head_oid"));
+        NodeId cp_exc = b.node(op("lite3.lens.copy_all_except"), NodeCategory::Stmt)
+                            .attr("keys", Value::from_list(std::move(excl)))
+                            .build();
+        NodeId cp_tip = b.node(op("lite3.lens.copy_field"), NodeCategory::Stmt)
+                            .attr("src", Value::from_string("head_oid"))
+                            .attr("dst", Value::from_string("tip_oid"))
+                            .build();
+        NodeId s_rev = set_k(b, "schema_rev", lit_i64(b, 2));
+        NodeId s_reg = b.node(op("lite3.lens.set_if_missing"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("region"))
+                           .child(ctx_get_p(b, "default_region"))
+                           .build();
+        NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                         .child(cp_exc)
+                         .child(cp_tip)
+                         .child(s_rev)
+                         .child(s_reg)
+                         .build();
+        b.add_root(seq);
+        v2_def.migrations.emplace_back("1", b.finish());
+    }
+    // Broken migration from "0.9": omits schema_rev -> fails post-migration validate
+    {
+        AstBuilder b;
+        NodeId cp = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+        b.add_root(cp);
+        v2_def.migrations.emplace_back("0.9", b.finish());
+    }
+
+    auto v2_res = ActiveType::compile(v2_def, nullptr, schema);
+    ASSERT_TRUE(v2_res.ok());
+    auto v2 = v2_res.value();
+
+    ActiveTypeRegistry reg;
+    ASSERT_TRUE(reg.register_type(v1));
+    ASSERT_TRUE(reg.register_type(v2));
+
+    EvalFrame frame;
+
+    // ------------------------------------------------------------------------
+    // 3. Test create_object
+    // ------------------------------------------------------------------------
+    lite3cpp::Buffer args(256);
+    args.init_object();
+    args.set_str(0, hk("name"), "main");
+    args.set_i64(0, hk("worm_until_us"), 5000);
+    args.set_str(0, hk("head_oid"), "oid-001");
+
+    // 3a. stamp_type_tags = true
+    lite3cpp::Buffer obj_tagged(512);
+    {
+        auto cr = v1->create_object(obj_tagged, frame, args.view(), true);
+        ASSERT_TRUE(cr.ok);
+        ASSERT_EQ(cr.error, ErrorCode::Ok);
+        ASSERT_EQ(*obj_tagged.try_get_str(0, hk("name")), "main");
+        ASSERT_EQ(*obj_tagged.try_get_str(0, hk("status")), "active");
+        ASSERT_EQ(*obj_tagged.try_get_i64(0, hk("worm_until_us")), 5000);
+        ASSERT_EQ(*obj_tagged.try_get_i64(0, hk("epoch")), 1);
+        ASSERT_EQ(*obj_tagged.try_get_str(0, hk("head_oid")), "oid-001");
+        ASSERT_EQ(*obj_tagged.try_get_str(0, hk("__type")), "lithos.Branch@1");
+        ASSERT_EQ(*obj_tagged.try_get_i64(0, hk("__fp")), static_cast<int64_t>(v1->type_fingerprint()));
+        ASSERT_EQ(reg.resolve_from_buffer(obj_tagged.view()), v1);
+    }
+
+    // 3b. stamp_type_tags = false
+    lite3cpp::Buffer obj_untagged(512);
+    {
+        auto cr = v1->create_object(obj_untagged, frame, args.view(), false);
+        ASSERT_TRUE(cr.ok);
+        ASSERT_EQ(*obj_untagged.try_get_str(0, hk("name")), "main");
+        ASSERT_EQ(obj_untagged.get_type_noexcept(0, hk("__type")), lite3cpp::Type::Invalid);
+        ASSERT_EQ(obj_untagged.get_type_noexcept(0, hk("__fp")), lite3cpp::Type::Invalid);
+    }
+
+    // 3c. Constructor precondition failure clears pre-populated out
+    {
+        lite3cpp::Buffer bad_args(256);
+        bad_args.init_object();
+        bad_args.set_str(0, hk("name"), "");
+        bad_args.set_i64(0, hk("worm_until_us"), 5000);
+        bad_args.set_str(0, hk("head_oid"), "oid-001");
+
+        lite3cpp::Buffer stale_out(256);
+        stale_out.init_object();
+        stale_out.set_str(0, hk("stale"), "should_be_cleared");
+        auto cr = v1->create_object(stale_out, frame, bad_args.view(), true);
+        ASSERT_FALSE(cr.ok);
+        ASSERT_EQ(cr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(cr.check_name, "$constructor");
+        ASSERT_EQ(stale_out.size(), 0u);
+    }
+
+    // 3d. Constructor post-state invariant failure (empty head_oid) clears out
+    {
+        lite3cpp::Buffer bad_head_args(256);
+        bad_head_args.init_object();
+        bad_head_args.set_str(0, hk("name"), "main");
+        bad_head_args.set_i64(0, hk("worm_until_us"), 5000);
+        bad_head_args.set_str(0, hk("head_oid"), "");
+
+        lite3cpp::Buffer stale_out(256);
+        stale_out.init_object();
+        stale_out.set_str(0, hk("stale"), "should_be_cleared");
+        auto cr = v1->create_object(stale_out, frame, bad_head_args.view(), true);
+        ASSERT_FALSE(cr.ok);
+        ASSERT_EQ(cr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(cr.check_name, "head_nonempty");
+        ASSERT_EQ(stale_out.size(), 0u);
+    }
+
+    // 3e. Constructor aliasing rejection preserves args buffer intact
+    {
+        auto cr = v1->create_object(args, frame, args.view(), true);
+        ASSERT_FALSE(cr.ok);
+        ASSERT_EQ(cr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(*args.try_get_str(0, hk("name")), "main");
+        ASSERT_EQ(*args.try_get_str(0, hk("head_oid")), "oid-001");
+    }
+
+    // 3f. Malformed non-empty args_ctx clears out with WireDecodeError
+    {
+        const std::array<uint8_t, 4> bad_bytes = {1, 2, 3, 4};
+        lite3cpp::Buffer out(128);
+        out.init_object();
+        out.set_i64(0, hk("x"), 1);
+        auto cr = v1->create_object(out, frame, lite3cpp::BufferView(bad_bytes.data(), bad_bytes.size()), true);
+        ASSERT_FALSE(cr.ok);
+        ASSERT_EQ(cr.error, ErrorCode::WireDecodeError);
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 3g. Type without constructor: empty-field type succeeds, required-field type fails closed
+    {
+        ActiveTypeDef empty_def;
+        empty_def.name = "demo.Empty";
+        empty_def.version = "1";
+        auto empty_type = ActiveType::compile(empty_def, nullptr, schema).value();
+        lite3cpp::Buffer out(128);
+        auto cr = empty_type->create_object(out, frame, {}, true);
+        ASSERT_TRUE(cr.ok);
+        ASSERT_EQ(*out.try_get_str(0, hk("__type")), "demo.Empty@1");
+        ASSERT_EQ(*out.try_get_i64(0, hk("__fp")), static_cast<int64_t>(empty_type->type_fingerprint()));
+
+        ActiveTypeDef req_def;
+        req_def.name = "demo.NeedsField";
+        req_def.version = "1";
+        req_def.fields.push_back(make_field("id", kTypeString, true));
+        auto req_type = ActiveType::compile(req_def, nullptr, schema).value();
+        auto cr2 = req_type->create_object(out, frame, {}, true);
+        ASSERT_FALSE(cr2.ok);
+        ASSERT_EQ(cr2.error, ErrorCode::MissingRequiredAttr);
+        ASSERT_EQ(cr2.check_name, "id");
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Test can_transition (old_get, new_get, old_prop, new_prop, ctx_get)
+    // ------------------------------------------------------------------------
+    lite3cpp::Buffer ctx_t1000(128), ctx_t9000(128);
+    ctx_t1000.init_object();
+    ctx_t1000.set_i64(0, hk("now_us"), 1000);
+    ctx_t9000.init_object();
+    ctx_t9000.set_i64(0, hk("now_us"), 9000);
+
+    {
+        lite3cpp::Buffer next_ok(512);
+        next_ok.init_object();
+        next_ok.set_str(0, hk("name"), "main");
+        next_ok.set_str(0, hk("status"), "frozen");
+        next_ok.set_i64(0, hk("worm_until_us"), 6000);
+        next_ok.set_i64(0, hk("epoch"), 2);
+        next_ok.set_str(0, hk("head_oid"), "oid-002");
+
+        // Locked at t=1000, WORM extended 5000->6000, epoch 1->2, frozen while new is_locked==true -> ok
+        ASSERT_TRUE(v1->can_transition(obj_tagged.view(), next_ok.view(), frame, ctx_t1000.view()).ok);
+
+        // At t=9000, new_prop("is_locked") is false (6000 <= 9000), so status=="frozen" violates freeze_requires_lock
+        auto gr_freeze = v1->can_transition(obj_tagged.view(), next_ok.view(), frame, ctx_t9000.view());
+        ASSERT_FALSE(gr_freeze.ok);
+        ASSERT_EQ(gr_freeze.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(gr_freeze.check_name, "freeze_requires_lock");
+
+        // Shortening WORM 5000->4000 while locked (t=1000) violates worm_monotonic
+        next_ok.set_str(0, hk("status"), "active");
+        next_ok.set_i64(0, hk("worm_until_us"), 4000);
+        auto gr_worm = v1->can_transition(obj_tagged.view(), next_ok.view(), frame, ctx_t1000.view());
+        ASSERT_FALSE(gr_worm.ok);
+        ASSERT_EQ(gr_worm.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(gr_worm.check_name, "worm_monotonic");
+
+        // Shortening WORM 5000->4000 when unlocked (t=9000) succeeds
+        ASSERT_TRUE(v1->can_transition(obj_tagged.view(), next_ok.view(), frame, ctx_t9000.view()).ok);
+
+        // Regressing epoch 1->0 violates epoch_monotonic
+        next_ok.set_i64(0, hk("worm_until_us"), 5000);
+        next_ok.set_i64(0, hk("epoch"), 0);
+        auto gr_ep = v1->can_transition(obj_tagged.view(), next_ok.view(), frame, ctx_t1000.view());
+        ASSERT_FALSE(gr_ep.ok);
+        ASSERT_EQ(gr_ep.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(gr_ep.check_name, "epoch_monotonic");
+
+        // Malformed views / ctx fail closed with WireDecodeError
+        const std::array<uint8_t, 4> tiny = {1, 2, 3, 4};
+        lite3cpp::BufferView bad(tiny.data(), tiny.size());
+        ASSERT_EQ(v1->can_transition(bad, next_ok.view(), frame).error, ErrorCode::WireDecodeError);
+        ASSERT_EQ(v1->can_transition(obj_tagged.view(), bad, frame).error, ErrorCode::WireDecodeError);
+        ASSERT_EQ(v1->can_transition(obj_tagged.view(), next_ok.view(), frame, bad).error, ErrorCode::WireDecodeError);
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Test invoke_method
+    // ------------------------------------------------------------------------
+    lite3cpp::Buffer adv_ctx(128);
+    adv_ctx.init_object();
+    adv_ctx.set_str(0, hk("new_head"), "oid-002");
+    adv_ctx.set_i64(0, hk("now_us"), 1000);
+
+    // 5a. Success on tagged buffer preserves/re-stamps __type and __fp
+    lite3cpp::Buffer next_tagged(512);
+    {
+        auto ir = v1->invoke_method(obj_tagged.view(), "advance_head", next_tagged, frame, adv_ctx.view());
+        ASSERT_TRUE(ir.ok);
+        ASSERT_EQ(*next_tagged.try_get_str(0, hk("head_oid")), "oid-002");
+        ASSERT_EQ(*next_tagged.try_get_i64(0, hk("epoch")), 2);
+        ASSERT_EQ(*next_tagged.try_get_str(0, hk("__type")), "lithos.Branch@1");
+        ASSERT_EQ(*next_tagged.try_get_i64(0, hk("__fp")), static_cast<int64_t>(v1->type_fingerprint()));
+    }
+
+    // 5b. Success on untagged buffer does NOT inject __type or __fp
+    lite3cpp::Buffer next_untagged(512);
+    {
+        auto ir = v1->invoke_method(obj_untagged.view(), "advance_head", next_untagged, frame, adv_ctx.view());
+        ASSERT_TRUE(ir.ok);
+        ASSERT_EQ(*next_untagged.try_get_str(0, hk("head_oid")), "oid-002");
+        ASSERT_EQ(*next_untagged.try_get_i64(0, hk("epoch")), 2);
+        ASSERT_EQ(next_untagged.get_type_noexcept(0, hk("__type")), lite3cpp::Type::Invalid);
+        ASSERT_EQ(next_untagged.get_type_noexcept(0, hk("__fp")), lite3cpp::Type::Invalid);
+    }
+
+    // 5c. Unknown method -> UnknownOp, clears out
+    {
+        lite3cpp::Buffer out(256);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto ir = v1->invoke_method(obj_tagged.view(), "does_not_exist", out, frame, adv_ctx.view());
+        ASSERT_FALSE(ir.ok);
+        ASSERT_EQ(ir.error, ErrorCode::UnknownOp);
+        ASSERT_EQ(ir.check_name, "does_not_exist");
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 5d. Precondition failure (archive while locked) -> DomainValidationFailed, clears out
+    {
+        lite3cpp::Buffer out(256);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto ir = v1->invoke_method(obj_tagged.view(), "archive", out, frame, ctx_t1000.view());
+        ASSERT_FALSE(ir.ok);
+        ASSERT_EQ(ir.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(ir.check_name, "archive");
+        ASSERT_EQ(out.size(), 0u);
+
+        // Same method succeeds when unlocked (t=9000)
+        auto ir2 = v1->invoke_method(obj_tagged.view(), "archive", out, frame, ctx_t9000.view());
+        ASSERT_TRUE(ir2.ok);
+        ASSERT_EQ(*out.try_get_str(0, hk("status")), "archived");
+    }
+
+    // 5e. Post-state shape failure (drop_name) -> MissingRequiredAttr, clears out
+    {
+        lite3cpp::Buffer out(256);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto ir = v1->invoke_method(obj_tagged.view(), "drop_name", out, frame, ctx_t1000.view());
+        ASSERT_FALSE(ir.ok);
+        ASSERT_EQ(ir.error, ErrorCode::MissingRequiredAttr);
+        ASSERT_EQ(ir.check_name, "name");
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 5f. Post-state invariant failure (corrupt_head) -> DomainValidationFailed, clears out
+    {
+        lite3cpp::Buffer out(256);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto ir = v1->invoke_method(obj_tagged.view(), "corrupt_head", out, frame, ctx_t1000.view());
+        ASSERT_FALSE(ir.ok);
+        ASSERT_EQ(ir.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(ir.check_name, "head_nonempty");
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 5g. Transition guard failure via method (set_worm shortening while locked, and regress_epoch) -> clears out
+    {
+        lite3cpp::Buffer worm_ctx(128);
+        worm_ctx.init_object();
+        worm_ctx.set_i64(0, hk("new_worm"), 3000);
+        worm_ctx.set_i64(0, hk("now_us"), 1000);
+        lite3cpp::Buffer out(256);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+
+        auto ir = v1->invoke_method(obj_tagged.view(), "set_worm", out, frame, worm_ctx.view());
+        ASSERT_FALSE(ir.ok);
+        ASSERT_EQ(ir.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(ir.check_name, "worm_monotonic");
+        ASSERT_EQ(out.size(), 0u);
+
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto ir2 = v1->invoke_method(obj_tagged.view(), "regress_epoch", out, frame, ctx_t1000.view());
+        ASSERT_FALSE(ir2.ok);
+        ASSERT_EQ(ir2.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(ir2.check_name, "epoch_monotonic");
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 5h. Aliasing rejection (old_view or ctx overlapping out) preserves input buffer intact!
+    {
+        auto ir_alias_old = v1->invoke_method(obj_tagged.view(), "advance_head", obj_tagged, frame, adv_ctx.view());
+        ASSERT_FALSE(ir_alias_old.ok);
+        ASSERT_EQ(ir_alias_old.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(ir_alias_old.check_name, "advance_head");
+        // obj_tagged must remain intact
+        ASSERT_EQ(*obj_tagged.try_get_str(0, hk("head_oid")), "oid-001");
+        ASSERT_EQ(*obj_tagged.try_get_i64(0, hk("epoch")), 1);
+
+        auto ir_alias_ctx = v1->invoke_method(obj_tagged.view(), "advance_head", adv_ctx, frame, adv_ctx.view());
+        ASSERT_FALSE(ir_alias_ctx.ok);
+        ASSERT_EQ(ir_alias_ctx.error, ErrorCode::DomainValidationFailed);
+        // adv_ctx must remain intact
+        ASSERT_EQ(*adv_ctx.try_get_str(0, hk("new_head")), "oid-002");
+    }
+
+    // 5i. Non-bool precondition / guard and VM error in body fail closed
+    {
+        ActiveTypeDef err_def;
+        err_def.name = "demo.Errors";
+        err_def.version = "1";
+        {
+            AstBuilder b;
+            b.add_root(lit_i64(b, 7));
+            err_def.transition_guards.emplace_back("nonbool_guard", b.finish());
+        }
+        {
+            ActiveMethodDef m;
+            m.name = "bad_pre";
+            AstBuilder pb;
+            pb.add_root(lit_str(pb, "not_bool"));
+            m.precondition = pb.finish();
+            AstBuilder bb;
+            bb.add_root(bb.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build());
+            m.body = bb.finish();
+            err_def.methods.push_back(std::move(m));
+        }
+        {
+            ActiveMethodDef m;
+            m.name = "div_zero";
+            AstBuilder bb;
+            NodeId dz = bb.node(op("core.arith.div"), NodeCategory::Expr)
+                            .child(get_p(bb, "a"))
+                            .child(get_p(bb, "denom"))
+                            .build();
+            bb.add_root(set_k(bb, "x", dz));
+            m.body = bb.finish();
+            err_def.methods.push_back(std::move(m));
+        }
+        auto err_type = ActiveType::compile(err_def, nullptr, schema).value();
+        lite3cpp::Buffer in(128), out(128);
+        in.init_object();
+        in.set_i64(0, hk("a"), 10);
+        in.set_i64(0, hk("denom"), 0);
+
+        auto gr_nb = err_type->can_transition(in.view(), in.view(), frame);
+        ASSERT_FALSE(gr_nb.ok);
+        ASSERT_EQ(gr_nb.error, ErrorCode::TypeMismatch);
+        ASSERT_EQ(gr_nb.check_name, "nonbool_guard");
+
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto ir_pre = err_type->invoke_method(in.view(), "bad_pre", out, frame);
+        ASSERT_FALSE(ir_pre.ok);
+        ASSERT_EQ(ir_pre.error, ErrorCode::TypeMismatch);
+        ASSERT_EQ(ir_pre.check_name, "bad_pre");
+        ASSERT_EQ(out.size(), 0u);
+
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto ir_dz = err_type->invoke_method(in.view(), "div_zero", out, frame);
+        ASSERT_FALSE(ir_dz.ok);
+        ASSERT_EQ(ir_dz.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(ir_dz.check_name, "div_zero");
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Test v1 -> v2 migrate
+    // ------------------------------------------------------------------------
+    lite3cpp::Buffer mig_ctx(128);
+    mig_ctx.init_object();
+    mig_ctx.set_str(0, hk("default_region"), "us-east-1");
+
+    // 6a. Tagged v1 -> v2 updates __type and __fp to v2
+    {
+        lite3cpp::Buffer out_v2(512);
+        auto mr = v2->migrate(next_tagged.view(), "1", out_v2, frame, mig_ctx.view());
+        ASSERT_TRUE(mr.ok);
+        ASSERT_EQ(*out_v2.try_get_str(0, hk("name")), "main");
+        ASSERT_EQ(*out_v2.try_get_str(0, hk("tip_oid")), "oid-002");
+        ASSERT_EQ(out_v2.get_type_noexcept(0, hk("head_oid")), lite3cpp::Type::Invalid);
+        ASSERT_EQ(*out_v2.try_get_i64(0, hk("schema_rev")), 2);
+        ASSERT_EQ(*out_v2.try_get_str(0, hk("region")), "us-east-1");
+        ASSERT_EQ(*out_v2.try_get_str(0, hk("__type")), "lithos.Branch@2");
+        ASSERT_EQ(*out_v2.try_get_i64(0, hk("__fp")), static_cast<int64_t>(v2->type_fingerprint()));
+        ASSERT_EQ(reg.resolve_from_buffer(out_v2.view()), v2);
+    }
+
+    // 6b. Untagged v1 -> v2 stays untagged
+    {
+        lite3cpp::Buffer out_v2(512);
+        auto mr = v2->migrate(next_untagged.view(), "1", out_v2, frame, mig_ctx.view());
+        ASSERT_TRUE(mr.ok);
+        ASSERT_EQ(*out_v2.try_get_str(0, hk("tip_oid")), "oid-002");
+        ASSERT_EQ(*out_v2.try_get_i64(0, hk("schema_rev")), 2);
+        ASSERT_EQ(out_v2.get_type_noexcept(0, hk("__type")), lite3cpp::Type::Invalid);
+        ASSERT_EQ(out_v2.get_type_noexcept(0, hk("__fp")), lite3cpp::Type::Invalid);
+    }
+
+    // 6c. Missing from_version -> UnknownOp, clears out
+    {
+        lite3cpp::Buffer out(256);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto mr = v2->migrate(next_tagged.view(), "99", out, frame, mig_ctx.view());
+        ASSERT_FALSE(mr.ok);
+        ASSERT_EQ(mr.error, ErrorCode::UnknownOp);
+        ASSERT_EQ(mr.check_name, "99");
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 6d. Post-migration validation failure (0.9 omits schema_rev & tip_oid) -> clears out
+    {
+        lite3cpp::Buffer out(256);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto mr = v2->migrate(next_tagged.view(), "0.9", out, frame, mig_ctx.view());
+        ASSERT_FALSE(mr.ok);
+        ASSERT_EQ(mr.error, ErrorCode::MissingRequiredAttr);
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 6e. Migration aliasing rejection preserves input buffer intact
+    {
+        auto mr_alias = v2->migrate(next_tagged.view(), "1", next_tagged, frame, mig_ctx.view());
+        ASSERT_FALSE(mr_alias.ok);
+        ASSERT_EQ(mr_alias.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(*next_tagged.try_get_str(0, hk("head_oid")), "oid-002");
+        ASSERT_EQ(*next_tagged.try_get_str(0, hk("__type")), "lithos.Branch@1");
+
+        auto mr_alias_ctx = v2->migrate(next_tagged.view(), "1", mig_ctx, frame, mig_ctx.view());
+        ASSERT_FALSE(mr_alias_ctx.ok);
+        ASSERT_EQ(mr_alias_ctx.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(*mig_ctx.try_get_str(0, hk("default_region")), "us-east-1");
+    }
+
+    // 6f. Partial type tag (only __type or only __fp) -> invoke_method & migrate stamp BOTH tags
+    {
+        lite3cpp::Buffer only_type(512);
+        ASSERT_TRUE(v1->create_object(only_type, frame, args.view(), false).ok);
+        only_type.set_str(0, hk("__type"), "lithos.Branch@1");
+
+        lite3cpp::Buffer out_m(512);
+        ASSERT_TRUE(v1->invoke_method(only_type.view(), "advance_head", out_m, frame, adv_ctx.view()).ok);
+        ASSERT_EQ(*out_m.try_get_str(0, hk("__type")), "lithos.Branch@1");
+        ASSERT_EQ(*out_m.try_get_i64(0, hk("__fp")), static_cast<int64_t>(v1->type_fingerprint()));
+
+        lite3cpp::Buffer only_fp(512);
+        ASSERT_TRUE(v1->create_object(only_fp, frame, args.view(), false).ok);
+        only_fp.set_i64(0, hk("__fp"), static_cast<int64_t>(v1->type_fingerprint()));
+
+        lite3cpp::Buffer out_v2(512);
+        ASSERT_TRUE(v2->migrate(only_fp.view(), "1", out_v2, frame, mig_ctx.view()).ok);
+        ASSERT_EQ(*out_v2.try_get_str(0, hk("__type")), "lithos.Branch@2");
+        ASSERT_EQ(*out_v2.try_get_i64(0, hk("__fp")), static_cast<int64_t>(v2->type_fingerprint()));
+    }
+
+    // 6g. Post-migration invariant failure (tip_oid == "") and malformed views clear out
+    {
+        lite3cpp::Buffer bad_v1(256);
+        bad_v1.init_object();
+        bad_v1.set_str(0, hk("name"), "main");
+        bad_v1.set_str(0, hk("status"), "active");
+        bad_v1.set_i64(0, hk("worm_until_us"), 0);
+        bad_v1.set_i64(0, hk("epoch"), 1);
+        bad_v1.set_str(0, hk("head_oid"), "");
+
+        lite3cpp::Buffer out(256);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto mr = v2->migrate(bad_v1.view(), "1", out, frame, mig_ctx.view());
+        ASSERT_FALSE(mr.ok);
+        ASSERT_EQ(mr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(mr.check_name, "tip_nonempty");
+        ASSERT_EQ(out.size(), 0u);
+
+        const std::array<uint8_t, 4> tiny = {1, 2, 3, 4};
+        lite3cpp::BufferView bad(tiny.data(), tiny.size());
+
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        ASSERT_EQ(v1->invoke_method(bad, "advance_head", out, frame).error, ErrorCode::WireDecodeError);
+        ASSERT_EQ(out.size(), 0u);
+
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        ASSERT_EQ(v1->invoke_method(obj_tagged.view(), "advance_head", out, frame, bad).error,
+                  ErrorCode::WireDecodeError);
+        ASSERT_EQ(out.size(), 0u);
+
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        ASSERT_EQ(v2->migrate(bad, "1", out, frame).error, ErrorCode::WireDecodeError);
+        ASSERT_EQ(out.size(), 0u);
+
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        ASSERT_EQ(v2->migrate(next_tagged.view(), "1", out, frame, bad).error, ErrorCode::WireDecodeError);
+        ASSERT_EQ(out.size(), 0u);
+    }
+
+    // 6h. Non-bool constructor precondition fails closed with TypeMismatch and clears out
+    {
+        ActiveTypeDef bad_ctor_def;
+        bad_ctor_def.name = "demo.BadCtor";
+        bad_ctor_def.version = "1";
+        ActiveMethodDef ctor;
+        ctor.name = "init";
+        {
+            AstBuilder b;
+            b.add_root(lit_i64(b, 123));
+            ctor.precondition = b.finish();
+        }
+        {
+            AstBuilder b;
+            b.add_root(set_k(b, "x", lit_i64(b, 1)));
+            ctor.body = b.finish();
+        }
+        bad_ctor_def.constructor = std::move(ctor);
+        auto bad_ctor = ActiveType::compile(bad_ctor_def, nullptr, schema).value();
+
+        lite3cpp::Buffer out(128);
+        out.init_object();
+        out.set_i64(0, hk("stale"), 1);
+        auto cr = bad_ctor->create_object(out, frame, {}, true);
+        ASSERT_FALSE(cr.ok);
+        ASSERT_EQ(cr.error, ErrorCode::TypeMismatch);
+        ASSERT_EQ(cr.check_name, "init");
+        ASSERT_EQ(out.size(), 0u);
     }
 }

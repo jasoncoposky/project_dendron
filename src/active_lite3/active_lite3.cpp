@@ -52,6 +52,47 @@ inline bool is_valid_object_view(BufferView view) noexcept {
     return lite3cpp::NodeView(root_packed).type() == Type::Object;
 }
 
+inline bool view_overlaps_buffer(BufferView view, const lite3cpp::Buffer& buf) noexcept {
+    if (view.empty() || view.data() == nullptr || buf.is_view()) {
+        return false;
+    }
+    const uint8_t* bptr = buf.data();
+    const size_t blen = std::max(buf.size(), buf.capacity());
+    if (bptr == nullptr || blen == 0) {
+        return false;
+    }
+    const std::uintptr_t v_lo = reinterpret_cast<std::uintptr_t>(view.data());
+    const std::uintptr_t b_lo = reinterpret_cast<std::uintptr_t>(bptr);
+    if (v_lo < b_lo) {
+        return (b_lo - v_lo) < view.size();
+    }
+    return (v_lo - b_lo) < blen;
+}
+
+inline BufferView empty_object_view() noexcept {
+    static const lite3cpp::Buffer kEmptyObj = []() {
+        lite3cpp::Buffer b(lite3cpp::config::node_size * 2);
+        b.init_object();
+        return b;
+    }();
+    return kEmptyObj.view();
+}
+
+inline constexpr HashedKey kHkType("__type");
+inline constexpr HashedKey kHkFp("__fp");
+
+inline bool has_type_tags(BufferView view) noexcept {
+    return view.get_type_noexcept(0, kHkType) != Type::Invalid ||
+           view.get_type_noexcept(0, kHkFp) != Type::Invalid;
+}
+
+inline void stamp_tags(lite3cpp::Buffer& out,
+                       std::string_view qualified_name,
+                       uint64_t type_fingerprint) {
+    out.set_str(0, kHkType, qualified_name);
+    out.set_i64(0, kHkFp, static_cast<int64_t>(type_fingerprint));
+}
+
 struct ResolvedPath {
     size_t parent_ofs = 0;
     std::string_view leaf_key;
@@ -1986,6 +2027,467 @@ ExecResult ActiveType::eval_property(lite3cpp::BufferView view,
         return BytecodeVM::run(*prop.program, frame, host, limits_);
     } catch (...) {
         return err;
+    }
+}
+
+ActiveValidationResult ActiveType::create_object(lite3cpp::Buffer& out,
+                                                 EvalFrame& frame,
+                                                 lite3cpp::BufferView args_ctx,
+                                                 bool stamp_type_tags) const noexcept {
+    const bool aliased = view_overlaps_buffer(args_ctx, out);
+    try {
+        if (aliased) {
+            return ActiveValidationResult{
+                false,
+                ErrorCode::DomainValidationFailed,
+                compiled_constructor_ ? compiled_constructor_->name : std::string("$constructor"),
+                "Input args_ctx view aliases output buffer",
+            };
+        }
+
+        if (!args_ctx.empty() && !is_valid_object_view(args_ctx)) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Constructor args_ctx is not a valid Lite3 Object",
+            };
+        }
+
+        const BufferView empty_in = empty_object_view();
+
+        if (compiled_constructor_.has_value()) {
+            const CompiledMethod& ctor = *compiled_constructor_;
+            if (ctor.precondition) {
+                frame.reset();
+                LensContext pre_lctx{empty_in, nullptr, args_ctx};
+                ActiveContext pre_actx{empty_in, empty_in};
+                HostContext host;
+                host.set(kLensContextHostSlot, &pre_lctx);
+                host.set(kActiveContextHostSlot, &pre_actx);
+
+                const ExecResult pr = BytecodeVM::run(*ctor.precondition, frame, host, limits_);
+                if (!pr.ok()) {
+                    out.clear();
+                    return ActiveValidationResult{
+                        false,
+                        pr.error,
+                        ctor.name,
+                        "Constructor precondition evaluation failed",
+                    };
+                }
+                if (pr.value.tag() != ValueTag::Bool) {
+                    out.clear();
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::TypeMismatch,
+                        ctor.name,
+                        "Constructor precondition did not return a bool",
+                    };
+                }
+                if (!pr.value.as_bool()) {
+                    out.clear();
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::DomainValidationFailed,
+                        ctor.name,
+                        "Constructor precondition failed",
+                    };
+                }
+            }
+            if (!ctor.body) {
+                out.clear();
+                return ActiveValidationResult{
+                    false,
+                    ErrorCode::MissingHandler,
+                    ctor.name,
+                    "Constructor body program is missing",
+                };
+            }
+        }
+
+        out.clear();
+        out.init_object();
+
+        if (compiled_constructor_.has_value()) {
+            const CompiledMethod& ctor = *compiled_constructor_;
+            frame.reset();
+            LensContext body_lctx{empty_in, &out, args_ctx};
+            ActiveContext body_actx{empty_in, empty_in};
+            HostContext host;
+            host.set(kLensContextHostSlot, &body_lctx);
+            host.set(kActiveContextHostSlot, &body_actx);
+
+            const ExecResult br = BytecodeVM::run(*ctor.body, frame, host, limits_);
+            if (!br.ok()) {
+                out.clear();
+                return ActiveValidationResult{
+                    false,
+                    br.error,
+                    ctor.name,
+                    "Constructor body execution failed",
+                };
+            }
+        }
+
+        if (stamp_type_tags) {
+            stamp_tags(out, qualified_name_, type_fingerprint_);
+        }
+
+        ActiveValidationResult vr = validate(out.view(), frame, args_ctx);
+        if (!vr.ok) {
+            out.clear();
+            return vr;
+        }
+
+        return ActiveValidationResult{true, ErrorCode::Ok, {}, {}};
+    } catch (...) {
+        if (!aliased) {
+            out.clear();
+        }
+        return ActiveValidationResult{
+            false,
+            ErrorCode::WireDecodeError,
+            {},
+            "Exception during ActiveType::create_object",
+        };
+    }
+}
+
+ActiveValidationResult ActiveType::can_transition(lite3cpp::BufferView old_view,
+                                                  lite3cpp::BufferView new_view,
+                                                  EvalFrame& frame,
+                                                  lite3cpp::BufferView ctx) const noexcept {
+    try {
+        if (!is_valid_object_view(old_view)) {
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Old Lite3 buffer is not a valid Object",
+            };
+        }
+        if (!is_valid_object_view(new_view)) {
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "New Lite3 buffer is not a valid Object",
+            };
+        }
+        if (!ctx.empty() && !is_valid_object_view(ctx)) {
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Context Lite3 buffer is not a valid Object",
+            };
+        }
+
+        if (compiled_guards_.empty()) {
+            return ActiveValidationResult{true, ErrorCode::Ok, {}, {}};
+        }
+
+        LensContext lctx{new_view, nullptr, ctx};
+        ActiveContext actx{old_view, new_view};
+        HostContext host;
+        host.set(kLensContextHostSlot, &lctx);
+        host.set(kActiveContextHostSlot, &actx);
+
+        for (const CompiledNamedProgram& guard : compiled_guards_) {
+            if (!guard.program) {
+                return ActiveValidationResult{
+                    false,
+                    ErrorCode::MissingHandler,
+                    guard.name,
+                    "Transition guard program is missing",
+                };
+            }
+            frame.reset();
+            const ExecResult r = BytecodeVM::run(*guard.program, frame, host, limits_);
+            if (!r.ok()) {
+                return ActiveValidationResult{
+                    false,
+                    r.error,
+                    guard.name,
+                    "Transition guard evaluation failed",
+                };
+            }
+            if (r.value.tag() != ValueTag::Bool) {
+                return ActiveValidationResult{
+                    false,
+                    ErrorCode::TypeMismatch,
+                    guard.name,
+                    "Transition guard did not return a bool",
+                };
+            }
+            if (!r.value.as_bool()) {
+                return ActiveValidationResult{
+                    false,
+                    ErrorCode::DomainValidationFailed,
+                    guard.name,
+                    "Transition guard violated",
+                };
+            }
+        }
+
+        return ActiveValidationResult{true, ErrorCode::Ok, {}, {}};
+    } catch (...) {
+        return ActiveValidationResult{
+            false,
+            ErrorCode::WireDecodeError,
+            {},
+            "Exception during ActiveType::can_transition",
+        };
+    }
+}
+
+ActiveValidationResult ActiveType::invoke_method(lite3cpp::BufferView old_view,
+                                                 std::string_view method_name,
+                                                 lite3cpp::Buffer& out,
+                                                 EvalFrame& frame,
+                                                 lite3cpp::BufferView ctx) const noexcept {
+    const bool aliased = view_overlaps_buffer(old_view, out) || view_overlaps_buffer(ctx, out);
+    try {
+        if (aliased) {
+            return ActiveValidationResult{
+                false,
+                ErrorCode::DomainValidationFailed,
+                std::string(method_name),
+                "Input view aliases output buffer",
+            };
+        }
+
+        if (!is_valid_object_view(old_view)) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Input Lite3 buffer is not a valid Object",
+            };
+        }
+        if (!ctx.empty() && !is_valid_object_view(ctx)) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Context Lite3 buffer is not a valid Object",
+            };
+        }
+
+        const auto it = method_index_.find(method_name);
+        if (it == method_index_.end()) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::UnknownOp,
+                std::string(method_name),
+                "Unknown ActiveType method",
+            };
+        }
+
+        const CompiledMethod& method = compiled_methods_[it->second];
+        if (method.precondition) {
+            frame.reset();
+            LensContext pre_lctx{old_view, nullptr, ctx};
+            ActiveContext pre_actx{old_view, old_view};
+            HostContext host;
+            host.set(kLensContextHostSlot, &pre_lctx);
+            host.set(kActiveContextHostSlot, &pre_actx);
+
+            const ExecResult pr = BytecodeVM::run(*method.precondition, frame, host, limits_);
+            if (!pr.ok()) {
+                out.clear();
+                return ActiveValidationResult{
+                    false,
+                    pr.error,
+                    method.name,
+                    "Method precondition evaluation failed",
+                };
+            }
+            if (pr.value.tag() != ValueTag::Bool) {
+                out.clear();
+                return ActiveValidationResult{
+                    false,
+                    ErrorCode::TypeMismatch,
+                    method.name,
+                    "Method precondition did not return a bool",
+                };
+            }
+            if (!pr.value.as_bool()) {
+                out.clear();
+                return ActiveValidationResult{
+                    false,
+                    ErrorCode::DomainValidationFailed,
+                    method.name,
+                    "Method precondition failed",
+                };
+            }
+        }
+
+        if (!method.body) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::MissingHandler,
+                method.name,
+                "Method body program is missing",
+            };
+        }
+
+        out.clear();
+        out.init_object();
+
+        frame.reset();
+        LensContext body_lctx{old_view, &out, ctx};
+        ActiveContext body_actx{old_view, old_view};
+        HostContext host;
+        host.set(kLensContextHostSlot, &body_lctx);
+        host.set(kActiveContextHostSlot, &body_actx);
+
+        const ExecResult br = BytecodeVM::run(*method.body, frame, host, limits_);
+        if (!br.ok()) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                br.error,
+                method.name,
+                "Method body execution failed",
+            };
+        }
+
+        if (has_type_tags(old_view)) {
+            stamp_tags(out, qualified_name_, type_fingerprint_);
+        }
+
+        ActiveValidationResult vr = validate(out.view(), frame, ctx);
+        if (!vr.ok) {
+            out.clear();
+            return vr;
+        }
+
+        ActiveValidationResult gr = can_transition(old_view, out.view(), frame, ctx);
+        if (!gr.ok) {
+            out.clear();
+            return gr;
+        }
+
+        return ActiveValidationResult{true, ErrorCode::Ok, {}, {}};
+    } catch (...) {
+        if (!aliased) {
+            out.clear();
+        }
+        return ActiveValidationResult{
+            false,
+            ErrorCode::WireDecodeError,
+            {},
+            "Exception during ActiveType::invoke_method",
+        };
+    }
+}
+
+ActiveValidationResult ActiveType::migrate(lite3cpp::BufferView old_view,
+                                           std::string_view from_version,
+                                           lite3cpp::Buffer& out,
+                                           EvalFrame& frame,
+                                           lite3cpp::BufferView ctx) const noexcept {
+    const bool aliased = view_overlaps_buffer(old_view, out) || view_overlaps_buffer(ctx, out);
+    try {
+        if (aliased) {
+            return ActiveValidationResult{
+                false,
+                ErrorCode::DomainValidationFailed,
+                std::string(from_version),
+                "Input view aliases output buffer",
+            };
+        }
+
+        if (!is_valid_object_view(old_view)) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Input Lite3 buffer is not a valid Object",
+            };
+        }
+        if (!ctx.empty() && !is_valid_object_view(ctx)) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Context Lite3 buffer is not a valid Object",
+            };
+        }
+
+        const auto it = migration_index_.find(from_version);
+        if (it == migration_index_.end()) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::UnknownOp,
+                std::string(from_version),
+                "No migration defined for source version",
+            };
+        }
+
+        const CompiledNamedProgram& mig = compiled_migrations_[it->second];
+        if (!mig.program) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                ErrorCode::MissingHandler,
+                mig.name,
+                "Migration program is missing",
+            };
+        }
+
+        out.clear();
+        out.init_object();
+
+        frame.reset();
+        LensContext lctx{old_view, &out, ctx};
+        ActiveContext actx{old_view, old_view};
+        HostContext host;
+        host.set(kLensContextHostSlot, &lctx);
+        host.set(kActiveContextHostSlot, &actx);
+
+        const ExecResult mr = BytecodeVM::run(*mig.program, frame, host, limits_);
+        if (!mr.ok()) {
+            out.clear();
+            return ActiveValidationResult{
+                false,
+                mr.error,
+                mig.name,
+                "Migration execution failed",
+            };
+        }
+
+        if (has_type_tags(old_view)) {
+            stamp_tags(out, qualified_name_, type_fingerprint_);
+        }
+
+        ActiveValidationResult vr = validate(out.view(), frame, ctx);
+        if (!vr.ok) {
+            out.clear();
+            return vr;
+        }
+
+        return ActiveValidationResult{true, ErrorCode::Ok, {}, {}};
+    } catch (...) {
+        if (!aliased) {
+            out.clear();
+        }
+        return ActiveValidationResult{
+            false,
+            ErrorCode::WireDecodeError,
+            {},
+            "Exception during ActiveType::migrate",
+        };
     }
 }
 
