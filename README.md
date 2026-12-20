@@ -40,6 +40,7 @@ ctest --test-dir build_rel --output-on-failure
 ## Documentation
 
 - **Active-Data Substrate Vision & Roadmap**: [docs/research/2026-12-18-active-data-substrate-vision.md](docs/research/2026-12-18-active-data-substrate-vision.md)
+- **Direction #2 Design Spec (Zero-Copy Active Objects)**: [docs/superpowers/specs/2026-12-20-active-objects-design.md](docs/superpowers/specs/2026-12-20-active-objects-design.md)
 - **Design Specification**: [docs/superpowers/specs/2026-12-15-project-dendron-design.md](docs/superpowers/specs/2026-12-15-project-dendron-design.md)
 - **Implementation Plan**: [docs/superpowers/plans/2026-12-15-project-dendron.md](docs/superpowers/plans/2026-12-15-project-dendron.md)
 
