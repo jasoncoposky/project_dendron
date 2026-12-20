@@ -63,7 +63,8 @@ public:
     [[nodiscard]] z3::expr new_has(std::string_view name);
 
     /// Request/principal context field (`ctx.<name>`).
-    [[nodiscard]] z3::expr ctx_field(std::string_view name, TypeId type = kTypeInt64);
+    /// When `type == kTypeAny`, preserves an existing/inferred sort before falling back to `kTypeInt64`.
+    [[nodiscard]] z3::expr ctx_field(std::string_view name, TypeId type = kTypeAny);
 
     /// Lowers a named computed property of the ActiveType on `self` (or `old` in transition proofs).
     [[nodiscard]] z3::expr eval_property(std::string_view prop_name);

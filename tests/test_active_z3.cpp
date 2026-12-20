@@ -974,3 +974,280 @@ TEST(active_z3_guard_unqualified_reads_new_and_ktype_any_post_state) {
     ASSERT_EQ(corrupt_res.counterexample->assignments.at("new.tag"), "broken");
     ASSERT_EQ(corrupt_res.counterexample->assignments.at("new.ok"), "false");
 }
+
+TEST(active_z3_scoping_non_scalar_null_optional_dotted_and_ctx_default) {
+    auto schema = default_active_schema();
+    ASSERT_TRUE(schema != nullptr);
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    ActiveTypeVerifier verifier;
+
+    // 1. Lexical scoping of `core.control.let` inside nested `seq` and `if` branches:
+    //    outer `let x = -1`, inner `seq { let x = 10 }` or `if (cond) { let x = 10 } else { let x = 20 }`,
+    //    then `set("count", var("x"))` MUST read outer x == -1 and catch violation as Counterexample!
+    {
+        ActiveTypeDef scope_def;
+        scope_def.name = "z3.LexScope";
+        scope_def.version = "1";
+        scope_def.fields.push_back(FieldSpec{"count", kTypeInt64, true, {}, int64_t{0}, {}, {}, {}});
+        // Nested seq shadowing
+        {
+            AstBuilder b;
+            NodeId outer_let = b.node(op("core.control.let"), NodeCategory::Stmt)
+                                   .attr("name", Value::from_string("x"))
+                                   .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                              .attr("value", Value::from_i64(-1))
+                                              .build())
+                                   .build();
+            NodeId inner_let = b.node(op("core.control.let"), NodeCategory::Stmt)
+                                   .attr("name", Value::from_string("x"))
+                                   .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                              .attr("value", Value::from_i64(10))
+                                              .build())
+                                   .build();
+            NodeId inner_seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                                   .child(inner_let)
+                                   .build();
+            NodeId set_c = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                               .attr("key", Value::from_string("count"))
+                               .child(b.node(op("core.control.var"), NodeCategory::Expr)
+                                          .attr("name", Value::from_string("x"))
+                                          .build())
+                               .build();
+            NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                              .child(outer_let)
+                              .child(inner_seq)
+                              .child(set_c)
+                              .build();
+            b.add_root(root);
+            scope_def.methods.push_back(ActiveMethodDef{"seq_shadow", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        // If-branch shadowing
+        {
+            AstBuilder b;
+            NodeId outer_let = b.node(op("core.control.let"), NodeCategory::Stmt)
+                                   .attr("name", Value::from_string("x"))
+                                   .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                              .attr("value", Value::from_i64(-1))
+                                              .build())
+                                   .build();
+            NodeId cond = b.node(op("core.cmp.gt"), NodeCategory::Expr)
+                              .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                         .attr("path", Value::from_string("count"))
+                                         .build())
+                              .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                         .attr("value", Value::from_i64(0))
+                                         .build())
+                              .build();
+            NodeId then_let = b.node(op("core.control.let"), NodeCategory::Stmt)
+                                  .attr("name", Value::from_string("x"))
+                                  .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                             .attr("value", Value::from_i64(10))
+                                             .build())
+                                  .build();
+            NodeId else_let = b.node(op("core.control.let"), NodeCategory::Stmt)
+                                  .attr("name", Value::from_string("x"))
+                                  .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                             .attr("value", Value::from_i64(20))
+                                             .build())
+                                  .build();
+            NodeId if_s = b.node(op("core.control.if"), NodeCategory::Stmt)
+                              .child(cond)
+                              .child(then_let)
+                              .child(else_let)
+                              .build();
+            NodeId set_c = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                               .attr("key", Value::from_string("count"))
+                               .child(b.node(op("core.control.var"), NodeCategory::Expr)
+                                          .attr("name", Value::from_string("x"))
+                                          .build())
+                               .build();
+            NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                              .child(outer_let)
+                              .child(if_s)
+                              .child(set_c)
+                              .build();
+            b.add_root(root);
+            scope_def.methods.push_back(ActiveMethodDef{"if_shadow", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        auto scope_type = ActiveType::compile(scope_def);
+        ASSERT_TRUE(scope_type.ok());
+        ASSERT_EQ(verifier.prove_method_preserves_invariants(*scope_type.value(), "seq_shadow").status,
+                  ActiveProofStatus::Counterexample);
+        ASSERT_EQ(verifier.prove_method_preserves_invariants(*scope_type.value(), "if_shadow").status,
+                  ActiveProofStatus::Counterexample);
+    }
+
+    // 2. Non-scalar kTypeBytes field: writing i64(42) -> Counterexample, copy_all -> Proven
+    {
+        ActiveTypeDef bytes_def;
+        bytes_def.name = "z3.Blob";
+        bytes_def.version = "1";
+        bytes_def.fields.push_back(FieldSpec{"head", kTypeBytes, true, {}, {}, {}, {}, {}});
+        {
+            AstBuilder b;
+            b.add_root(b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build());
+            bytes_def.methods.push_back(ActiveMethodDef{"keep_bytes", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        {
+            AstBuilder b;
+            NodeId bad = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                             .attr("key", Value::from_string("head"))
+                             .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                        .attr("value", Value::from_i64(42))
+                                        .build())
+                             .build();
+            b.add_root(bad);
+            bytes_def.methods.push_back(ActiveMethodDef{"corrupt_bytes_with_i64", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        auto bytes_type = ActiveType::compile(bytes_def);
+        ASSERT_TRUE(bytes_type.ok());
+        ASSERT_TRUE(verifier.prove_method_preserves_invariants(*bytes_type.value(), "keep_bytes").is_proven());
+        ASSERT_EQ(verifier.prove_method_preserves_invariants(*bytes_type.value(), "corrupt_bytes_with_i64").status,
+                  ActiveProofStatus::Counterexample);
+    }
+
+    // 3. Direct core.literal.null into required kTypeString field -> Counterexample;
+    //    core.literal.null inside compound expression -> Unknown (fail-closed).
+    {
+        ActiveTypeDef null_def;
+        null_def.name = "z3.NullCheck";
+        null_def.version = "1";
+        null_def.fields.push_back(FieldSpec{"label", kTypeString, true, {}, {}, {}, {}, {}});
+        {
+            AstBuilder b;
+            NodeId set_null = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                                  .attr("key", Value::from_string("label"))
+                                  .child(b.node(op("core.literal.null"), NodeCategory::Expr).build())
+                                  .build();
+            b.add_root(set_null);
+            null_def.methods.push_back(ActiveMethodDef{"null_out", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        {
+            AstBuilder b;
+            NodeId cmp_null = b.node(op("core.cmp.neq"), NodeCategory::Expr)
+                                  .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                             .attr("path", Value::from_string("label"))
+                                             .build())
+                                  .child(b.node(op("core.literal.null"), NodeCategory::Expr).build())
+                                  .build();
+            NodeId if_s = b.node(op("core.control.if"), NodeCategory::Stmt)
+                              .child(cmp_null)
+                              .child(b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build())
+                              .child(b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build())
+                              .build();
+            b.add_root(if_s);
+            null_def.methods.push_back(ActiveMethodDef{"compound_null", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        auto null_type = ActiveType::compile(null_def);
+        ASSERT_TRUE(null_type.ok());
+        ASSERT_EQ(verifier.prove_method_preserves_invariants(*null_type.value(), "null_out").status,
+                  ActiveProofStatus::Counterexample);
+        auto cn_res = verifier.prove_method_preserves_invariants(*null_type.value(), "compound_null");
+        ASSERT_EQ(cn_res.status, ActiveProofStatus::Unknown);
+        ASSERT_FALSE(cn_res.is_proven());
+        ASSERT_FALSE(cn_res.exact);
+    }
+
+    // 4. Optional field propagation: set("req", get("opt")) -> Counterexample when opt is absent;
+    //    set("req", ite(has("opt"), get("opt"), "fallback")) -> Proven!
+    {
+        ActiveTypeDef opt_def;
+        opt_def.name = "z3.OptCopy";
+        opt_def.version = "1";
+        opt_def.fields.push_back(FieldSpec{"req", kTypeString, true, {}, {}, {}, {}, {}});
+        opt_def.fields.push_back(FieldSpec{"opt", kTypeString, false, {}, {}, {}, {}, {}});
+        {
+            AstBuilder b;
+            NodeId s = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("req"))
+                           .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                      .attr("path", Value::from_string("opt"))
+                                      .build())
+                           .build();
+            b.add_root(s);
+            opt_def.methods.push_back(ActiveMethodDef{"unsafe_copy_opt", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        {
+            AstBuilder b;
+            NodeId val = b.node(op("core.logic.ite"), NodeCategory::Expr)
+                             .child(b.node(op("lite3.lens.has"), NodeCategory::Expr)
+                                        .attr("path", Value::from_string("opt"))
+                                        .build())
+                             .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                        .attr("path", Value::from_string("opt"))
+                                        .build())
+                             .child(b.node(op("core.literal.str"), NodeCategory::Expr)
+                                        .attr("value", Value::from_string("fallback"))
+                                        .build())
+                             .build();
+            NodeId s = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("req"))
+                           .child(val)
+                           .build();
+            b.add_root(s);
+            opt_def.methods.push_back(ActiveMethodDef{"safe_copy_opt", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        auto opt_type = ActiveType::compile(opt_def);
+        ASSERT_TRUE(opt_type.ok());
+        ASSERT_EQ(verifier.prove_method_preserves_invariants(*opt_type.value(), "unsafe_copy_opt").status,
+                  ActiveProofStatus::Counterexample);
+        ASSERT_TRUE(verifier.prove_method_preserves_invariants(*opt_type.value(), "safe_copy_opt").is_proven());
+    }
+
+    // 5. Dotted key set("meta.region", "us") on nested FieldSpec{"meta.region", required=true}
+    //    must NOT return Proven!
+    {
+        ActiveTypeDef dot_def;
+        dot_def.name = "z3.Nested";
+        dot_def.version = "1";
+        dot_def.fields.push_back(FieldSpec{"meta.region", kTypeString, true, {}, {}, {}, {}, {}});
+        {
+            AstBuilder b;
+            NodeId s = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                           .attr("key", Value::from_string("meta.region"))
+                           .child(b.node(op("core.literal.str"), NodeCategory::Expr)
+                                      .attr("value", Value::from_string("us"))
+                                      .build())
+                           .build();
+            b.add_root(s);
+            dot_def.methods.push_back(ActiveMethodDef{"flat_set_dotted", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+        }
+        auto dot_type = ActiveType::compile(dot_def);
+        ASSERT_TRUE(dot_type.ok());
+        auto dot_res = verifier.prove_method_preserves_invariants(*dot_type.value(), "flat_set_dotted");
+        ASSERT_FALSE(dot_res.is_proven());
+        ASSERT_EQ(dot_res.status, ActiveProofStatus::Unknown);
+        ASSERT_FALSE(dot_res.exact);
+    }
+
+    // 6. SymbolicActiveEnv::ctx_field("role") with default arg (kTypeAny) preserves inferred kTypeString sort!
+    {
+        ActiveTypeDef ctx_def;
+        ctx_def.name = "z3.CtxDefault";
+        ctx_def.version = "1";
+        ctx_def.fields.push_back(FieldSpec{"owner", kTypeString, true, {}, {}, {}, {}, {}});
+        // Invariant: ctx_get("role") == "admin"
+        {
+            AstBuilder b;
+            NodeId eq = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                            .child(b.node(op("lite3.lens.ctx_get"), NodeCategory::Expr)
+                                       .attr("path", Value::from_string("role"))
+                                       .build())
+                            .child(b.node(op("core.literal.str"), NodeCategory::Expr)
+                                       .attr("value", Value::from_string("admin"))
+                                       .build())
+                            .build();
+            b.add_root(eq);
+            ctx_def.invariants.emplace_back("admin_only", std::make_shared<AstModule>(b.build_mutable()));
+        }
+        auto ctx_type = ActiveType::compile(ctx_def);
+        ASSERT_TRUE(ctx_type.ok());
+        auto res = verifier.prove_invariant_implies(*ctx_type.value(), [](SymbolicActiveEnv& env) {
+            // Default parameter (no explicit kTypeString) MUST return existing String sort ctx.role!
+            z3::expr role = env.ctx_field("role");
+            return role == env.z3_ctx().string_val("admin");
+        });
+        ASSERT_TRUE(res.is_proven());
+    }
+}
