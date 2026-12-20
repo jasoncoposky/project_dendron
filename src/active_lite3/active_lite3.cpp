@@ -27,9 +27,9 @@ using lite3cpp::HashedKey;
 using lite3cpp::Type;
 
 inline constexpr uint32_t kHashPath = djb2_hash("path");
-inline constexpr uint32_t kHashName = djb2_hash("name");
 inline constexpr uint32_t kMaxInlinePropDepth = 32;
 inline constexpr uint32_t kMaxInlineAstDepth = 512;
+inline constexpr uint32_t kMaxInlinedNodes = 16384;
 
 // ============================================================================
 // BufferView Validation & Zero-Allocation Dotted Path Resolution
@@ -295,6 +295,7 @@ struct PropertyInliner {
     AstBuilder builder;
     std::vector<std::string> active_prop_stack;
     std::vector<Diagnostic> errors;
+    uint32_t emitted_nodes = 0;
 
     OpId op_lens_get = kInvalidOp;
     OpId op_lens_has = kInvalidOp;
@@ -329,6 +330,17 @@ struct PropertyInliner {
                       uint32_t ast_depth,
                       std::vector<uint8_t>& visiting) {
         if (!errors.empty()) {
+            return kInvalidNode;
+        }
+        if (emitted_nodes >= kMaxInlinedNodes) {
+            errors.push_back(Diagnostic{
+                Severity::Error,
+                ErrorCode::NodeLimitExceeded,
+                "Inlined AST node count exceeded maximum (" +
+                    std::to_string(kMaxInlinedNodes) + ")",
+                old_id,
+                span_for_node(src_mod, old_id),
+            });
             return kInvalidNode;
         }
         if (old_id >= src_mod.nodes.size()) {
@@ -389,22 +401,88 @@ struct PropertyInliner {
         const bool is_new_prop = (op_new_prop != kInvalidOp && node.op == op_new_prop);
 
         if (is_prop || is_old_prop || is_new_prop) {
-            const AttrEntry* name_attr = NodeView(&src_mod, old_id).find_attr_hashed(kHashName, "name");
-            if (name_attr == nullptr) {
+            if (node.category != NodeCategory::Expr) {
                 errors.push_back(Diagnostic{
                     Severity::Error,
-                    ErrorCode::MissingRequiredAttr,
-                    "Active property reference is missing required 'name' attribute",
+                    ErrorCode::CategoryMismatch,
+                    "Active property reference must have Expr category",
                     old_id,
                     span_for_node(src_mod, old_id),
                 });
                 return kInvalidNode;
             }
-            if (name_attr->value.type_id() != kTypeString) {
+            if (node.child_count != 0) {
                 errors.push_back(Diagnostic{
                     Severity::Error,
-                    ErrorCode::AttrTypeMismatch,
-                    "Active property reference 'name' attribute must be a string",
+                    ErrorCode::ArityMismatch,
+                    "Active property reference expects 0 children, got " +
+                        std::to_string(node.child_count),
+                    old_id,
+                    span_for_node(src_mod, old_id),
+                });
+                return kInvalidNode;
+            }
+
+            const std::span<const AttrEntry> attrs = NodeView(&src_mod, old_id).attrs();
+            const AttrEntry* name_attr = nullptr;
+            for (size_t i = 0; i < attrs.size(); ++i) {
+                const AttrEntry& attr = attrs[i];
+                for (size_t j = 0; j < i; ++j) {
+                    if (attrs[j].key == attr.key) {
+                        errors.push_back(Diagnostic{
+                            Severity::Error,
+                            ErrorCode::DuplicateDefinition,
+                            "Duplicate attribute '" + std::string(attr.key) +
+                                "' on active property reference",
+                            old_id,
+                            span_for_node(src_mod, old_id),
+                        });
+                        return kInvalidNode;
+                    }
+                }
+                if (attr.key == "ui") {
+                    if (attr.value.type_id() != kTypeMap) {
+                        errors.push_back(Diagnostic{
+                            Severity::Error,
+                            ErrorCode::AttrTypeMismatch,
+                            "Reserved attribute 'ui' must have Map type",
+                            old_id,
+                            span_for_node(src_mod, old_id),
+                        });
+                        return kInvalidNode;
+                    }
+                    continue;
+                }
+                if (attr.key == "name") {
+                    if (attr.value.type_id() != kTypeString) {
+                        errors.push_back(Diagnostic{
+                            Severity::Error,
+                            ErrorCode::AttrTypeMismatch,
+                            "Active property reference 'name' attribute must be a string",
+                            old_id,
+                            span_for_node(src_mod, old_id),
+                        });
+                        return kInvalidNode;
+                    }
+                    name_attr = &attr;
+                    continue;
+                }
+                errors.push_back(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::UnknownAttr,
+                    "Unknown attribute '" + std::string(attr.key) +
+                        "' on active property reference",
+                    old_id,
+                    span_for_node(src_mod, old_id),
+                });
+                return kInvalidNode;
+            }
+
+            if (name_attr == nullptr) {
+                errors.push_back(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::MissingRequiredAttr,
+                    "Active property reference is missing required 'name' attribute",
                     old_id,
                     span_for_node(src_mod, old_id),
                 });
@@ -535,6 +613,19 @@ struct PropertyInliner {
             rebuilt_children.push_back(new_cid);
         }
 
+        if (emitted_nodes >= kMaxInlinedNodes) {
+            errors.push_back(Diagnostic{
+                Severity::Error,
+                ErrorCode::NodeLimitExceeded,
+                "Inlined AST node count exceeded maximum (" +
+                    std::to_string(kMaxInlinedNodes) + ")",
+                old_id,
+                span_for_node(src_mod, old_id),
+            });
+            visiting[old_id] = 0;
+            return kInvalidNode;
+        }
+
         auto nb = builder.node(rewritten_op, node.category);
         for (NodeId cid : rebuilt_children) {
             nb.child(cid);
@@ -547,6 +638,7 @@ struct PropertyInliner {
             nb.span(*sp);
         }
         const NodeId new_id = nb.build();
+        ++emitted_nodes;
         visiting[old_id] = 0;
         return new_id;
     }

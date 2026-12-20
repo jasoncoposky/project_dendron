@@ -24,6 +24,22 @@
 
 namespace dendron {
 
+namespace detail {
+
+struct TransparentStringHash {
+    using is_transparent = void;
+
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+
+    size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+}  // namespace detail
+
 inline constexpr uint16_t kActiveContextHostSlot = 1;
 
 struct ActiveContext {
@@ -159,18 +175,6 @@ public:
                                    lite3cpp::BufferView ctx = {}) const noexcept;
 
 private:
-    struct TransparentStringHash {
-        using is_transparent = void;
-
-        size_t operator()(std::string_view sv) const noexcept {
-            return std::hash<std::string_view>{}(sv);
-        }
-
-        size_t operator()(const std::string& s) const noexcept {
-            return std::hash<std::string_view>{}(s);
-        }
-    };
-
     struct CompiledFieldSpec {
         FieldSpec spec;
         std::vector<std::string> segments;
@@ -205,13 +209,13 @@ private:
     std::vector<CompiledFieldSpec> compiled_fields_;
     std::vector<CompiledNamedProgram> compiled_invariants_;
     std::vector<CompiledNamedProgram> compiled_properties_;
-    std::unordered_map<std::string, size_t, TransparentStringHash, std::equal_to<>> property_index_;
+    std::unordered_map<std::string, size_t, detail::TransparentStringHash, std::equal_to<>> property_index_;
     std::vector<CompiledNamedProgram> compiled_guards_;
     std::optional<CompiledMethod> compiled_constructor_;
     std::vector<CompiledMethod> compiled_methods_;
-    std::unordered_map<std::string, size_t, TransparentStringHash, std::equal_to<>> method_index_;
+    std::unordered_map<std::string, size_t, detail::TransparentStringHash, std::equal_to<>> method_index_;
     std::vector<CompiledNamedProgram> compiled_migrations_;
-    std::unordered_map<std::string, size_t, TransparentStringHash, std::equal_to<>> migration_index_;
+    std::unordered_map<std::string, size_t, detail::TransparentStringHash, std::equal_to<>> migration_index_;
 };
 
 /// Thread-safe registry mapping name@version, fingerprint, and latest name -> ActiveType.
@@ -233,23 +237,11 @@ public:
     std::vector<std::shared_ptr<const ActiveType>> list_types() const;
 
 private:
-    struct TransparentStringHash {
-        using is_transparent = void;
-
-        size_t operator()(std::string_view sv) const noexcept {
-            return std::hash<std::string_view>{}(sv);
-        }
-
-        size_t operator()(const std::string& s) const noexcept {
-            return std::hash<std::string_view>{}(s);
-        }
-    };
-
     mutable std::shared_mutex mu_;
-    std::unordered_map<std::string, std::shared_ptr<const ActiveType>, TransparentStringHash, std::equal_to<>>
+    std::unordered_map<std::string, std::shared_ptr<const ActiveType>, detail::TransparentStringHash, std::equal_to<>>
         by_name_ver_;
     std::unordered_map<uint64_t, std::shared_ptr<const ActiveType>> by_fp_;
-    std::unordered_map<std::string, std::shared_ptr<const ActiveType>, TransparentStringHash, std::equal_to<>>
+    std::unordered_map<std::string, std::shared_ptr<const ActiveType>, detail::TransparentStringHash, std::equal_to<>>
         latest_by_name_;
 };
 
