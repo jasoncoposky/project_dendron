@@ -123,6 +123,21 @@ if(DENDRON_ENABLE_Z3)
     endif()
 endif()
 
+if(TARGET dendron_smt_z3)
+    add_library(dendron_active_z3 STATIC
+        src/active_lite3/active_z3.cpp
+    )
+    target_link_libraries(dendron_active_z3 PUBLIC
+        dendron_active_lite3
+        dendron_smt_z3
+    )
+    target_compile_options(dendron_active_z3 PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+endif()
+
 set(_dendron_is_top_level OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_dendron_is_top_level ON)
@@ -207,6 +222,16 @@ if(DENDRON_BUILD_TESTS)
             -Wextra
         )
         add_test(NAME test_smt_z3 COMMAND test_smt_z3)
+
+        add_executable(test_active_z3 tests/test_active_z3.cpp)
+        target_link_libraries(test_active_z3 PRIVATE dendron_active_z3)
+        target_include_directories(test_active_z3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test_active_z3 PRIVATE
+            -fno-rtti
+            -Wall
+            -Wextra
+        )
+        add_test(NAME test_active_z3 COMMAND test_active_z3)
     endif()
 
     add_executable(pep_policy_demo examples/pep_policy_demo.cpp)
