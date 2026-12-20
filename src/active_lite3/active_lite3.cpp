@@ -1,20 +1,27 @@
 #include "dendron/active_lite3.hpp"
 
 #include "dendron/dialects.hpp"
+#include "dendron/pass.hpp"
 
 #include "exception.hpp"
 #include "node.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
+#include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -737,6 +744,1437 @@ Result<AstModule> inline_active_properties(
     }
 
     return Result<AstModule>::success(inliner.builder.build_mutable());
+}
+
+// ============================================================================
+// ActiveType Compilation, Fingerprinting, Validation & Computed Properties
+// ============================================================================
+
+namespace {
+
+inline Diagnostic make_error(ErrorCode code, std::string msg, NodeId node_id = kInvalidNode) {
+    return Diagnostic{Severity::Error, code, std::move(msg), node_id, {}};
+}
+
+class Fnv1a64 {
+public:
+    static constexpr uint64_t kOffsetBasis = 14695981039346656037ULL;
+    static constexpr uint64_t kPrime = 1099511628211ULL;
+
+    void update_bytes(const void* data, size_t len) noexcept {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            hash_ ^= static_cast<uint64_t>(bytes[i]);
+            hash_ *= kPrime;
+        }
+    }
+
+    void update_u8(uint8_t v) noexcept {
+        hash_ ^= static_cast<uint64_t>(v);
+        hash_ *= kPrime;
+    }
+
+    void update_u16(uint16_t v) noexcept {
+        uint8_t buf[2] = {
+            static_cast<uint8_t>(v & 0xFFu),
+            static_cast<uint8_t>((v >> 8u) & 0xFFu),
+        };
+        update_bytes(buf, sizeof(buf));
+    }
+
+    void update_u64(uint64_t v) noexcept {
+        uint8_t buf[8] = {
+            static_cast<uint8_t>(v & 0xFFu),
+            static_cast<uint8_t>((v >> 8u) & 0xFFu),
+            static_cast<uint8_t>((v >> 16u) & 0xFFu),
+            static_cast<uint8_t>((v >> 24u) & 0xFFu),
+            static_cast<uint8_t>((v >> 32u) & 0xFFu),
+            static_cast<uint8_t>((v >> 40u) & 0xFFu),
+            static_cast<uint8_t>((v >> 48u) & 0xFFu),
+            static_cast<uint8_t>((v >> 56u) & 0xFFu),
+        };
+        update_bytes(buf, sizeof(buf));
+    }
+
+    void update_f64(double d) noexcept {
+        if (std::isnan(d)) {
+            update_u64(0x7FF8000000000000ULL);
+            return;
+        }
+        if (d == 0.0) {
+            d = 0.0;  // normalize -0.0 to +0.0
+        }
+        update_u64(std::bit_cast<uint64_t>(d));
+    }
+
+    void update_string(std::string_view s) noexcept {
+        update_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) {
+            update_bytes(s.data(), s.size());
+        }
+    }
+
+    uint64_t finish() const noexcept { return hash_; }
+
+private:
+    uint64_t hash_ = kOffsetBasis;
+};
+
+void hash_type_id(Fnv1a64& h, TypeId id, const Schema& schema) noexcept {
+    const std::string_view name = schema.type_name(id);
+    if (!name.empty()) {
+        h.update_u8(1);
+        h.update_string(name);
+    } else {
+        h.update_u8(0);
+        h.update_u16(id);
+    }
+}
+
+void hash_value(Fnv1a64& h, const Value& v, const Schema& schema) {
+    const TypeId tid = v.type_id();
+    hash_type_id(h, tid, schema);
+
+    if (v.is_null()) {
+        return;
+    }
+
+    switch (tid) {
+        case kTypeBool:
+            h.update_u8(v.as_bool() ? 1u : 0u);
+            break;
+        case kTypeInt64:
+            h.update_u64(static_cast<uint64_t>(v.as_i64()));
+            break;
+        case kTypeFloat64:
+            h.update_f64(v.as_f64());
+            break;
+        case kTypeString:
+            h.update_string(v.as_string_view());
+            break;
+        case kTypeBytes: {
+            const BytesView bv = v.as_bytes_view();
+            h.update_u64(static_cast<uint64_t>(bv.size));
+            if (bv.size > 0) {
+                h.update_bytes(bv.data, bv.size);
+            }
+            break;
+        }
+        case kTypeList: {
+            const ValueList& list = v.as_list();
+            const size_t count = list ? list->size() : 0;
+            h.update_u64(static_cast<uint64_t>(count));
+            if (list) {
+                for (const Value& elem : *list) {
+                    hash_value(h, elem, schema);
+                }
+            }
+            break;
+        }
+        case kTypeMap: {
+            const ValueMap& map = v.as_map();
+            const size_t count = map ? map->size() : 0;
+            h.update_u64(static_cast<uint64_t>(count));
+            if (map && !map->empty()) {
+                std::vector<const std::pair<std::string, Value>*> sorted;
+                sorted.reserve(map->size());
+                for (const auto& kv : *map) {
+                    sorted.push_back(&kv);
+                }
+                std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) {
+                    return a->first < b->first;
+                });
+                for (const auto* kv : sorted) {
+                    h.update_string(kv->first);
+                    hash_value(h, kv->second, schema);
+                }
+            }
+            break;
+        }
+        default:
+            h.update_u8(0xFFu);
+            break;
+    }
+}
+
+void hash_ast_node(Fnv1a64& h,
+                   const AstModule& mod,
+                   NodeId id,
+                   const Schema& schema,
+                   uint32_t depth) {
+    if (id >= mod.nodes.size() || depth > kMaxInlineAstDepth) {
+        h.update_u8(0xFEu);
+        return;
+    }
+    const Node& node = mod.nodes[id];
+    if (node.op < schema.op_count()) {
+        h.update_u8(1u);
+        h.update_string(schema.op_def(node.op).name);
+    } else {
+        h.update_u8(0u);
+        h.update_u16(node.op);
+    }
+    h.update_u8(static_cast<uint8_t>(node.category));
+
+    const NodeView nv(&mod, id);
+    const std::span<const AttrEntry> attrs = nv.attrs();
+    h.update_u64(static_cast<uint64_t>(attrs.size()));
+    if (!attrs.empty()) {
+        std::vector<const AttrEntry*> sorted_attrs;
+        sorted_attrs.reserve(attrs.size());
+        for (const AttrEntry& attr : attrs) {
+            sorted_attrs.push_back(&attr);
+        }
+        std::sort(sorted_attrs.begin(), sorted_attrs.end(), [](const AttrEntry* a, const AttrEntry* b) {
+            return a->key < b->key;
+        });
+        for (const AttrEntry* attr : sorted_attrs) {
+            h.update_string(attr->key);
+            hash_value(h, attr->value, schema);
+        }
+    }
+
+    const std::span<const NodeId> children = nv.children();
+    h.update_u64(static_cast<uint64_t>(children.size()));
+    for (NodeId cid : children) {
+        hash_ast_node(h, mod, cid, schema, depth + 1);
+    }
+}
+
+void hash_ast_module(Fnv1a64& h, const std::shared_ptr<const AstModule>& mod, const Schema& schema) {
+    if (!mod || mod->roots.empty()) {
+        h.update_u8(0u);
+        return;
+    }
+    h.update_u8(1u);
+    h.update_u64(static_cast<uint64_t>(mod->roots.size()));
+    for (NodeId root : mod->roots) {
+        hash_ast_node(h, *mod, root, schema, 0);
+    }
+}
+
+void hash_field_spec(Fnv1a64& h, const FieldSpec& f, const Schema& schema) {
+    h.update_string(f.name);
+    hash_type_id(h, f.type, schema);
+    h.update_u8(f.required ? 1u : 0u);
+
+    h.update_u8(f.min_i64.has_value() ? 1u : 0u);
+    if (f.min_i64.has_value()) {
+        h.update_u64(static_cast<uint64_t>(*f.min_i64));
+    }
+    h.update_u8(f.max_i64.has_value() ? 1u : 0u);
+    if (f.max_i64.has_value()) {
+        h.update_u64(static_cast<uint64_t>(*f.max_i64));
+    }
+    h.update_u8(f.min_f64.has_value() ? 1u : 0u);
+    if (f.min_f64.has_value()) {
+        h.update_f64(*f.min_f64);
+    }
+    h.update_u8(f.max_f64.has_value() ? 1u : 0u);
+    if (f.max_f64.has_value()) {
+        h.update_f64(*f.max_f64);
+    }
+
+    std::vector<std::string_view> sorted_enum;
+    sorted_enum.reserve(f.enum_values.size());
+    for (const std::string& ev : f.enum_values) {
+        sorted_enum.emplace_back(ev);
+    }
+    std::sort(sorted_enum.begin(), sorted_enum.end());
+    h.update_u64(static_cast<uint64_t>(sorted_enum.size()));
+    for (std::string_view ev : sorted_enum) {
+        h.update_string(ev);
+    }
+}
+
+int compare_versions(std::string_view a, std::string_view b) noexcept {
+    size_t pa = 0;
+    size_t pb = 0;
+    while (pa < a.size() || pb < b.size()) {
+        if (pa >= a.size()) return -1;
+        if (pb >= b.size()) return 1;
+
+        const size_t da = a.find('.', pa);
+        const size_t db = b.find('.', pb);
+        const std::string_view sa = (da == std::string_view::npos) ? a.substr(pa) : a.substr(pa, da - pa);
+        const std::string_view sb = (db == std::string_view::npos) ? b.substr(pb) : b.substr(pb, db - pb);
+
+        uint64_t na = 0;
+        uint64_t nb = 0;
+        const auto ra = std::from_chars(sa.data(), sa.data() + sa.size(), na);
+        const auto rb = std::from_chars(sb.data(), sb.data() + sb.size(), nb);
+        const bool a_num = !sa.empty() && ra.ec == std::errc{} && ra.ptr == sa.data() + sa.size();
+        const bool b_num = !sb.empty() && rb.ec == std::errc{} && rb.ptr == sb.data() + sb.size();
+
+        if (a_num && b_num) {
+            if (na != nb) return na < nb ? -1 : 1;
+        } else {
+            const int cmp = sa.compare(sb);
+            if (cmp != 0) return cmp < 0 ? -1 : 1;
+        }
+
+        pa = (da == std::string_view::npos) ? a.size() : da + 1;
+        pb = (db == std::string_view::npos) ? b.size() : db + 1;
+    }
+    return 0;
+}
+
+bool is_supported_field_type(TypeId t) noexcept {
+    switch (t) {
+        case kTypeAny:
+        case kTypeBool:
+        case kTypeInt64:
+        case kTypeFloat64:
+        case kTypeString:
+        case kTypeBytes:
+        case kTypeList:
+        case kTypeMap:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool split_field_segments(std::string_view path, std::vector<std::string>& out_segments) {
+    out_segments.clear();
+    if (path.empty()) {
+        return false;
+    }
+    size_t pos = 0;
+    while (true) {
+        const size_t dot = path.find('.', pos);
+        if (dot == std::string_view::npos) {
+            const std::string_view seg = path.substr(pos);
+            if (seg.empty()) {
+                return false;
+            }
+            out_segments.emplace_back(seg);
+            return true;
+        }
+        const std::string_view seg = path.substr(pos, dot - pos);
+        if (seg.empty()) {
+            return false;
+        }
+        out_segments.emplace_back(seg);
+        pos = dot + 1;
+    }
+}
+
+Result<void> validate_field_spec(const FieldSpec& spec, std::vector<std::string>* out_segments = nullptr) {
+    std::vector<std::string> local_segs;
+    std::vector<std::string>& segs = out_segments ? *out_segments : local_segs;
+    if (!split_field_segments(spec.name, segs)) {
+        return Result<void>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Invalid field path '" + spec.name + "' (empty or contains empty dotted segment)"));
+    }
+    if (!is_supported_field_type(spec.type)) {
+        return Result<void>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Unsupported FieldSpec type for field '" + spec.name + "'"));
+    }
+    if (spec.min_i64.has_value() && spec.max_i64.has_value() && *spec.min_i64 > *spec.max_i64) {
+        return Result<void>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Field '" + spec.name + "' has min_i64 > max_i64"));
+    }
+    if ((spec.min_f64.has_value() && std::isnan(*spec.min_f64)) ||
+        (spec.max_f64.has_value() && std::isnan(*spec.max_f64))) {
+        return Result<void>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Field '" + spec.name + "' has NaN float bound"));
+    }
+    if (spec.min_f64.has_value() && spec.max_f64.has_value() && *spec.min_f64 > *spec.max_f64) {
+        return Result<void>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Field '" + spec.name + "' has min_f64 > max_f64"));
+    }
+    if (!spec.enum_values.empty() && spec.type != kTypeString && spec.type != kTypeAny) {
+        return Result<void>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Field '" + spec.name + "' specifies enum_values on a non-string field"));
+    }
+    return Result<void>::success();
+}
+
+/// Merge rule for fields with the same name during mixin flattening:
+/// - Type must agree unless one side is kTypeAny (tightened to the concrete type); else TypeMismatch.
+/// - required is OR'd monotonically (once required, stays required).
+/// - Numeric bounds tighten: min = max(a, b), max = min(a, b).
+/// - Non-empty enum_values intersect when both sides specify enums (empty intersection fails).
+/// - The merged FieldSpec is re-validated (catching incompatible bounds or enum/type conflicts).
+Result<void> merge_field_spec(FieldSpec& dst, const FieldSpec& src) {
+    if (dst.type != kTypeAny && src.type != kTypeAny && dst.type != src.type) {
+        return Result<void>::failure(make_error(
+            ErrorCode::TypeMismatch,
+            "Conflicting field type for '" + dst.name + "' across mixins/definition"));
+    }
+    if (dst.type == kTypeAny && src.type != kTypeAny) {
+        dst.type = src.type;
+    }
+    dst.required = dst.required || src.required;
+
+    if (src.min_i64.has_value()) {
+        dst.min_i64 = dst.min_i64.has_value() ? std::max(*dst.min_i64, *src.min_i64) : *src.min_i64;
+    }
+    if (src.max_i64.has_value()) {
+        dst.max_i64 = dst.max_i64.has_value() ? std::min(*dst.max_i64, *src.max_i64) : *src.max_i64;
+    }
+    if (src.min_f64.has_value()) {
+        dst.min_f64 = dst.min_f64.has_value() ? std::max(*dst.min_f64, *src.min_f64) : *src.min_f64;
+    }
+    if (src.max_f64.has_value()) {
+        dst.max_f64 = dst.max_f64.has_value() ? std::min(*dst.max_f64, *src.max_f64) : *src.max_f64;
+    }
+    if (!src.enum_values.empty()) {
+        if (dst.enum_values.empty()) {
+            dst.enum_values = src.enum_values;
+        } else {
+            std::vector<std::string> narrowed;
+            for (const std::string& val : src.enum_values) {
+                if (std::find(dst.enum_values.begin(), dst.enum_values.end(), val) != dst.enum_values.end() &&
+                    std::find(narrowed.begin(), narrowed.end(), val) == narrowed.end()) {
+                    narrowed.push_back(val);
+                }
+            }
+            if (narrowed.empty()) {
+                return Result<void>::failure(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "Field '" + dst.name + "' enum intersection across mixins is empty"));
+            }
+            dst.enum_values = std::move(narrowed);
+        }
+    }
+
+    return validate_field_spec(dst);
+}
+
+Result<void> merge_def_into(ActiveTypeDef& target, const ActiveTypeDef& src) {
+    // 1. Fields
+    for (const FieldSpec& f : src.fields) {
+        auto vr = validate_field_spec(f);
+        if (!vr.ok()) {
+            return vr;
+        }
+        auto it = std::find_if(target.fields.begin(), target.fields.end(), [&](const FieldSpec& existing) {
+            return existing.name == f.name;
+        });
+        if (it == target.fields.end()) {
+            target.fields.push_back(f);
+        } else {
+            auto mr = merge_field_spec(*it, f);
+            if (!mr.ok()) {
+                return mr;
+            }
+        }
+    }
+
+    auto merge_named_asts = [](std::vector<std::pair<std::string, std::shared_ptr<const AstModule>>>& dst,
+                               const std::vector<std::pair<std::string, std::shared_ptr<const AstModule>>>& in,
+                               std::string_view kind) -> Result<void> {
+        for (const auto& [name, ast] : in) {
+            if (name.empty()) {
+                return Result<void>::failure(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "Empty " + std::string(kind) + " name"));
+            }
+            if (!ast || ast->roots.empty()) {
+                return Result<void>::failure(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "Null or empty AST for " + std::string(kind) + " '" + name + "'"));
+            }
+            auto it = std::find_if(dst.begin(), dst.end(), [&](const auto& kv) { return kv.first == name; });
+            if (it == dst.end()) {
+                dst.emplace_back(name, ast);
+            } else {
+                it->second = ast;
+            }
+        }
+        return Result<void>::success();
+    };
+
+    if (auto r = merge_named_asts(target.invariants, src.invariants, "invariant"); !r.ok()) return r;
+    if (auto r = merge_named_asts(target.properties, src.properties, "property"); !r.ok()) return r;
+    if (auto r = merge_named_asts(target.transition_guards, src.transition_guards, "transition_guard"); !r.ok()) {
+        return r;
+    }
+    if (auto r = merge_named_asts(target.migrations, src.migrations, "migration"); !r.ok()) return r;
+
+    if (src.constructor.has_value()) {
+        if (!src.constructor->body || src.constructor->body->roots.empty()) {
+            return Result<void>::failure(make_error(
+                ErrorCode::DomainValidationFailed,
+                "Constructor has null or empty body AST"));
+        }
+        target.constructor = src.constructor;
+    }
+
+    for (const ActiveMethodDef& m : src.methods) {
+        if (m.name.empty()) {
+            return Result<void>::failure(make_error(
+                ErrorCode::DomainValidationFailed,
+                "Method has empty name"));
+        }
+        if (!m.body || m.body->roots.empty()) {
+            return Result<void>::failure(make_error(
+                ErrorCode::DomainValidationFailed,
+                "Method '" + m.name + "' has null or empty body AST"));
+        }
+        auto it = std::find_if(target.methods.begin(), target.methods.end(), [&](const ActiveMethodDef& existing) {
+            return existing.name == m.name;
+        });
+        if (it == target.methods.end()) {
+            target.methods.push_back(m);
+        } else {
+            *it = m;
+        }
+    }
+
+    return Result<void>::success();
+}
+
+enum class MixinCollectStatus : uint8_t {
+    Ok = 0,
+    MissingTransitive = 1,
+    Error = 2,
+};
+
+struct MixinCollector {
+    const ActiveTypeRegistry* registry = nullptr;
+    std::string self_name;
+    std::string self_qname;
+    std::unordered_set<std::string> visiting;
+    std::unordered_set<std::string> visited;
+    std::vector<std::shared_ptr<const ActiveType>> pinned;
+    std::vector<const ActiveTypeDef*> ordered_defs;
+    Diagnostic error;
+
+    MixinCollectStatus collect(const std::vector<std::string>& refs, uint32_t depth) {
+        for (const std::string& ref : refs) {
+            if (ref.empty()) {
+                error = make_error(ErrorCode::DomainValidationFailed, "Empty mixin reference");
+                return MixinCollectStatus::Error;
+            }
+            const bool has_at = (ref.find('@') != std::string::npos);
+            if (has_at && visiting.count(ref) != 0) {
+                error = make_error(ErrorCode::CycleDetected,
+                                   "Cyclic mixin reference involving '" + ref + "'");
+                return MixinCollectStatus::Error;
+            }
+            if (!has_at && ref == self_name && (!registry || !registry->find_latest(ref))) {
+                error = make_error(ErrorCode::CycleDetected,
+                                   "Cyclic self mixin reference '" + ref + "'");
+                return MixinCollectStatus::Error;
+            }
+            if (!registry) {
+                if (depth == 0) {
+                    error = make_error(ErrorCode::DomainValidationFailed,
+                                       "Mixin '" + ref + "' requires a non-null ActiveTypeRegistry");
+                    return MixinCollectStatus::Error;
+                }
+                return MixinCollectStatus::MissingTransitive;
+            }
+
+            std::shared_ptr<const ActiveType> resolved =
+                has_at ? registry->find_by_name_version(ref) : registry->find_latest(ref);
+            if (!resolved) {
+                if (depth == 0) {
+                    error = make_error(ErrorCode::DomainValidationFailed,
+                                       "Mixin '" + ref + "' not found in ActiveTypeRegistry");
+                    return MixinCollectStatus::Error;
+                }
+                return MixinCollectStatus::MissingTransitive;
+            }
+
+            const std::string& qname = resolved->qualified_name();
+            if (visiting.count(qname) != 0) {
+                error = make_error(ErrorCode::CycleDetected,
+                                   "Cyclic mixin inheritance involving '" + qname + "'");
+                return MixinCollectStatus::Error;
+            }
+            if (visited.count(qname) != 0) {
+                continue;
+            }
+
+            pinned.push_back(resolved);
+            visiting.insert(qname);
+            const MixinCollectStatus sub = collect(resolved->def().mixins, depth + 1);
+            visiting.erase(qname);
+
+            if (sub == MixinCollectStatus::Error) {
+                return MixinCollectStatus::Error;
+            }
+            visited.insert(qname);
+            if (sub == MixinCollectStatus::MissingTransitive) {
+                // Fallback to the mixin's already-flattened definition when an ancestor
+                // mixin is no longer present in the registry.
+                ordered_defs.push_back(&resolved->flattened_def());
+            } else {
+                ordered_defs.push_back(&resolved->def());
+            }
+        }
+        return MixinCollectStatus::Ok;
+    }
+};
+
+struct CompiledAstPair {
+    std::shared_ptr<const AstModule> ast;
+    std::shared_ptr<const BytecodeProgram> program;
+};
+
+Result<CompiledAstPair> compile_single_ast(
+    const AstModule& raw_ast,
+    NodeCategory expected_category,
+    const Schema& schema,
+    const ExecutionEngine& engine,
+    const PassManager& pm,
+    const std::unordered_map<std::string, std::shared_ptr<const AstModule>>& prop_map,
+    std::string_view label) {
+    if (raw_ast.roots.empty()) {
+        return Result<CompiledAstPair>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "AST for '" + std::string(label) + "' has no root node"));
+    }
+    const NodeId raw_root = raw_ast.roots[0];
+    if (raw_root >= raw_ast.nodes.size()) {
+        return Result<CompiledAstPair>::failure(make_error(
+            ErrorCode::InvalidNodeId,
+            "AST root NodeId out of bounds for '" + std::string(label) + "'",
+            raw_root));
+    }
+
+    auto inlined = inline_active_properties(raw_ast, schema, prop_map);
+    if (!inlined.ok()) {
+        return Result<CompiledAstPair>::failure(inlined.diagnostics());
+    }
+
+    auto sealed = pm.run(inlined.value(), schema);
+    if (!sealed.ok()) {
+        return Result<CompiledAstPair>::failure(sealed.diagnostics());
+    }
+
+    const std::shared_ptr<const AstModule>& mod = sealed.value();
+    if (mod->roots.empty()) {
+        return Result<CompiledAstPair>::failure(make_error(
+            ErrorCode::InvalidNodeId,
+            "Compiled AST for '" + std::string(label) + "' has no root node"));
+    }
+    const NodeId root_id = mod->roots[0];
+    if (root_id >= mod->nodes.size()) {
+        return Result<CompiledAstPair>::failure(make_error(
+            ErrorCode::InvalidNodeId,
+            "Compiled AST root out of bounds for '" + std::string(label) + "'",
+            root_id));
+    }
+    if (mod->nodes[root_id].category != expected_category) {
+        return Result<CompiledAstPair>::failure(make_error(
+            ErrorCode::CategoryMismatch,
+            "AST root for '" + std::string(label) + "' has wrong NodeCategory",
+            root_id));
+    }
+
+    auto prog = compile_bytecode(mod, root_id, schema, engine);
+    if (!prog.ok()) {
+        return Result<CompiledAstPair>::failure(prog.diagnostics());
+    }
+
+    return Result<CompiledAstPair>::success(CompiledAstPair{std::move(mod), std::move(prog.value())});
+}
+
+}  // namespace
+
+Result<std::shared_ptr<const ActiveType>> ActiveType::compile(
+    const ActiveTypeDef& def,
+    const ActiveTypeRegistry* mixin_registry,
+    std::shared_ptr<const Schema> schema,
+    ExecLimits limits) {
+    try {
+        if (def.name.empty() || def.version.empty()) {
+            return Result<std::shared_ptr<const ActiveType>>::failure(make_error(
+                ErrorCode::DomainValidationFailed,
+                "ActiveTypeDef name and version must be non-empty"));
+        }
+        if (def.name.find('@') != std::string::npos || def.version.find('@') != std::string::npos) {
+            return Result<std::shared_ptr<const ActiveType>>::failure(make_error(
+                ErrorCode::DomainValidationFailed,
+                "ActiveTypeDef name and version must not contain '@'"));
+        }
+
+        if (!schema) {
+            schema = default_active_schema();
+        }
+
+        const std::string qname = def.name + "@" + def.version;
+
+        // 1. Resolve and flatten transitive mixins with cycle detection
+        MixinCollector collector;
+        collector.registry = mixin_registry;
+        collector.self_name = def.name;
+        collector.self_qname = qname;
+        collector.visiting.insert(qname);
+        if (collector.collect(def.mixins, 0) == MixinCollectStatus::Error) {
+            return Result<std::shared_ptr<const ActiveType>>::failure(std::move(collector.error));
+        }
+
+        ActiveTypeDef flattened;
+        flattened.name = def.name;
+        flattened.version = def.version;
+        flattened.description = def.description;
+
+        for (const ActiveTypeDef* mdef : collector.ordered_defs) {
+            auto mr = merge_def_into(flattened, *mdef);
+            if (!mr.ok()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(mr.diagnostics());
+            }
+        }
+        if (auto mr = merge_def_into(flattened, def); !mr.ok()) {
+            return Result<std::shared_ptr<const ActiveType>>::failure(mr.diagnostics());
+        }
+
+        // 2. Build merged property map and pre-validate property roots are Expr
+        std::unordered_map<std::string, std::shared_ptr<const AstModule>> prop_map;
+        prop_map.reserve(flattened.properties.size());
+        for (const auto& [pname, past] : flattened.properties) {
+            if (!past || past->roots.empty()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "Property '" + pname + "' has null or empty AST"));
+            }
+            const NodeId root_id = past->roots[0];
+            if (root_id >= past->nodes.size()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(make_error(
+                    ErrorCode::InvalidNodeId,
+                    "Property '" + pname + "' root NodeId out of bounds",
+                    root_id));
+            }
+            if (past->nodes[root_id].category != NodeCategory::Expr) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(make_error(
+                    ErrorCode::CategoryMismatch,
+                    "Property '" + pname + "' root must have Expr category",
+                    root_id));
+            }
+            prop_map[pname] = past;
+        }
+
+        // 3. Allocate immutable ActiveType on heap so compiled_fields_ addresses stay stable
+        std::shared_ptr<ActiveType> type(new ActiveType());
+        type->def_ = def;
+        type->flattened_def_ = std::move(flattened);
+        type->qualified_name_ = qname;
+        type->schema_ = schema;
+        type->limits_ = limits;
+
+        auto engine = std::make_shared<ExecutionEngine>(*schema);
+        bind_lite3_active_handlers(*engine, *schema);
+        type->engine_ = engine;
+
+        // 4. Pre-compile FieldSpecs into pre-split & pre-hashed CompiledFieldSpecs
+        type->compiled_fields_.reserve(type->flattened_def_.fields.size());
+        for (const FieldSpec& fs : type->flattened_def_.fields) {
+            CompiledFieldSpec cf;
+            cf.spec = fs;
+            auto vr = validate_field_spec(cf.spec, &cf.segments);
+            if (!vr.ok()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(vr.diagnostics());
+            }
+            type->compiled_fields_.push_back(std::move(cf));
+        }
+        // Final pass after compiled_fields_ will never move/reallocate: build HashedKeys
+        for (CompiledFieldSpec& cf : type->compiled_fields_) {
+            cf.hashed_segments.reserve(cf.segments.size());
+            for (const std::string& seg : cf.segments) {
+                cf.hashed_segments.emplace_back(std::string_view(seg));
+            }
+        }
+
+        // 5. Compile all ASTs via inline_active_properties -> PassManager -> BytecodeVM
+        PassManager pm;
+        pm.add_transform(&constant_fold);
+        pm.add_transform(&normalize_in_sets);
+        pm.enable_bind_locals(true);
+
+        type->compiled_properties_.reserve(type->flattened_def_.properties.size());
+        type->property_index_.reserve(type->flattened_def_.properties.size());
+        for (const auto& [pname, past] : type->flattened_def_.properties) {
+            auto cr = compile_single_ast(*past, NodeCategory::Expr, *schema, *engine, pm, prop_map, pname);
+            if (!cr.ok()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(cr.diagnostics());
+            }
+            const size_t idx = type->compiled_properties_.size();
+            type->compiled_properties_.push_back(CompiledNamedProgram{
+                pname,
+                std::move(cr.value().ast),
+                std::move(cr.value().program),
+            });
+            type->property_index_[pname] = idx;
+        }
+
+        type->compiled_invariants_.reserve(type->flattened_def_.invariants.size());
+        for (const auto& [iname, iast] : type->flattened_def_.invariants) {
+            auto cr = compile_single_ast(*iast, NodeCategory::Expr, *schema, *engine, pm, prop_map, iname);
+            if (!cr.ok()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(cr.diagnostics());
+            }
+            type->compiled_invariants_.push_back(CompiledNamedProgram{
+                iname,
+                std::move(cr.value().ast),
+                std::move(cr.value().program),
+            });
+        }
+
+        type->compiled_guards_.reserve(type->flattened_def_.transition_guards.size());
+        for (const auto& [gname, gast] : type->flattened_def_.transition_guards) {
+            auto cr = compile_single_ast(*gast, NodeCategory::Expr, *schema, *engine, pm, prop_map, gname);
+            if (!cr.ok()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(cr.diagnostics());
+            }
+            type->compiled_guards_.push_back(CompiledNamedProgram{
+                gname,
+                std::move(cr.value().ast),
+                std::move(cr.value().program),
+            });
+        }
+
+        auto compile_method = [&](const ActiveMethodDef& mdef, std::string_view fallback_name)
+            -> Result<CompiledMethod> {
+            CompiledMethod cm;
+            cm.name = mdef.name.empty() ? std::string(fallback_name) : mdef.name;
+            cm.description = mdef.description;
+            if (mdef.precondition) {
+                auto pr = compile_single_ast(
+                    *mdef.precondition, NodeCategory::Expr, *schema, *engine, pm, prop_map, cm.name);
+                if (!pr.ok()) {
+                    return Result<CompiledMethod>::failure(pr.diagnostics());
+                }
+                cm.precondition_ast = std::move(pr.value().ast);
+                cm.precondition = std::move(pr.value().program);
+            }
+            auto br = compile_single_ast(
+                *mdef.body, NodeCategory::Stmt, *schema, *engine, pm, prop_map, cm.name);
+            if (!br.ok()) {
+                return Result<CompiledMethod>::failure(br.diagnostics());
+            }
+            cm.body_ast = std::move(br.value().ast);
+            cm.body = std::move(br.value().program);
+            return Result<CompiledMethod>::success(std::move(cm));
+        };
+
+        if (type->flattened_def_.constructor.has_value()) {
+            auto cr = compile_method(*type->flattened_def_.constructor, "$constructor");
+            if (!cr.ok()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(cr.diagnostics());
+            }
+            type->compiled_constructor_.emplace(std::move(cr.value()));
+        }
+
+        type->compiled_methods_.reserve(type->flattened_def_.methods.size());
+        type->method_index_.reserve(type->flattened_def_.methods.size());
+        for (const ActiveMethodDef& mdef : type->flattened_def_.methods) {
+            auto cr = compile_method(mdef, mdef.name);
+            if (!cr.ok()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(cr.diagnostics());
+            }
+            const size_t idx = type->compiled_methods_.size();
+            type->compiled_methods_.push_back(std::move(cr.value()));
+            type->method_index_[mdef.name] = idx;
+        }
+
+        type->compiled_migrations_.reserve(type->flattened_def_.migrations.size());
+        type->migration_index_.reserve(type->flattened_def_.migrations.size());
+        for (const auto& [from_ver, mast] : type->flattened_def_.migrations) {
+            auto cr = compile_single_ast(*mast, NodeCategory::Stmt, *schema, *engine, pm, prop_map, from_ver);
+            if (!cr.ok()) {
+                return Result<std::shared_ptr<const ActiveType>>::failure(cr.diagnostics());
+            }
+            const size_t idx = type->compiled_migrations_.size();
+            type->compiled_migrations_.push_back(CompiledNamedProgram{
+                from_ver,
+                std::move(cr.value().ast),
+                std::move(cr.value().program),
+            });
+            type->migration_index_[from_ver] = idx;
+        }
+
+        // 6. Compute deterministic FNV-1a 64-bit type fingerprint over canonicalized content
+        Fnv1a64 h;
+        h.update_string("dendron.active_type.v1");
+        h.update_string(type->flattened_def_.name);
+        h.update_string(type->flattened_def_.version);
+
+        // Canonicalized fields sorted by name
+        {
+            std::vector<const FieldSpec*> sorted_fields;
+            sorted_fields.reserve(type->flattened_def_.fields.size());
+            for (const FieldSpec& fs : type->flattened_def_.fields) {
+                sorted_fields.push_back(&fs);
+            }
+            std::sort(sorted_fields.begin(), sorted_fields.end(), [](const FieldSpec* a, const FieldSpec* b) {
+                return a->name < b->name;
+            });
+            h.update_u64(static_cast<uint64_t>(sorted_fields.size()));
+            for (const FieldSpec* fs : sorted_fields) {
+                hash_field_spec(h, *fs, *schema);
+            }
+        }
+
+        auto hash_named_programs = [&](const std::vector<CompiledNamedProgram>& progs) {
+            std::vector<const CompiledNamedProgram*> sorted;
+            sorted.reserve(progs.size());
+            for (const CompiledNamedProgram& p : progs) {
+                sorted.push_back(&p);
+            }
+            std::sort(sorted.begin(), sorted.end(), [](const CompiledNamedProgram* a, const CompiledNamedProgram* b) {
+                return a->name < b->name;
+            });
+            h.update_u64(static_cast<uint64_t>(sorted.size()));
+            for (const CompiledNamedProgram* p : sorted) {
+                h.update_string(p->name);
+                hash_ast_module(h, p->ast, *schema);
+            }
+        };
+
+        hash_named_programs(type->compiled_invariants_);
+        hash_named_programs(type->compiled_properties_);
+        hash_named_programs(type->compiled_guards_);
+
+        h.update_u8(type->compiled_constructor_.has_value() ? 1u : 0u);
+        if (type->compiled_constructor_.has_value()) {
+            hash_ast_module(h, type->compiled_constructor_->precondition_ast, *schema);
+            hash_ast_module(h, type->compiled_constructor_->body_ast, *schema);
+        }
+
+        {
+            std::vector<const CompiledMethod*> sorted_methods;
+            sorted_methods.reserve(type->compiled_methods_.size());
+            for (const CompiledMethod& m : type->compiled_methods_) {
+                sorted_methods.push_back(&m);
+            }
+            std::sort(sorted_methods.begin(), sorted_methods.end(), [](const CompiledMethod* a, const CompiledMethod* b) {
+                return a->name < b->name;
+            });
+            h.update_u64(static_cast<uint64_t>(sorted_methods.size()));
+            for (const CompiledMethod* m : sorted_methods) {
+                h.update_string(m->name);
+                hash_ast_module(h, m->precondition_ast, *schema);
+                hash_ast_module(h, m->body_ast, *schema);
+            }
+        }
+
+        hash_named_programs(type->compiled_migrations_);
+        type->type_fingerprint_ = h.finish();
+
+        return Result<std::shared_ptr<const ActiveType>>::success(std::move(type));
+    } catch (const lite3cpp::exception& e) {
+        return Result<std::shared_ptr<const ActiveType>>::failure(
+            make_error(ErrorCode::WireDecodeError, e.what()));
+    } catch (const std::exception& e) {
+        return Result<std::shared_ptr<const ActiveType>>::failure(
+            make_error(ErrorCode::DomainValidationFailed, e.what()));
+    } catch (...) {
+        return Result<std::shared_ptr<const ActiveType>>::failure(
+            make_error(ErrorCode::DomainValidationFailed, "Unknown exception compiling ActiveType"));
+    }
+}
+
+ActiveValidationResult ActiveType::validate_shape(lite3cpp::BufferView view) const noexcept {
+    try {
+        if (!is_valid_object_view(view)) {
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Root Lite3 buffer is not a valid Object",
+            };
+        }
+
+        for (const CompiledFieldSpec& cf : compiled_fields_) {
+            size_t cur_ofs = 0;
+            bool parent_ok = true;
+            const size_t seg_count = cf.hashed_segments.size();
+            for (size_t i = 0; i + 1 < seg_count; ++i) {
+                const auto next_ofs = view.try_get_obj(cur_ofs, cf.hashed_segments[i]);
+                if (!next_ofs.has_value()) {
+                    parent_ok = false;
+                    break;
+                }
+                cur_ofs = *next_ofs;
+            }
+
+            if (!parent_ok) {
+                if (cf.spec.required) {
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::MissingRequiredAttr,
+                        cf.spec.name,
+                        "Required dotted field parent object is missing",
+                    };
+                }
+                continue;
+            }
+
+            const lite3cpp::ViewValue vv = view.try_get_value(cur_ofs, cf.hashed_segments.back());
+            if (!vv.valid() || vv.type == Type::Null) {
+                if (cf.spec.required) {
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::MissingRequiredAttr,
+                        cf.spec.name,
+                        "Required field is missing or null",
+                    };
+                }
+                continue;
+            }
+
+            switch (cf.spec.type) {
+                case kTypeAny:
+                    break;
+                case kTypeBool:
+                    if (vv.type != Type::Bool) {
+                        return ActiveValidationResult{
+                            false, ErrorCode::TypeMismatch, cf.spec.name, "Expected bool"};
+                    }
+                    break;
+                case kTypeInt64:
+                    if (vv.type != Type::Int64) {
+                        return ActiveValidationResult{
+                            false, ErrorCode::TypeMismatch, cf.spec.name, "Expected int64"};
+                    }
+                    break;
+                case kTypeFloat64:
+                    if (vv.type != Type::Float64 && vv.type != Type::Int64) {
+                        return ActiveValidationResult{
+                            false, ErrorCode::TypeMismatch, cf.spec.name, "Expected float64"};
+                    }
+                    break;
+                case kTypeString:
+                    if (vv.type != Type::String) {
+                        return ActiveValidationResult{
+                            false, ErrorCode::TypeMismatch, cf.spec.name, "Expected string"};
+                    }
+                    break;
+                case kTypeBytes:
+                    if (vv.type != Type::Bytes) {
+                        return ActiveValidationResult{
+                            false, ErrorCode::TypeMismatch, cf.spec.name, "Expected bytes"};
+                    }
+                    break;
+                case kTypeMap:
+                    if (vv.type != Type::Object) {
+                        return ActiveValidationResult{
+                            false, ErrorCode::TypeMismatch, cf.spec.name, "Expected object"};
+                    }
+                    break;
+                case kTypeList:
+                    if (vv.type != Type::Array) {
+                        return ActiveValidationResult{
+                            false, ErrorCode::TypeMismatch, cf.spec.name, "Expected array"};
+                    }
+                    break;
+                default:
+                    return ActiveValidationResult{
+                        false, ErrorCode::TypeMismatch, cf.spec.name, "Unsupported field type"};
+            }
+
+            // Enum constraint (applies to string values, or rejects non-string on kTypeAny with enum)
+            if (!cf.spec.enum_values.empty()) {
+                if (vv.type != Type::String) {
+                    return ActiveValidationResult{
+                        false, ErrorCode::TypeMismatch, cf.spec.name, "Expected string for enum field"};
+                }
+                bool matched = false;
+                for (const std::string& allowed : cf.spec.enum_values) {
+                    if (vv.str == allowed) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::EnumConstraintViolation,
+                        cf.spec.name,
+                        "Value is not in allowed enum set",
+                    };
+                }
+            }
+
+            // Int64 bounds
+            if (vv.type == Type::Int64) {
+                if (cf.spec.min_i64.has_value() && vv.scalar.i64 < *cf.spec.min_i64) {
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::DomainValidationFailed,
+                        cf.spec.name,
+                        "Int64 value below min_i64",
+                    };
+                }
+                if (cf.spec.max_i64.has_value() && vv.scalar.i64 > *cf.spec.max_i64) {
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::DomainValidationFailed,
+                        cf.spec.name,
+                        "Int64 value above max_i64",
+                    };
+                }
+            }
+
+            // Float64 bounds (also applies to Int64 promoted to double for kTypeFloat64 / kTypeAny)
+            if ((cf.spec.min_f64.has_value() || cf.spec.max_f64.has_value()) &&
+                (vv.type == Type::Float64 || vv.type == Type::Int64)) {
+                const double d =
+                    (vv.type == Type::Float64) ? vv.scalar.f64 : static_cast<double>(vv.scalar.i64);
+                if (std::isnan(d)) {
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::DomainValidationFailed,
+                        cf.spec.name,
+                        "Float64 value is NaN",
+                    };
+                }
+                if (cf.spec.min_f64.has_value() && d < *cf.spec.min_f64) {
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::DomainValidationFailed,
+                        cf.spec.name,
+                        "Float64 value below min_f64",
+                    };
+                }
+                if (cf.spec.max_f64.has_value() && d > *cf.spec.max_f64) {
+                    return ActiveValidationResult{
+                        false,
+                        ErrorCode::DomainValidationFailed,
+                        cf.spec.name,
+                        "Float64 value above max_f64",
+                    };
+                }
+            }
+        }
+
+        // Zero heap allocations on success path (default empty std::strings)
+        return ActiveValidationResult{true, ErrorCode::Ok, {}, {}};
+    } catch (...) {
+        return ActiveValidationResult{
+            false,
+            ErrorCode::WireDecodeError,
+            {},
+            "Exception during shape validation",
+        };
+    }
+}
+
+ActiveValidationResult ActiveType::validate(lite3cpp::BufferView view,
+                                            EvalFrame& frame,
+                                            lite3cpp::BufferView ctx) const noexcept {
+    try {
+        if (!ctx.empty() && !is_valid_object_view(ctx)) {
+            return ActiveValidationResult{
+                false,
+                ErrorCode::WireDecodeError,
+                {},
+                "Context Lite3 buffer is not a valid Object",
+            };
+        }
+
+        ActiveValidationResult shape = validate_shape(view);
+        if (!shape.ok) {
+            return shape;
+        }
+
+        if (compiled_invariants_.empty()) {
+            return ActiveValidationResult{true, ErrorCode::Ok, {}, {}};
+        }
+
+        LensContext lctx{view, nullptr, ctx};
+        HostContext host;
+        host.set(kLensContextHostSlot, &lctx);
+
+        for (const CompiledNamedProgram& inv : compiled_invariants_) {
+            frame.reset();
+            const ExecResult r = BytecodeVM::run(*inv.program, frame, host, limits_);
+            if (!r.ok()) {
+                return ActiveValidationResult{
+                    false,
+                    r.error,
+                    inv.name,
+                    "Invariant evaluation failed",
+                };
+            }
+            if (r.value.tag() != ValueTag::Bool) {
+                return ActiveValidationResult{
+                    false,
+                    ErrorCode::TypeMismatch,
+                    inv.name,
+                    "Invariant did not return a bool",
+                };
+            }
+            if (!r.value.as_bool()) {
+                return ActiveValidationResult{
+                    false,
+                    ErrorCode::DomainValidationFailed,
+                    inv.name,
+                    "Invariant violated",
+                };
+            }
+        }
+
+        return ActiveValidationResult{true, ErrorCode::Ok, {}, {}};
+    } catch (...) {
+        return ActiveValidationResult{
+            false,
+            ErrorCode::WireDecodeError,
+            {},
+            "Exception during ActiveType validation",
+        };
+    }
+}
+
+ExecResult ActiveType::eval_property(lite3cpp::BufferView view,
+                                     std::string_view prop_name,
+                                     EvalFrame& frame,
+                                     lite3cpp::BufferView ctx) const noexcept {
+    ExecResult err;
+    err.signal = ExecSignal::Error;
+    err.value = Value::null();
+    err.error = ErrorCode::WireDecodeError;
+    err.error_node = kInvalidNode;
+
+    try {
+        if (!is_valid_object_view(view)) {
+            return err;
+        }
+        if (!ctx.empty() && !is_valid_object_view(ctx)) {
+            return err;
+        }
+
+        const auto it = property_index_.find(prop_name);
+        if (it == property_index_.end()) {
+            err.error = ErrorCode::UnknownOp;
+            return err;
+        }
+
+        const CompiledNamedProgram& prop = compiled_properties_[it->second];
+        if (!prop.program) {
+            err.error = ErrorCode::MissingHandler;
+            return err;
+        }
+
+        frame.reset();
+        LensContext lctx{view, nullptr, ctx};
+        HostContext host;
+        host.set(kLensContextHostSlot, &lctx);
+
+        return BytecodeVM::run(*prop.program, frame, host, limits_);
+    } catch (...) {
+        return err;
+    }
+}
+
+// ============================================================================
+// ActiveTypeRegistry
+// ============================================================================
+
+bool ActiveTypeRegistry::register_type(std::shared_ptr<const ActiveType> type) {
+    if (!type || type->name().empty() || type->version().empty()) {
+        return false;
+    }
+
+    std::unique_lock lock(mu_);
+    const std::string& qname = type->qualified_name();
+
+    if (auto old_it = by_name_ver_.find(qname); old_it != by_name_ver_.end()) {
+        const auto old_type = old_it->second;
+        const uint64_t old_fp = old_type->type_fingerprint();
+        old_it->second = type;
+
+        if (auto fp_it = by_fp_.find(old_fp); fp_it != by_fp_.end() && fp_it->second == old_type) {
+            by_fp_.erase(fp_it);
+            for (const auto& [k, v] : by_name_ver_) {
+                if (v->type_fingerprint() == old_fp) {
+                    by_fp_[old_fp] = v;
+                    break;
+                }
+            }
+        }
+    } else {
+        by_name_ver_.emplace(qname, type);
+    }
+
+    by_fp_[type->type_fingerprint()] = type;
+
+    auto lat_it = latest_by_name_.find(type->name());
+    if (lat_it == latest_by_name_.end() ||
+        compare_versions(type->version(), lat_it->second->version()) >= 0) {
+        latest_by_name_[type->name()] = type;
+    }
+
+    return true;
+}
+
+bool ActiveTypeRegistry::unregister_type(std::string_view name, std::string_view version) {
+    if (name.empty() || version.empty()) {
+        return false;
+    }
+
+    std::unique_lock lock(mu_);
+
+    std::array<char, 128> stack_buf{};
+    std::string heap_buf;
+    std::string_view qname;
+    const size_t total = name.size() + 1 + version.size();
+    if (total <= stack_buf.size()) {
+        std::memcpy(stack_buf.data(), name.data(), name.size());
+        stack_buf[name.size()] = '@';
+        std::memcpy(stack_buf.data() + name.size() + 1, version.data(), version.size());
+        qname = std::string_view(stack_buf.data(), total);
+    } else {
+        heap_buf.reserve(total);
+        heap_buf.append(name);
+        heap_buf.push_back('@');
+        heap_buf.append(version);
+        qname = heap_buf;
+    }
+
+    auto it = by_name_ver_.find(qname);
+    if (it == by_name_ver_.end()) {
+        return false;
+    }
+
+    const std::shared_ptr<const ActiveType> removed = std::move(it->second);
+    by_name_ver_.erase(it);
+
+    const uint64_t fp = removed->type_fingerprint();
+    if (auto fp_it = by_fp_.find(fp); fp_it != by_fp_.end() && fp_it->second == removed) {
+        by_fp_.erase(fp_it);
+        for (const auto& [k, v] : by_name_ver_) {
+            if (v->type_fingerprint() == fp) {
+                by_fp_[fp] = v;
+                break;
+            }
+        }
+    }
+
+    auto lat_it = latest_by_name_.find(name);
+    if (lat_it != latest_by_name_.end() && lat_it->second == removed) {
+        std::shared_ptr<const ActiveType> best;
+        for (const auto& [k, v] : by_name_ver_) {
+            if (v->name() == name) {
+                if (!best || compare_versions(v->version(), best->version()) > 0) {
+                    best = v;
+                }
+            }
+        }
+        if (best) {
+            lat_it->second = std::move(best);
+        } else {
+            latest_by_name_.erase(lat_it);
+        }
+    }
+
+    return true;
+}
+
+std::shared_ptr<const ActiveType> ActiveTypeRegistry::find_by_name_version(
+    std::string_view name_version) const {
+    std::shared_lock lock(mu_);
+    const auto it = by_name_ver_.find(name_version);
+    return it != by_name_ver_.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<const ActiveType> ActiveTypeRegistry::find_by_name_version(
+    std::string_view name,
+    std::string_view version) const {
+    if (name.empty() || version.empty()) {
+        return nullptr;
+    }
+    std::array<char, 128> stack_buf{};
+    const size_t total = name.size() + 1 + version.size();
+    if (total <= stack_buf.size()) {
+        std::memcpy(stack_buf.data(), name.data(), name.size());
+        stack_buf[name.size()] = '@';
+        std::memcpy(stack_buf.data() + name.size() + 1, version.data(), version.size());
+        return find_by_name_version(std::string_view(stack_buf.data(), total));
+    }
+    std::string heap_buf;
+    heap_buf.reserve(total);
+    heap_buf.append(name);
+    heap_buf.push_back('@');
+    heap_buf.append(version);
+    return find_by_name_version(heap_buf);
+}
+
+std::shared_ptr<const ActiveType> ActiveTypeRegistry::find_latest(std::string_view name) const {
+    std::shared_lock lock(mu_);
+    const auto it = latest_by_name_.find(name);
+    return it != latest_by_name_.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<const ActiveType> ActiveTypeRegistry::find_by_fingerprint(uint64_t fp) const {
+    std::shared_lock lock(mu_);
+    const auto it = by_fp_.find(fp);
+    return it != by_fp_.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<const ActiveType> ActiveTypeRegistry::resolve_from_buffer(
+    lite3cpp::BufferView view) const {
+    try {
+        if (!is_valid_object_view(view)) {
+            return nullptr;
+        }
+        static const HashedKey kHkFp("__fp");
+        static const HashedKey kHkType("__type");
+
+        const auto fp_opt = view.try_get_i64(0, kHkFp);
+        std::shared_lock lock(mu_);
+        if (fp_opt.has_value()) {
+            const auto it = by_fp_.find(static_cast<uint64_t>(*fp_opt));
+            if (it != by_fp_.end()) {
+                return it->second;
+            }
+        }
+
+        const auto type_opt = view.try_get_str(0, kHkType);
+        if (type_opt.has_value() && !type_opt->empty()) {
+            if (type_opt->find('@') != std::string_view::npos) {
+                const auto it = by_name_ver_.find(*type_opt);
+                if (it != by_name_ver_.end()) {
+                    return it->second;
+                }
+            } else {
+                const auto it = latest_by_name_.find(*type_opt);
+                if (it != latest_by_name_.end()) {
+                    return it->second;
+                }
+            }
+        }
+        return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+std::vector<std::shared_ptr<const ActiveType>> ActiveTypeRegistry::list_types() const {
+    std::shared_lock lock(mu_);
+    std::vector<std::shared_ptr<const ActiveType>> out;
+    out.reserve(by_name_ver_.size());
+    for (const auto& [k, v] : by_name_ver_) {
+        out.push_back(v);
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+        return a->qualified_name() < b->qualified_name();
+    });
+    return out;
+}
+
+size_t ActiveTypeRegistry::size() const {
+    std::shared_lock lock(mu_);
+    return by_name_ver_.size();
+}
+
+void ActiveTypeRegistry::clear() {
+    std::unique_lock lock(mu_);
+    by_name_ver_.clear();
+    by_fp_.clear();
+    latest_by_name_.clear();
 }
 
 }  // namespace dendron

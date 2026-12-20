@@ -793,3 +793,671 @@ TEST(active_handlers_zero_alloc_steady_state) {
     g_counting.store(false, std::memory_order_relaxed);
     ASSERT_EQ(g_allocs.load(std::memory_order_relaxed), 0u);
 }
+
+TEST(active_type_shape_invariants_properties_and_mixins) {
+    auto schema = default_active_schema();
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    auto make_str_lit = [&](AstBuilder& b, std::string_view s) {
+        return b.node(op("core.literal.str"), NodeCategory::Expr)
+            .attr("value", Value::from_string_view(s))
+            .build();
+    };
+    auto make_i64_lit = [&](AstBuilder& b, int64_t v) {
+        return b.node(op("core.literal.i64"), NodeCategory::Expr)
+            .attr("value", Value::from_i64(v))
+            .build();
+    };
+    auto make_get = [&](AstBuilder& b, std::string_view path) {
+        return b.node(op("lite3.lens.get"), NodeCategory::Expr)
+            .attr("path", Value::from_string_view(path))
+            .build();
+    };
+    auto make_has = [&](AstBuilder& b, std::string_view path) {
+        return b.node(op("lite3.lens.has"), NodeCategory::Expr)
+            .attr("path", Value::from_string_view(path))
+            .build();
+    };
+    auto make_field = [](std::string name,
+                         TypeId type,
+                         bool required = false,
+                         std::vector<std::string> enums = {},
+                         std::optional<int64_t> min_i = std::nullopt,
+                         std::optional<int64_t> max_i = std::nullopt,
+                         std::optional<double> min_f = std::nullopt,
+                         std::optional<double> max_f = std::nullopt) {
+        FieldSpec f;
+        f.name = std::move(name);
+        f.type = type;
+        f.required = required;
+        f.enum_values = std::move(enums);
+        f.min_i64 = min_i;
+        f.max_i64 = max_i;
+        f.min_f64 = min_f;
+        f.max_f64 = max_f;
+        return f;
+    };
+
+    // 1. Define base mixin traits.Timestamped@1 and derived mixin traits.Auditable@1 (transitive!)
+    ActiveTypeDef ts_def;
+    ts_def.name = "traits.Timestamped";
+    ts_def.version = "1";
+    ts_def.fields.push_back(make_field("created_us", kTypeInt64, false, {}, 0));
+    auto ts_res = ActiveType::compile(ts_def, nullptr, schema);
+    ASSERT_TRUE(ts_res.ok());
+
+    ActiveTypeRegistry reg;
+    ASSERT_TRUE(reg.register_type(ts_res.value()));
+
+    ActiveTypeDef auditable_def;
+    auditable_def.name = "traits.Auditable";
+    auditable_def.version = "1";
+    auditable_def.description = "Auditable trait";
+    auditable_def.mixins = {"traits.Timestamped"};  // latest resolution without @ver
+    auditable_def.fields.push_back(make_field("meta.actor", kTypeString, true));
+    auditable_def.fields.push_back(
+        make_field("meta.region", kTypeString, false, {"us-east-1", "eu-west-1", "ap-south-1"}));
+
+    // Mixin property: has_actor := has("meta.actor")
+    {
+        AstBuilder b;
+        b.add_root(make_has(b, "meta.actor"));
+        auditable_def.properties.emplace_back("has_actor", b.finish());
+    }
+    // Mixin invariant: actor_nonempty := get("meta.actor") != ""
+    {
+        AstBuilder b;
+        NodeId neq = b.node(op("core.cmp.neq"), NodeCategory::Expr)
+                         .child(make_get(b, "meta.actor"))
+                         .child(make_str_lit(b, ""))
+                         .build();
+        b.add_root(neq);
+        auditable_def.invariants.emplace_back("actor_nonempty", b.finish());
+    }
+
+    auto auditable_res = ActiveType::compile(auditable_def, &reg, schema);
+    ASSERT_TRUE(auditable_res.ok());
+    auto auditable = auditable_res.value();
+    ASSERT_EQ(auditable->qualified_name(), "traits.Auditable@1");
+    ASSERT_NE(auditable->type_fingerprint(), 0u);
+    ASSERT_TRUE(reg.register_type(auditable));
+
+    // 2. Define concrete demo.Sample@1 mixing in traits.Auditable@1 and traits.Timestamped@1 (diamond DAG!)
+    ActiveTypeDef sample_def;
+    sample_def.name = "demo.Sample";
+    sample_def.version = "1";
+    sample_def.mixins = {"traits.Auditable@1", "traits.Timestamped@1"};
+    sample_def.fields.push_back(make_field("status", kTypeString, true, {"open", "closed"}));
+    sample_def.fields.push_back(make_field("amount", kTypeInt64, true, {}, 0, 1000));
+    sample_def.fields.push_back(make_field("discount", kTypeInt64, false, {}, 0));
+    sample_def.fields.push_back(
+        make_field("score", kTypeFloat64, false, {}, std::nullopt, std::nullopt, 0.0, 100.0));
+    // Narrow mixin field meta.region to required and restrict enum
+    sample_def.fields.push_back(
+        make_field("meta.region", kTypeString, true, {"us-east-1", "eu-west-1"}));
+
+    // Cross-field invariant: (!has("discount")) || (get("discount") <= get("amount"))
+    {
+        AstBuilder b;
+        NodeId no_disc = b.node(op("core.logic.not"), NodeCategory::Expr)
+                             .child(make_has(b, "discount"))
+                             .build();
+        NodeId le = b.node(op("core.cmp.lte"), NodeCategory::Expr)
+                        .child(make_get(b, "discount"))
+                        .child(make_get(b, "amount"))
+                        .build();
+        NodeId ok = b.node(op("core.logic.any_of"), NodeCategory::Expr)
+                        .child(no_disc)
+                        .child(le)
+                        .build();
+        b.add_root(ok);
+        sample_def.invariants.emplace_back("discount_le_amount", b.finish());
+    }
+
+    // Computed property using core.logic.ite: tier := (get("amount") >= 500) ? "high" : "normal"
+    {
+        AstBuilder b;
+        NodeId cond = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                          .child(make_get(b, "amount"))
+                          .child(make_i64_lit(b, 500))
+                          .build();
+        NodeId ite = b.node(op("core.logic.ite"), NodeCategory::Expr)
+                         .child(cond)
+                         .child(make_str_lit(b, "high"))
+                         .child(make_str_lit(b, "normal"))
+                         .build();
+        b.add_root(ite);
+        sample_def.properties.emplace_back("tier", b.finish());
+    }
+    // Computed property referencing inherited mixin property via lite3.active.prop
+    {
+        AstBuilder b;
+        NodeId p_actor = b.node(op("lite3.active.prop"), NodeCategory::Expr)
+                             .attr("name", Value::from_string("has_actor"))
+                             .build();
+        NodeId high = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                          .child(b.node(op("lite3.active.prop"), NodeCategory::Expr)
+                                     .attr("name", Value::from_string("tier"))
+                                     .build())
+                          .child(make_str_lit(b, "high"))
+                          .build();
+        NodeId both = b.node(op("core.logic.all_of"), NodeCategory::Expr)
+                          .child(p_actor)
+                          .child(high)
+                          .build();
+        b.add_root(both);
+        sample_def.properties.emplace_back("audited_high", b.finish());
+    }
+
+    auto sample_res = ActiveType::compile(sample_def, &reg, schema);
+    ASSERT_TRUE(sample_res.ok());
+    auto sample = sample_res.value();
+    ASSERT_EQ(sample->qualified_name(), "demo.Sample@1");
+
+    // Deterministic fingerprint check
+    auto sample_res2 = ActiveType::compile(sample_def, &reg, schema);
+    ASSERT_TRUE(sample_res2.ok());
+    ASSERT_EQ(sample->type_fingerprint(), sample_res2.value()->type_fingerprint());
+
+    // Changing any field changes fingerprint
+    ActiveTypeDef modified_def = sample_def;
+    modified_def.fields[1].max_i64 = 2000;
+    auto modified_res = ActiveType::compile(modified_def, &reg, schema);
+    ASSERT_TRUE(modified_res.ok());
+    ASSERT_NE(sample->type_fingerprint(), modified_res.value()->type_fingerprint());
+
+    // Helper to build a valid Lite3 object
+    auto make_valid_buf = []() {
+        lite3cpp::Buffer b(512);
+        b.init_object();
+        const size_t meta = b.set_obj(0, hk("meta"));
+        b.set_str(meta, hk("actor"), "alice");
+        b.set_str(meta, hk("region"), "us-east-1");
+        b.set_str(0, hk("status"), "open");
+        b.set_i64(0, hk("amount"), 600);
+        b.set_i64(0, hk("discount"), 100);
+        b.set_f64(0, hk("score"), 87.5);
+        b.set_i64(0, hk("created_us"), 1234567);
+        return b;
+    };
+
+    EvalFrame frame;
+    {
+        auto b = make_valid_buf();
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_TRUE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::Ok);
+
+        auto vr = sample->validate(b.view(), frame);
+        ASSERT_TRUE(vr.ok);
+        ASSERT_EQ(vr.error, ErrorCode::Ok);
+
+        // Computed property (core.logic.ite) -> "high"
+        auto pr_tier = sample->eval_property(b.view(), "tier", frame);
+        ASSERT_TRUE(pr_tier.ok());
+        ASSERT_EQ(pr_tier.value.as_string_view(), "high");
+
+        // Inherited mixin property -> true
+        auto pr_actor = sample->eval_property(b.view(), "has_actor", frame);
+        ASSERT_TRUE(pr_actor.ok());
+        ASSERT_EQ(pr_actor.value.as_bool(), true);
+
+        // Composed property referencing both mixin property and own property -> true
+        auto pr_ah = sample->eval_property(b.view(), "audited_high", frame);
+        ASSERT_TRUE(pr_ah.ok());
+        ASSERT_EQ(pr_ah.value.as_bool(), true);
+
+        // Unknown property -> UnknownOp
+        auto pr_unknown = sample->eval_property(b.view(), "no_such_prop", frame);
+        ASSERT_FALSE(pr_unknown.ok());
+        ASSERT_EQ(pr_unknown.error, ErrorCode::UnknownOp);
+    }
+
+    // Lower amount -> "normal" tier; also test Int64 value accepted for kTypeFloat64 field
+    // and optional Null field passes while required Null fails
+    {
+        auto b = make_valid_buf();
+        b.set_i64(0, hk("amount"), 200);
+        b.set_i64(0, hk("score"), 50);
+        b.set_null(0, hk("created_us"));
+        auto vr = sample->validate(b.view(), frame);
+        ASSERT_TRUE(vr.ok);
+        auto pr_tier = sample->eval_property(b.view(), "tier", frame);
+        ASSERT_TRUE(pr_tier.ok());
+        ASSERT_EQ(pr_tier.value.as_string_view(), "normal");
+
+        // Transitive mixin field created_us min_i64=0 enforced
+        b.set_i64(0, hk("created_us"), -5);
+        auto sr_ts = sample->validate_shape(b.view());
+        ASSERT_FALSE(sr_ts.ok);
+        ASSERT_EQ(sr_ts.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(sr_ts.check_name, "created_us");
+    }
+
+    // Dotted field missing -> MissingRequiredAttr
+    {
+        lite3cpp::Buffer b(256);
+        b.init_object();
+        const size_t meta = b.set_obj(0, hk("meta"));
+        b.set_str(meta, hk("region"), "us-east-1");
+        b.set_str(0, hk("status"), "open");
+        b.set_i64(0, hk("amount"), 100);
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::MissingRequiredAttr);
+        ASSERT_EQ(sr.check_name, "meta.actor");
+    }
+
+    // Required field explicitly Null -> MissingRequiredAttr
+    {
+        auto b = make_valid_buf();
+        b.set_null(0, hk("status"));
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::MissingRequiredAttr);
+        ASSERT_EQ(sr.check_name, "status");
+    }
+
+    // Enum constraint failure (and narrowed mixin enum rejects "ap-south-1")
+    {
+        auto b = make_valid_buf();
+        b.set_str(0, hk("status"), "pending");
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::EnumConstraintViolation);
+        ASSERT_EQ(sr.check_name, "status");
+    }
+    {
+        auto b = make_valid_buf();
+        const size_t meta = b.get_obj(0, hk("meta"));
+        b.set_str(meta, hk("region"), "ap-south-1");
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::EnumConstraintViolation);
+        ASSERT_EQ(sr.check_name, "meta.region");
+    }
+
+    // Numeric min/max failures (i64 and f64)
+    {
+        auto b = make_valid_buf();
+        b.set_i64(0, hk("amount"), -1);
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(sr.check_name, "amount");
+    }
+    {
+        auto b = make_valid_buf();
+        b.set_i64(0, hk("amount"), 1001);
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(sr.check_name, "amount");
+    }
+    {
+        auto b = make_valid_buf();
+        b.set_f64(0, hk("score"), 100.5);
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(sr.check_name, "score");
+    }
+
+    // Cross-field invariant failure: discount > amount
+    {
+        auto b = make_valid_buf();
+        b.set_i64(0, hk("amount"), 100);
+        b.set_i64(0, hk("discount"), 150);
+        auto sr = sample->validate_shape(b.view());
+        ASSERT_TRUE(sr.ok);
+        auto vr = sample->validate(b.view(), frame);
+        ASSERT_FALSE(vr.ok);
+        ASSERT_EQ(vr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(vr.check_name, "discount_le_amount");
+    }
+
+    // Inherited mixin invariant failure: meta.actor == ""
+    {
+        auto b = make_valid_buf();
+        const size_t meta = b.get_obj(0, hk("meta"));
+        b.set_str(meta, hk("actor"), "");
+        auto vr = sample->validate(b.view(), frame);
+        ASSERT_FALSE(vr.ok);
+        ASSERT_EQ(vr.error, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(vr.check_name, "actor_nonempty");
+    }
+
+    // Malformed / non-Object root BufferView -> fail closed with WireDecodeError
+    {
+        const std::array<uint8_t, 4> tiny = {1, 2, 3, 4};
+        lite3cpp::BufferView bad(tiny.data(), tiny.size());
+        auto sr = sample->validate_shape(bad);
+        ASSERT_FALSE(sr.ok);
+        ASSERT_EQ(sr.error, ErrorCode::WireDecodeError);
+        auto vr = sample->validate(bad, frame);
+        ASSERT_FALSE(vr.ok);
+        ASSERT_EQ(vr.error, ErrorCode::WireDecodeError);
+        auto pr = sample->eval_property(bad, "tier", frame);
+        ASSERT_FALSE(pr.ok());
+        ASSERT_EQ(pr.error, ErrorCode::WireDecodeError);
+
+        // Also malformed ctx fails closed
+        auto valid_b = make_valid_buf();
+        auto vr_bad_ctx = sample->validate(valid_b.view(), frame, bad);
+        ASSERT_FALSE(vr_bad_ctx.ok);
+        ASSERT_EQ(vr_bad_ctx.error, ErrorCode::WireDecodeError);
+        auto pr_bad_ctx = sample->eval_property(valid_b.view(), "tier", frame, bad);
+        ASSERT_FALSE(pr_bad_ctx.ok());
+        ASSERT_EQ(pr_bad_ctx.error, ErrorCode::WireDecodeError);
+    }
+
+    // Non-bool invariant fails closed with TypeMismatch
+    {
+        ActiveTypeDef bad_inv_def;
+        bad_inv_def.name = "demo.NonBoolInv";
+        bad_inv_def.version = "1";
+        AstBuilder b;
+        b.add_root(make_i64_lit(b, 42));
+        bad_inv_def.invariants.emplace_back("not_a_bool", b.finish());
+        auto r = ActiveType::compile(bad_inv_def, nullptr, schema);
+        ASSERT_TRUE(r.ok());
+        auto obj = make_valid_buf();
+        auto vr = r.value()->validate(obj.view(), frame);
+        ASSERT_FALSE(vr.ok);
+        ASSERT_EQ(vr.error, ErrorCode::TypeMismatch);
+        ASSERT_EQ(vr.check_name, "not_a_bool");
+    }
+
+    // Mixin cycle rejection: direct self-cycle and 2-hop indirect cycle
+    {
+        ActiveTypeDef self_cyc;
+        self_cyc.name = "cycle.Self";
+        self_cyc.version = "1";
+        self_cyc.mixins = {"cycle.Self@1"};
+        auto r = ActiveType::compile(self_cyc, &reg, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::CycleDetected);
+    }
+    {
+        ActiveTypeRegistry cyc_reg;
+        ActiveTypeDef a_base;
+        a_base.name = "cycle.A";
+        a_base.version = "1";
+        auto a_res = ActiveType::compile(a_base, &cyc_reg, schema);
+        ASSERT_TRUE(a_res.ok());
+        ASSERT_TRUE(cyc_reg.register_type(a_res.value()));
+
+        ActiveTypeDef b_def;
+        b_def.name = "cycle.B";
+        b_def.version = "1";
+        b_def.mixins = {"cycle.A@1"};
+        auto b_res = ActiveType::compile(b_def, &cyc_reg, schema);
+        ASSERT_TRUE(b_res.ok());
+        ASSERT_TRUE(cyc_reg.register_type(b_res.value()));
+
+        ActiveTypeDef a_cyc;
+        a_cyc.name = "cycle.A";
+        a_cyc.version = "1";
+        a_cyc.mixins = {"cycle.B@1"};
+        auto cyc_res = ActiveType::compile(a_cyc, &cyc_reg, schema);
+        ASSERT_FALSE(cyc_res.ok());
+        ASSERT_EQ(cyc_res.diagnostics()[0].code, ErrorCode::CycleDetected);
+    }
+
+    // Missing mixin registry when mixins non-empty -> DomainValidationFailed
+    {
+        ActiveTypeDef missing_reg = sample_def;
+        auto r = ActiveType::compile(missing_reg, nullptr, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+
+    // Field type conflict between mixin (kTypeString) and concrete type (kTypeInt64) -> TypeMismatch
+    {
+        ActiveTypeDef conflict_def;
+        conflict_def.name = "demo.Conflict";
+        conflict_def.version = "1";
+        conflict_def.mixins = {"traits.Auditable@1"};
+        conflict_def.fields.push_back(make_field("meta.actor", kTypeInt64, true));
+        auto r = ActiveType::compile(conflict_def, &reg, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::TypeMismatch);
+    }
+
+    // Invalid FieldSpec cases -> DomainValidationFailed
+    {
+        ActiveTypeDef bad_field;
+        bad_field.name = "demo.BadField";
+        bad_field.version = "1";
+        bad_field.fields.push_back(make_field("a..b", kTypeString));
+        auto r = ActiveType::compile(bad_field, nullptr, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+    {
+        ActiveTypeDef bad_bounds;
+        bad_bounds.name = "demo.BadBounds";
+        bad_bounds.version = "1";
+        bad_bounds.fields.push_back(make_field("n", kTypeInt64, false, {}, 10, 5));
+        auto r = ActiveType::compile(bad_bounds, nullptr, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+    {
+        ActiveTypeDef bad_enum;
+        bad_enum.name = "demo.BadEnum";
+        bad_enum.version = "1";
+        bad_enum.fields.push_back(make_field("n", kTypeInt64, false, {"x"}));
+        auto r = ActiveType::compile(bad_enum, nullptr, schema);
+        ASSERT_FALSE(r.ok());
+        ASSERT_EQ(r.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+    }
+}
+
+TEST(active_type_zero_alloc_hot_path) {
+    auto schema = default_active_schema();
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    ActiveTypeDef def;
+    def.name = "perf.Record";
+    def.version = "1";
+    {
+        FieldSpec f;
+        f.name = "meta.region";
+        f.type = kTypeString;
+        f.required = true;
+        f.enum_values = {"us-east-1", "eu-west-1"};
+        def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "amount";
+        f.type = kTypeInt64;
+        f.required = true;
+        f.min_i64 = 0;
+        f.max_i64 = 100000;
+        def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "discount";
+        f.type = kTypeInt64;
+        f.required = false;
+        f.min_i64 = 0;
+        def.fields.push_back(std::move(f));
+    }
+
+    // Invariant: get("discount") <= get("amount")
+    {
+        AstBuilder b;
+        NodeId le = b.node(op("core.cmp.lte"), NodeCategory::Expr)
+                        .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                   .attr("path", Value::from_string("discount"))
+                                   .build())
+                        .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                   .attr("path", Value::from_string("amount"))
+                                   .build())
+                        .build();
+        b.add_root(le);
+        def.invariants.emplace_back("discount_le_amount", b.finish());
+    }
+    // Computed property: tier := (get("amount") >= 500) ? "high" : "normal"
+    {
+        AstBuilder b;
+        NodeId cond = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                          .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                     .attr("path", Value::from_string("amount"))
+                                     .build())
+                          .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                     .attr("value", Value::from_i64(500))
+                                     .build())
+                          .build();
+        NodeId ite = b.node(op("core.logic.ite"), NodeCategory::Expr)
+                         .child(cond)
+                         .child(b.node(op("core.literal.str"), NodeCategory::Expr)
+                                    .attr("value", Value::from_string("high"))
+                                    .build())
+                         .child(b.node(op("core.literal.str"), NodeCategory::Expr)
+                                    .attr("value", Value::from_string("normal"))
+                                    .build())
+                         .build();
+        b.add_root(ite);
+        def.properties.emplace_back("tier", b.finish());
+    }
+
+    auto compiled = ActiveType::compile(def, nullptr, schema);
+    ASSERT_TRUE(compiled.ok());
+    const auto& type = *compiled.value();
+
+    lite3cpp::Buffer buf(512);
+    buf.init_object();
+    const size_t meta = buf.set_obj(0, hk("meta"));
+    buf.set_str(meta, hk("region"), "us-east-1");
+    buf.set_i64(0, hk("amount"), 750);
+    buf.set_i64(0, hk("discount"), 50);
+    const lite3cpp::BufferView view = buf.view();
+
+    EvalFrame frame;
+    // Warmup
+    ASSERT_TRUE(type.validate(view, frame).ok);
+    auto warm_p = type.eval_property(view, "tier", frame);
+    ASSERT_TRUE(warm_p.ok());
+    ASSERT_EQ(warm_p.value.as_string_view(), "high");
+
+    g_allocs.store(0, std::memory_order_relaxed);
+    g_counting.store(true, std::memory_order_relaxed);
+    for (int i = 0; i < 10000; ++i) {
+        auto vr = type.validate(view, frame);
+        if (!vr.ok) {
+            g_counting.store(false, std::memory_order_relaxed);
+            ASSERT_TRUE(false);
+        }
+        auto pr = type.eval_property(view, "tier", frame);
+        if (!pr.ok() || pr.value.as_string_view() != "high") {
+            g_counting.store(false, std::memory_order_relaxed);
+            ASSERT_TRUE(false);
+        }
+    }
+    g_counting.store(false, std::memory_order_relaxed);
+    ASSERT_EQ(g_allocs.load(std::memory_order_relaxed), 0u);
+}
+
+TEST(active_type_registry_resolution) {
+    auto schema = default_active_schema();
+
+    ActiveTypeDef v1_def;
+    v1_def.name = "demo.Order";
+    v1_def.version = "1";
+    {
+        FieldSpec f;
+        f.name = "id";
+        f.type = kTypeString;
+        f.required = true;
+        v1_def.fields.push_back(std::move(f));
+    }
+    auto v1 = ActiveType::compile(v1_def, nullptr, schema).value();
+
+    ActiveTypeDef v2_def = v1_def;
+    v2_def.version = "2";
+    {
+        FieldSpec f;
+        f.name = "total";
+        f.type = kTypeInt64;
+        f.required = true;
+        v2_def.fields.push_back(std::move(f));
+    }
+    auto v2 = ActiveType::compile(v2_def, nullptr, schema).value();
+
+    ActiveTypeRegistry reg;
+    ASSERT_EQ(reg.size(), 0u);
+    ASSERT_FALSE(reg.register_type(nullptr));
+    ASSERT_TRUE(reg.register_type(v1));
+    ASSERT_TRUE(reg.register_type(v2));
+    ASSERT_EQ(reg.size(), 2u);
+
+    auto listed = reg.list_types();
+    ASSERT_EQ(listed.size(), 2u);
+
+    ASSERT_EQ(reg.find_by_name_version("demo.Order@1"), v1);
+    ASSERT_EQ(reg.find_by_name_version("demo.Order", "2"), v2);
+    ASSERT_EQ(reg.find_latest("demo.Order"), v2);
+    ASSERT_EQ(reg.find_by_fingerprint(v1->type_fingerprint()), v1);
+    ASSERT_EQ(reg.find_by_fingerprint(v2->type_fingerprint()), v2);
+    ASSERT_TRUE(reg.find_by_fingerprint(0x123456789ABCDEF0ULL) == nullptr);
+
+    // __fp takes precedence over __type
+    {
+        lite3cpp::Buffer b(256);
+        b.init_object();
+        b.set_i64(0, hk("__fp"), static_cast<int64_t>(v1->type_fingerprint()));
+        b.set_str(0, hk("__type"), "demo.Order@2");
+        ASSERT_EQ(reg.resolve_from_buffer(b.view()), v1);
+    }
+
+    // Unknown __fp falls back to __type
+    {
+        lite3cpp::Buffer b(256);
+        b.init_object();
+        b.set_i64(0, hk("__fp"), 12345);
+        b.set_str(0, hk("__type"), "demo.Order@2");
+        ASSERT_EQ(reg.resolve_from_buffer(b.view()), v2);
+    }
+
+    // __type with @version resolves exact version
+    {
+        lite3cpp::Buffer b(256);
+        b.init_object();
+        b.set_str(0, hk("__type"), "demo.Order@1");
+        ASSERT_EQ(reg.resolve_from_buffer(b.view()), v1);
+    }
+
+    // __type without @version resolves latest
+    {
+        lite3cpp::Buffer b(256);
+        b.init_object();
+        b.set_str(0, hk("__type"), "demo.Order");
+        ASSERT_EQ(reg.resolve_from_buffer(b.view()), v2);
+    }
+
+    // Untagged & malformed buffers -> nullptr
+    {
+        lite3cpp::Buffer b(128);
+        b.init_object();
+        b.set_str(0, hk("id"), "ord-1");
+        ASSERT_TRUE(reg.resolve_from_buffer(b.view()) == nullptr);
+        ASSERT_TRUE(reg.resolve_from_buffer(lite3cpp::BufferView{}) == nullptr);
+    }
+
+    // Unregister v2 -> latest falls back to v1
+    ASSERT_TRUE(reg.unregister_type("demo.Order", "2"));
+    ASSERT_FALSE(reg.unregister_type("demo.Order", "2"));
+    ASSERT_EQ(reg.size(), 1u);
+    ASSERT_EQ(reg.find_latest("demo.Order"), v1);
+    ASSERT_TRUE(reg.find_by_fingerprint(v2->type_fingerprint()) == nullptr);
+
+    // Clear empties everything
+    reg.clear();
+    ASSERT_EQ(reg.size(), 0u);
+    ASSERT_TRUE(reg.find_latest("demo.Order") == nullptr);
+    ASSERT_TRUE(reg.find_by_name_version("demo.Order@1") == nullptr);
+}

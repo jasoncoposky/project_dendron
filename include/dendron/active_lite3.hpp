@@ -235,6 +235,8 @@ public:
     std::shared_ptr<const ActiveType> find_by_fingerprint(uint64_t fp) const;
     std::shared_ptr<const ActiveType> resolve_from_buffer(lite3cpp::BufferView view) const;
     std::vector<std::shared_ptr<const ActiveType>> list_types() const;
+    size_t size() const;
+    void clear();
 
 private:
     mutable std::shared_mutex mu_;
