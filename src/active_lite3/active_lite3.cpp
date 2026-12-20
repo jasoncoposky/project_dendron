@@ -1134,11 +1134,11 @@ Result<void> validate_field_spec(const FieldSpec& spec, std::vector<std::string>
             ErrorCode::DomainValidationFailed,
             "Field '" + spec.name + "' specifies float64 bounds on an incompatible field type"));
     }
-    if ((spec.min_f64.has_value() && std::isnan(*spec.min_f64)) ||
-        (spec.max_f64.has_value() && std::isnan(*spec.max_f64))) {
+    if ((spec.min_f64.has_value() && !std::isfinite(*spec.min_f64)) ||
+        (spec.max_f64.has_value() && !std::isfinite(*spec.max_f64))) {
         return Result<void>::failure(make_error(
             ErrorCode::DomainValidationFailed,
-            "Field '" + spec.name + "' has NaN float bound"));
+            "Field '" + spec.name + "' has non-finite float bound"));
     }
     if (spec.min_f64.has_value() && spec.max_f64.has_value() && *spec.min_f64 > *spec.max_f64) {
         return Result<void>::failure(make_error(

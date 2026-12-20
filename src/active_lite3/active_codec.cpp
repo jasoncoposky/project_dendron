@@ -187,14 +187,6 @@ public:
         }
     }
 
-    void u64(uint64_t v) {
-        char buf[32];
-        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-        if (ec == std::errc{}) {
-            out_.append(buf, static_cast<size_t>(ptr - buf));
-        }
-    }
-
     bool f64(double v) {
         if (!std::isfinite(v)) {
             return false;
@@ -454,10 +446,10 @@ Result<FieldSpec> decode_field_spec(const Buffer& buf, BufferView view, size_t f
         }
         if (t == Type::Float64) {
             const auto v = buf.try_get_f64(f_ofs, hk);
-            if (!v.has_value() || std::isnan(*v)) {
+            if (!v.has_value() || !std::isfinite(*v)) {
                 return Result<void>::failure(make_error(
                     ErrorCode::WireDecodeError,
-                    prefix + " ('" + fs.name + "') invalid float64 '" + std::string(label) + "'"));
+                    prefix + " ('" + fs.name + "') non-finite float64 '" + std::string(label) + "'"));
             }
             dst = *v;
             return Result<void>::success();
@@ -1029,9 +1021,21 @@ Result<void> ActiveType::encode_lite3(lite3cpp::Buffer& out) const {
                     out.set_i64(f_ofs, kKeyMaxI64, *f.max_i64);
                 }
                 if (f.min_f64.has_value()) {
+                    if (!std::isfinite(*f.min_f64)) {
+                        out.clear();
+                        return Result<void>::failure(make_error(
+                            ErrorCode::WireDecodeError,
+                            "Non-finite min_f64 for field '" + f.name + "'"));
+                    }
                     out.set_f64(f_ofs, kKeyMinF64, *f.min_f64);
                 }
                 if (f.max_f64.has_value()) {
+                    if (!std::isfinite(*f.max_f64)) {
+                        out.clear();
+                        return Result<void>::failure(make_error(
+                            ErrorCode::WireDecodeError,
+                            "Non-finite max_f64 for field '" + f.name + "'"));
+                    }
                     out.set_f64(f_ofs, kKeyMaxF64, *f.max_f64);
                 }
             }
@@ -1192,9 +1196,6 @@ std::string ActiveType::export_schema_json() const {
     w.ch(',');
     w.key("type_fingerprint");
     w.str(format_fingerprint_hex(type_fingerprint_));
-    w.ch(',');
-    w.key("type_fingerprint_u64");
-    w.u64(type_fingerprint_);
     w.ch(',');
     w.key("description");
     w.str(src.description);

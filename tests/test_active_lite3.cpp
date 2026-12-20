@@ -3364,10 +3364,11 @@ TEST(active_type_json_and_lite3_codec_roundtrip) {
         ASSERT_EQ(*parsed.try_get_str(0, hk("description")), full_def.description);
         ASSERT_TRUE(parsed.try_get_str(0, hk("type_fingerprint")).has_value());
         const std::string_view fp_hex = *parsed.try_get_str(0, hk("type_fingerprint"));
-        ASSERT_EQ(fp_hex.size(), 18u);
-        ASSERT_EQ(fp_hex.substr(0, 2), "0x");
-        ASSERT_EQ(static_cast<uint64_t>(*parsed.try_get_i64(0, hk("type_fingerprint_u64"))),
-                  orig->type_fingerprint());
+        char expected_fp[20];
+        std::snprintf(expected_fp, sizeof(expected_fp), "0x%016llx",
+                      static_cast<unsigned long long>(orig->type_fingerprint()));
+        ASSERT_EQ(fp_hex, std::string_view(expected_fp));
+        ASSERT_EQ(parsed.get_type_noexcept(0, hk("type_fingerprint_u64")), lite3cpp::Type::Invalid);
         ASSERT_EQ(*parsed.try_get_bool(0, hk("has_constructor")), true);
 
         const auto fields_arr = parsed.try_get_arr(0, hk("fields"));
@@ -3450,18 +3451,53 @@ TEST(active_type_json_and_lite3_codec_roundtrip) {
         arr_buf.init_array();
         ASSERT_FALSE(ActiveType::compile_lite3(arr_buf, nullptr, schema).ok());
 
-        // Non-finite min_f64 rejected on encode_json
-        ActiveTypeDef inf_def;
-        inf_def.name = "a.Inf";
-        inf_def.version = "1";
-        FieldSpec inf_f;
-        inf_f.name = "x";
-        inf_f.type = kTypeFloat64;
-        inf_f.max_f64 = std::numeric_limits<double>::infinity();
-        inf_def.fields.push_back(inf_f);
-        auto inf_ty = ActiveType::compile(inf_def, nullptr, schema);
-        ASSERT_TRUE(inf_ty.ok());
-        ASSERT_FALSE(inf_ty.value()->encode_json().ok());
+        // Non-finite float bounds (+Inf, -Inf, NaN) rejected by both ActiveType::compile and compile_lite3
+        const std::array<double, 3> bad_floats = {
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
+            std::numeric_limits<double>::quiet_NaN(),
+        };
+        for (double bad_v : bad_floats) {
+            ActiveTypeDef bad_min_def;
+            bad_min_def.name = "a.NonFiniteMin";
+            bad_min_def.version = "1";
+            FieldSpec fmin;
+            fmin.name = "x";
+            fmin.type = kTypeFloat64;
+            fmin.min_f64 = bad_v;
+            bad_min_def.fields.push_back(fmin);
+            auto r_min = ActiveType::compile(bad_min_def, nullptr, schema);
+            ASSERT_FALSE(r_min.ok());
+            ASSERT_EQ(r_min.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+
+            ActiveTypeDef bad_max_def;
+            bad_max_def.name = "a.NonFiniteMax";
+            bad_max_def.version = "1";
+            FieldSpec fmax;
+            fmax.name = "x";
+            fmax.type = kTypeFloat64;
+            fmax.max_f64 = bad_v;
+            bad_max_def.fields.push_back(fmax);
+            auto r_max = ActiveType::compile(bad_max_def, nullptr, schema);
+            ASSERT_FALSE(r_max.ok());
+            ASSERT_EQ(r_max.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+
+            // Hand-crafted Lite3 buffers with non-finite min_f64 / max_f64 fail closed with WireDecodeError
+            for (std::string_view bound_key : {std::string_view("min_f64"), std::string_view("max_f64")}) {
+                lite3cpp::Buffer bad_l3(256);
+                bad_l3.init_object();
+                bad_l3.set_str(0, hk("name"), "a.NonFiniteL3");
+                bad_l3.set_str(0, hk("version"), "1");
+                const size_t f_arr = bad_l3.set_arr(0, hk("fields"));
+                const size_t f_obj = bad_l3.arr_append_obj(f_arr);
+                bad_l3.set_str(f_obj, hk("name"), "x");
+                bad_l3.set_str(f_obj, hk("type"), "f64");
+                bad_l3.set_f64(f_obj, hk(bound_key), bad_v);
+                auto l3_res = ActiveType::compile_lite3(bad_l3, nullptr, schema);
+                ASSERT_FALSE(l3_res.ok());
+                ASSERT_EQ(l3_res.diagnostics()[0].code, ErrorCode::WireDecodeError);
+            }
+        }
 
         // Custom ExecLimits forwarded through compile_json and compile_lite3
         ExecLimits custom_limits;
