@@ -7,6 +7,7 @@
 #include "test_main.hpp"
 
 #include "buffer.hpp"
+#include "json.hpp"
 #include "utils/hash.hpp"
 
 #include <array>
@@ -2950,5 +2951,826 @@ TEST(active_type_constructor_methods_guards_and_migration) {
         ASSERT_EQ(cr.error, ErrorCode::TypeMismatch);
         ASSERT_EQ(cr.check_name, "init");
         ASSERT_EQ(out.size(), 0u);
+    }
+}
+
+TEST(active_type_json_and_lite3_codec_roundtrip) {
+    auto schema = default_active_schema();
+    ASSERT_TRUE(schema != nullptr);
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    auto lit_i64 = [&](AstBuilder& b, int64_t v) {
+        return b.node(op("core.literal.i64"), NodeCategory::Expr)
+            .attr("value", Value::from_i64(v))
+            .build();
+    };
+    auto lit_str = [&](AstBuilder& b, std::string_view s) {
+        return b.node(op("core.literal.str"), NodeCategory::Expr)
+            .attr("value", Value::from_string(std::string(s)))
+            .build();
+    };
+    auto lit_bool = [&](AstBuilder& b, bool v) {
+        return b.node(op("core.literal.bool"), NodeCategory::Expr)
+            .attr("value", Value::from_bool(v))
+            .build();
+    };
+    auto get_p = [&](AstBuilder& b, std::string_view p) {
+        return b.node(op("lite3.lens.get"), NodeCategory::Expr)
+            .attr("path", Value::from_string(std::string(p)))
+            .build();
+    };
+    auto ctx_get_p = [&](AstBuilder& b, std::string_view p) {
+        return b.node(op("lite3.lens.ctx_get"), NodeCategory::Expr)
+            .attr("path", Value::from_string(std::string(p)))
+            .build();
+    };
+    auto set_k = [&](AstBuilder& b, std::string_view k, NodeId val) {
+        return b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+            .attr("key", Value::from_string(std::string(k)))
+            .child(val)
+            .build();
+    };
+
+    // 1. Define a base mixin type (Audited@1) to verify mixin flattening roundtrip
+    ActiveTypeDef mixin_def;
+    mixin_def.name = "common.Audited";
+    mixin_def.version = "1";
+    mixin_def.description = "Audit mixin";
+    {
+        FieldSpec f;
+        f.name = "epoch";
+        f.type = kTypeInt64;
+        f.required = true;
+        f.min_i64 = 0;
+        f.max_i64 = 1000000;
+        mixin_def.fields.push_back(std::move(f));
+    }
+    {
+        AstBuilder b;
+        NodeId gte = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                         .child(b.node(op("lite3.active.new_get"), NodeCategory::Expr)
+                                    .attr("path", Value::from_string("epoch"))
+                                    .build())
+                         .child(b.node(op("lite3.active.old_get"), NodeCategory::Expr)
+                                    .attr("path", Value::from_string("epoch"))
+                                    .build())
+                         .build();
+        b.add_root(gte);
+        mixin_def.transition_guards.emplace_back("epoch_monotonic", b.finish());
+    }
+
+    auto mixin_res = ActiveType::compile(mixin_def, nullptr, schema);
+    ASSERT_TRUE(mixin_res.ok());
+    ActiveTypeRegistry mixin_reg;
+    ASSERT_TRUE(mixin_reg.register_type(mixin_res.value()));
+
+    // 2. Define a comprehensive ActiveTypeDef covering all 8 field types, dotted path,
+    //    enum, min/max, invariants, properties, guards, constructor, methods, migrations,
+    //    special JSON escape chars in description, AND mixin composition.
+    ActiveTypeDef full_def;
+    full_def.name = "clinical.Study";
+    full_def.version = "2";
+    full_def.description = "Study \"Alpha\" \\ line1\nline2\tend";
+    full_def.mixins.push_back("common.Audited@1");
+
+    // All 8 field types + dotted path
+    {
+        FieldSpec f;
+        f.name = "status";
+        f.type = kTypeString;
+        f.required = true;
+        f.enum_values = {"draft", "active", "closed"};
+        full_def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "score";
+        f.type = kTypeFloat64;
+        f.required = true;
+        f.min_f64 = 0.0;
+        f.max_f64 = 100.5;
+        full_def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "enrolled";
+        f.type = kTypeBool;
+        f.required = true;
+        full_def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "digest";
+        f.type = kTypeBytes;
+        f.required = false;
+        full_def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "tags";
+        f.type = kTypeList;
+        f.required = false;
+        full_def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "meta";
+        f.type = kTypeMap;
+        f.required = false;
+        full_def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "meta.region";
+        f.type = kTypeString;
+        f.required = false;
+        full_def.fields.push_back(std::move(f));
+    }
+    {
+        FieldSpec f;
+        f.name = "extra";
+        f.type = kTypeAny;
+        f.required = false;
+        full_def.fields.push_back(std::move(f));
+    }
+
+    // Property: is_active := status == "active"
+    {
+        AstBuilder b;
+        NodeId eq = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                        .child(get_p(b, "status"))
+                        .child(lit_str(b, "active"))
+                        .build();
+        b.add_root(eq);
+        full_def.properties.emplace_back("is_active", b.finish());
+    }
+
+    // Invariant: active_requires_enrolled := (!prop("is_active")) || enrolled
+    {
+        AstBuilder b;
+        NodeId p = b.node(op("lite3.active.prop"), NodeCategory::Expr)
+                       .attr("name", Value::from_string("is_active"))
+                       .build();
+        NodeId not_p = b.node(op("core.logic.not"), NodeCategory::Expr).child(p).build();
+        NodeId any = b.node(op("core.logic.any_of"), NodeCategory::Expr)
+                         .child(not_p)
+                         .child(get_p(b, "enrolled"))
+                         .build();
+        b.add_root(any);
+        full_def.invariants.emplace_back("active_requires_enrolled", b.finish());
+    }
+
+    // Transition guard: no_reopen_closed := (old_get("status") != "closed") || (new_get("status") == "closed")
+    {
+        AstBuilder b;
+        NodeId old_s = b.node(op("lite3.active.old_get"), NodeCategory::Expr)
+                           .attr("path", Value::from_string("status"))
+                           .build();
+        NodeId new_s = b.node(op("lite3.active.new_get"), NodeCategory::Expr)
+                           .attr("path", Value::from_string("status"))
+                           .build();
+        NodeId not_closed = b.node(op("core.cmp.neq"), NodeCategory::Expr)
+                                .child(old_s)
+                                .child(lit_str(b, "closed"))
+                                .build();
+        NodeId stays_closed = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                                  .child(new_s)
+                                  .child(lit_str(b, "closed"))
+                                  .build();
+        NodeId any = b.node(op("core.logic.any_of"), NodeCategory::Expr)
+                         .child(not_closed)
+                         .child(stays_closed)
+                         .build();
+        b.add_root(any);
+        full_def.transition_guards.emplace_back("no_reopen_closed", b.finish());
+    }
+
+    // Constructor with precondition + body
+    {
+        ActiveMethodDef ctor;
+        ctor.name = "init_study";
+        ctor.description = "Initializes a new study";
+        {
+            AstBuilder b;
+            NodeId gte = b.node(op("core.cmp.gte"), NodeCategory::Expr)
+                             .child(ctx_get_p(b, "score"))
+                             .child(b.node(op("core.literal.f64"), NodeCategory::Expr)
+                                        .attr("value", Value::from_f64(0.0))
+                                        .build())
+                             .build();
+            b.add_root(gte);
+            ctor.precondition = b.finish();
+        }
+        {
+            AstBuilder b;
+            NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                             .child(set_k(b, "status", lit_str(b, "draft")))
+                             .child(set_k(b, "score", ctx_get_p(b, "score")))
+                             .child(set_k(b, "enrolled", lit_bool(b, true)))
+                             .child(set_k(b, "epoch", lit_i64(b, 1)))
+                             .build();
+            b.add_root(seq);
+            ctor.body = b.finish();
+        }
+        full_def.constructor = std::move(ctor);
+    }
+
+    // Method 1: activate (with precondition + description)
+    {
+        ActiveMethodDef m;
+        m.name = "activate";
+        m.description = "Transition draft -> active";
+        {
+            AstBuilder b;
+            NodeId eq = b.node(op("core.cmp.eq"), NodeCategory::Expr)
+                            .child(get_p(b, "status"))
+                            .child(lit_str(b, "draft"))
+                            .build();
+            b.add_root(eq);
+            m.precondition = b.finish();
+        }
+        {
+            AstBuilder b;
+            NodeId cp = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+            NodeId s_st = set_k(b, "status", lit_str(b, "active"));
+            NodeId s_ep = set_k(b, "epoch",
+                                b.node(op("core.arith.add"), NodeCategory::Expr)
+                                    .child(get_p(b, "epoch"))
+                                    .child(lit_i64(b, 1))
+                                    .build());
+            NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                             .child(cp)
+                             .child(s_st)
+                             .child(s_ep)
+                             .build();
+            b.add_root(seq);
+            m.body = b.finish();
+        }
+        full_def.methods.push_back(std::move(m));
+    }
+
+    // Method 2: close (without precondition)
+    {
+        ActiveMethodDef m;
+        m.name = "close";
+        m.description = "Close the study";
+        {
+            AstBuilder b;
+            NodeId cp = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+            NodeId s_st = set_k(b, "status", lit_str(b, "closed"));
+            NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                             .child(cp)
+                             .child(s_st)
+                             .build();
+            b.add_root(seq);
+            m.body = b.finish();
+        }
+        full_def.methods.push_back(std::move(m));
+    }
+
+    // Migration from "1" -> "2"
+    {
+        AstBuilder b;
+        NodeId cp = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+        NodeId s_en = b.node(op("lite3.lens.set_if_missing"), NodeCategory::Stmt)
+                          .attr("key", Value::from_string("enrolled"))
+                          .child(lit_bool(b, true))
+                          .build();
+        NodeId seq = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                         .child(cp)
+                         .child(s_en)
+                         .build();
+        b.add_root(seq);
+        full_def.migrations.emplace_back("1", b.finish());
+    }
+
+    auto orig_res = ActiveType::compile(full_def, &mixin_reg, schema);
+    ASSERT_TRUE(orig_res.ok());
+    const auto orig = orig_res.value();
+
+    // 3. JSON roundtrip (standalone, WITHOUT mixin_registry!)
+    auto json_res = orig->encode_json();
+    ASSERT_TRUE(json_res.ok());
+    const std::string& encoded_json = json_res.value();
+    ASSERT_FALSE(encoded_json.empty());
+
+    auto from_json_res = ActiveType::compile_json(encoded_json, nullptr, schema);
+    ASSERT_TRUE(from_json_res.ok());
+    const auto from_json = from_json_res.value();
+    ASSERT_EQ(from_json->type_fingerprint(), orig->type_fingerprint());
+    ASSERT_EQ(from_json->qualified_name(), orig->qualified_name());
+    ASSERT_EQ(from_json->description(), orig->description());
+
+    // 4. Lite3 binary roundtrip (standalone, WITHOUT mixin_registry!)
+    lite3cpp::Buffer encoded_lite3(4096);
+    auto lite3_enc_res = orig->encode_lite3(encoded_lite3);
+    ASSERT_TRUE(lite3_enc_res.ok());
+    ASSERT_GT(encoded_lite3.size(), 0u);
+
+    auto from_lite3_res = ActiveType::compile_lite3(encoded_lite3, nullptr, schema);
+    ASSERT_TRUE(from_lite3_res.ok());
+    const auto from_lite3 = from_lite3_res.value();
+    ASSERT_EQ(from_lite3->type_fingerprint(), orig->type_fingerprint());
+    ASSERT_EQ(from_lite3->qualified_name(), orig->qualified_name());
+    ASSERT_EQ(from_lite3->description(), orig->description());
+
+    // 5. Execute identically on live objects across orig, from_json, and from_lite3
+    auto verify_live_execution = [&](const ActiveType& ty) {
+        EvalFrame frame;
+        lite3cpp::Buffer args(128);
+        args.init_object();
+        args.set_f64(0, hk("score"), 88.25);
+
+        lite3cpp::Buffer obj1(512);
+        auto cr = ty.create_object(obj1, frame, args.view(), true);
+        ASSERT_TRUE(cr.ok);
+        ASSERT_EQ(*obj1.try_get_str(0, hk("status")), "draft");
+        ASSERT_EQ(*obj1.try_get_i64(0, hk("epoch")), 1);
+        ASSERT_EQ(*obj1.try_get_i64(0, hk("__fp")), static_cast<int64_t>(orig->type_fingerprint()));
+
+        auto p_draft = ty.eval_property(obj1.view(), "is_active", frame);
+        ASSERT_TRUE(p_draft.ok());
+        ASSERT_EQ(p_draft.value.as_bool(), false);
+
+        lite3cpp::Buffer obj2(512);
+        auto mr1 = ty.invoke_method(obj1.view(), "activate", obj2, frame);
+        ASSERT_TRUE(mr1.ok);
+        ASSERT_EQ(*obj2.try_get_str(0, hk("status")), "active");
+        ASSERT_EQ(*obj2.try_get_i64(0, hk("epoch")), 2);
+
+        auto p_act = ty.eval_property(obj2.view(), "is_active", frame);
+        ASSERT_TRUE(p_act.ok());
+        ASSERT_EQ(p_act.value.as_bool(), true);
+
+        // Transition guard from mixin (epoch_monotonic) rejects epoch regression
+        lite3cpp::Buffer regressed(obj2);
+        regressed.set_i64(0, hk("epoch"), 1);
+        auto tr_bad = ty.can_transition(obj2.view(), regressed.view(), frame);
+        ASSERT_FALSE(tr_bad.ok);
+        ASSERT_EQ(tr_bad.check_name, "epoch_monotonic");
+
+        // Close study, then verify no_reopen_closed guard
+        lite3cpp::Buffer obj3(512);
+        auto mr2 = ty.invoke_method(obj2.view(), "close", obj3, frame);
+        ASSERT_TRUE(mr2.ok);
+        ASSERT_EQ(*obj3.try_get_str(0, hk("status")), "closed");
+        auto tr_reopen = ty.can_transition(obj3.view(), obj2.view(), frame);
+        ASSERT_FALSE(tr_reopen.ok);
+        ASSERT_EQ(tr_reopen.check_name, "no_reopen_closed");
+
+        // Migration from v1
+        lite3cpp::Buffer v1_obj(256);
+        v1_obj.init_object();
+        v1_obj.set_str(0, hk("status"), "active");
+        v1_obj.set_f64(0, hk("score"), 50.0);
+        v1_obj.set_i64(0, hk("epoch"), 1);
+        lite3cpp::Buffer migrated(512);
+        auto mig = ty.migrate(v1_obj.view(), "1", migrated, frame);
+        ASSERT_TRUE(mig.ok);
+        ASSERT_EQ(*migrated.try_get_bool(0, hk("enrolled")), true);
+    };
+
+    verify_live_execution(*orig);
+    verify_live_execution(*from_json);
+    verify_live_execution(*from_lite3);
+
+    // 6. Verify hand-authored JSON with "mixins" resolves against mixin_reg
+    {
+        const std::string hand_json = R"({
+            "name": "clinical.LiteStudy",
+            "version": "1",
+            "description": "Uses Audited mixin",
+            "mixins": ["common.Audited@1"],
+            "fields": [
+                {"name": "score", "type": "f64", "required": true, "min_f64": 0, "max_f64": 100}
+            ]
+        })";
+        auto r_no_reg = ActiveType::compile_json(hand_json, nullptr, schema);
+        ASSERT_FALSE(r_no_reg.ok());
+        auto r_with_reg = ActiveType::compile_json(hand_json, &mixin_reg, schema);
+        ASSERT_TRUE(r_with_reg.ok());
+        ASSERT_EQ(r_with_reg.value()->fields().size(), 2u);
+    }
+
+    // 7. Verify export_schema_json() produces valid JSON with all expected metadata
+    {
+        const std::string schema_json = orig->export_schema_json();
+        ASSERT_FALSE(schema_json.empty());
+
+        lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(schema_json);
+        ASSERT_EQ(*parsed.try_get_str(0, hk("name")), "clinical.Study");
+        ASSERT_EQ(*parsed.try_get_str(0, hk("version")), "2");
+        ASSERT_EQ(*parsed.try_get_str(0, hk("qualified_name")), "clinical.Study@2");
+        ASSERT_EQ(*parsed.try_get_str(0, hk("description")), full_def.description);
+        ASSERT_TRUE(parsed.try_get_str(0, hk("type_fingerprint")).has_value());
+        const std::string_view fp_hex = *parsed.try_get_str(0, hk("type_fingerprint"));
+        ASSERT_EQ(fp_hex.size(), 18u);
+        ASSERT_EQ(fp_hex.substr(0, 2), "0x");
+        ASSERT_EQ(static_cast<uint64_t>(*parsed.try_get_i64(0, hk("type_fingerprint_u64"))),
+                  orig->type_fingerprint());
+        ASSERT_EQ(*parsed.try_get_bool(0, hk("has_constructor")), true);
+
+        const auto fields_arr = parsed.try_get_arr(0, hk("fields"));
+        ASSERT_TRUE(fields_arr.has_value());
+        ASSERT_EQ(parsed.view().arr_size(*fields_arr), orig->fields().size());
+
+        const auto inv_arr = parsed.try_get_arr(0, hk("invariants"));
+        ASSERT_TRUE(inv_arr.has_value());
+        ASSERT_EQ(parsed.view().arr_size(*inv_arr), 1u);
+        ASSERT_EQ(*parsed.arr_try_get_str(*inv_arr, 0), "active_requires_enrolled");
+
+        const auto prop_arr = parsed.try_get_arr(0, hk("properties"));
+        ASSERT_TRUE(prop_arr.has_value());
+        ASSERT_EQ(parsed.view().arr_size(*prop_arr), 1u);
+        ASSERT_EQ(*parsed.arr_try_get_str(*prop_arr, 0), "is_active");
+
+        const auto guards_arr = parsed.try_get_arr(0, hk("transition_guards"));
+        ASSERT_TRUE(guards_arr.has_value());
+        ASSERT_EQ(parsed.view().arr_size(*guards_arr), 2u);
+
+        const auto methods_arr = parsed.try_get_arr(0, hk("methods"));
+        ASSERT_TRUE(methods_arr.has_value());
+        ASSERT_EQ(parsed.view().arr_size(*methods_arr), 2u);
+        const auto m0 = parsed.arr_try_get_obj(*methods_arr, 0);
+        ASSERT_TRUE(m0.has_value());
+        ASSERT_EQ(*parsed.try_get_str(*m0, hk("name")), "activate");
+        ASSERT_EQ(*parsed.try_get_str(*m0, hk("description")), "Transition draft -> active");
+        ASSERT_EQ(*parsed.try_get_bool(*m0, hk("has_precondition")), true);
+        const auto m1 = parsed.arr_try_get_obj(*methods_arr, 1);
+        ASSERT_TRUE(m1.has_value());
+        ASSERT_EQ(*parsed.try_get_str(*m1, hk("name")), "close");
+        ASSERT_EQ(*parsed.try_get_bool(*m1, hk("has_precondition")), false);
+
+        const auto mig_arr = parsed.try_get_arr(0, hk("migrations"));
+        ASSERT_TRUE(mig_arr.has_value());
+        ASSERT_EQ(parsed.view().arr_size(*mig_arr), 1u);
+        ASSERT_EQ(*parsed.arr_try_get_str(*mig_arr, 0), "1");
+    }
+
+    // 8. Malformed JSON and Lite3 fail-closed checks
+    {
+        ASSERT_FALSE(ActiveType::compile_json("", nullptr, schema).ok());
+        ASSERT_FALSE(ActiveType::compile_json("{not valid json", nullptr, schema).ok());
+        ASSERT_FALSE(ActiveType::compile_json("[1, 2, 3]", nullptr, schema).ok());
+        ASSERT_FALSE(ActiveType::compile_json("42", nullptr, schema).ok());
+        // Missing name
+        ASSERT_FALSE(ActiveType::compile_json(R"({"version": "1"})", nullptr, schema).ok());
+        // Empty name
+        ASSERT_FALSE(ActiveType::compile_json(R"({"name": ""})", nullptr, schema).ok());
+        // Wrong version type
+        ASSERT_FALSE(ActiveType::compile_json(R"({"name": "a.B", "version": 1})", nullptr, schema).ok());
+        // Unknown field type
+        ASSERT_FALSE(ActiveType::compile_json(
+            R"({"name": "a.B", "fields": [{"name": "x", "type": "bogus"}]})", nullptr, schema).ok());
+        // Missing field type
+        ASSERT_FALSE(ActiveType::compile_json(
+            R"({"name": "a.B", "fields": [{"name": "x"}]})", nullptr, schema).ok());
+        // Non-i64 min_i64
+        ASSERT_FALSE(ActiveType::compile_json(
+            R"({"name": "a.B", "fields": [{"name": "x", "type": "i64", "min_i64": 1.5}]})",
+            nullptr, schema).ok());
+        // Missing method body
+        ASSERT_FALSE(ActiveType::compile_json(
+            R"({"name": "a.B", "methods": [{"name": "do_thing"}]})", nullptr, schema).ok());
+        // Missing constructor body
+        ASSERT_FALSE(ActiveType::compile_json(
+            R"({"name": "a.B", "constructor": {"name": "init"}})", nullptr, schema).ok());
+        // Malformed embedded AST
+        ASSERT_FALSE(ActiveType::compile_json(
+            R"({"name": "a.B", "invariants": {"inv": {"version": 1, "roots": [{"op": "bad.unknown"}]}}})",
+            nullptr, schema).ok());
+        // Wrong invariants container type
+        ASSERT_FALSE(ActiveType::compile_json(
+            R"({"name": "a.B", "invariants": [1, 2]})", nullptr, schema).ok());
+
+        // Truncated / non-object Lite3 buffer
+        lite3cpp::Buffer empty_buf;
+        ASSERT_FALSE(ActiveType::compile_lite3(empty_buf, nullptr, schema).ok());
+        lite3cpp::Buffer arr_buf(128);
+        arr_buf.init_array();
+        ASSERT_FALSE(ActiveType::compile_lite3(arr_buf, nullptr, schema).ok());
+
+        // Non-finite min_f64 rejected on encode_json
+        ActiveTypeDef inf_def;
+        inf_def.name = "a.Inf";
+        inf_def.version = "1";
+        FieldSpec inf_f;
+        inf_f.name = "x";
+        inf_f.type = kTypeFloat64;
+        inf_f.max_f64 = std::numeric_limits<double>::infinity();
+        inf_def.fields.push_back(inf_f);
+        auto inf_ty = ActiveType::compile(inf_def, nullptr, schema);
+        ASSERT_TRUE(inf_ty.ok());
+        ASSERT_FALSE(inf_ty.value()->encode_json().ok());
+
+        // Custom ExecLimits forwarded through compile_json and compile_lite3
+        ExecLimits custom_limits;
+        custom_limits.max_steps = 777;
+        auto lim_json = ActiveType::compile_json(encoded_json, nullptr, schema, custom_limits);
+        ASSERT_TRUE(lim_json.ok());
+        ASSERT_EQ(lim_json.value()->limits().max_steps, 777u);
+        auto lim_lite3 = ActiveType::compile_lite3(encoded_lite3, nullptr, schema, custom_limits);
+        ASSERT_TRUE(lim_lite3.ok());
+        ASSERT_EQ(lim_lite3.value()->limits().max_steps, 777u);
+    }
+}
+
+TEST(active_envelope_single_batch_cache_hit_and_tamper_rejection) {
+    auto schema = default_active_schema();
+    ASSERT_TRUE(schema != nullptr);
+    const auto op = [&](std::string_view n) { return *schema->find_op(n); };
+
+    // Build a mixin + derived ActiveType to also prove cross-peer envelope transport
+    // works even when receiver's registry does NOT have mixins registered.
+    ActiveTypeDef mixin_def;
+    mixin_def.name = "env.Timestamped";
+    mixin_def.version = "1";
+    {
+        FieldSpec f;
+        f.name = "ts_us";
+        f.type = kTypeInt64;
+        f.required = true;
+        f.min_i64 = 1;
+        mixin_def.fields.push_back(std::move(f));
+    }
+    auto mixin_ty = ActiveType::compile(mixin_def, nullptr, schema).value();
+    ActiveTypeRegistry sender_reg;
+    ASSERT_TRUE(sender_reg.register_type(mixin_ty));
+
+    ActiveTypeDef msg_def;
+    msg_def.name = "env.Event";
+    msg_def.version = "1";
+    msg_def.mixins.push_back("env.Timestamped@1");
+    {
+        FieldSpec f;
+        f.name = "kind";
+        f.type = kTypeString;
+        f.required = true;
+        f.enum_values = {"open", "close"};
+        msg_def.fields.push_back(std::move(f));
+    }
+    {
+        AstBuilder b;
+        NodeId gt = b.node(op("core.cmp.gt"), NodeCategory::Expr)
+                        .child(b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                                   .attr("path", Value::from_string("ts_us"))
+                                   .build())
+                        .child(b.node(op("core.literal.i64"), NodeCategory::Expr)
+                                   .attr("value", Value::from_i64(0))
+                                   .build())
+                        .build();
+        b.add_root(gt);
+        msg_def.invariants.emplace_back("positive_ts", b.finish());
+    }
+    auto msg_ty = ActiveType::compile(msg_def, &sender_reg, schema).value();
+
+    // Prepare 3 valid Lite3 objects
+    auto make_event = [&](std::string_view kind, int64_t ts) {
+        lite3cpp::Buffer b(128);
+        b.init_object();
+        b.set_str(0, hk("kind"), kind);
+        b.set_i64(0, hk("ts_us"), ts);
+        return b;
+    };
+    lite3cpp::Buffer ev0 = make_event("open", 100);
+    lite3cpp::Buffer ev1 = make_event("close", 200);
+    lite3cpp::Buffer ev2 = make_event("open", 300);
+
+    // 1. pack_single -> unpack on fresh registry (cold path)
+    lite3cpp::Buffer single_env(2048);
+    {
+        auto pr = ActiveEnvelope::pack_single(*msg_ty, ev0.view(), single_env);
+        ASSERT_TRUE(pr.ok());
+        ASSERT_GT(single_env.size(), 0u);
+    }
+
+    ActiveTypeRegistry receiver_reg;
+    ASSERT_EQ(receiver_reg.size(), 0u);
+
+    UnpackedEnvelope unpacked_single;
+    {
+        auto ur = ActiveEnvelope::unpack(single_env.view(), receiver_reg, unpacked_single);
+        ASSERT_TRUE(ur.ok());
+        ASSERT_TRUE(unpacked_single.type != nullptr);
+        ASSERT_EQ(unpacked_single.type->type_fingerprint(), msg_ty->type_fingerprint());
+        ASSERT_EQ(unpacked_single.type->qualified_name(), "env.Event@1");
+        ASSERT_EQ(unpacked_single.items.size(), 1u);
+
+        // Zero-copy check: item view points directly inside single_env
+        const lite3cpp::BufferView item = unpacked_single.items[0];
+        ASSERT_EQ(item.size(), ev0.size());
+        ASSERT_EQ(std::memcmp(item.data(), ev0.data(), ev0.size()), 0);
+        ASSERT_TRUE(item.data() >= single_env.data() &&
+                    item.data() + item.size() <= single_env.data() + single_env.size());
+
+        // Validate unpacked item with unpacked type
+        EvalFrame frame;
+        ASSERT_TRUE(unpacked_single.type->validate(item, frame).ok);
+
+        // Cold path registered the type into receiver_reg
+        ASSERT_EQ(receiver_reg.find_by_fingerprint(msg_ty->type_fingerprint()), unpacked_single.type);
+    }
+
+    // 2. Fast path (cache hit): second unpack reuses exact cached shared_ptr AND skips type_def!
+    {
+        UnpackedEnvelope fast_unpacked;
+        auto ur = ActiveEnvelope::unpack(single_env.view(), receiver_reg, fast_unpacked);
+        ASSERT_TRUE(ur.ok());
+        ASSERT_EQ(fast_unpacked.type.get(), unpacked_single.type.get());
+        ASSERT_EQ(fast_unpacked.items.size(), 1u);
+
+        // Construct an envelope with NO type_def (or garbage type_def): fast path succeeds,
+        // cold path on fresh registry fails closed!
+        lite3cpp::Buffer stripped_env(512);
+        stripped_env.init_object();
+        stripped_env.set_i64(0, hk("__envelope"), 1);
+        stripped_env.set_str(0, hk("type_name"), msg_ty->name());
+        stripped_env.set_str(0, hk("type_version"), msg_ty->version());
+        stripped_env.set_i64(0, hk("type_fp"), static_cast<int64_t>(msg_ty->type_fingerprint()));
+        stripped_env.set_bytes(0, hk("data"),
+                               std::span<const std::byte>(reinterpret_cast<const std::byte*>(ev1.data()),
+                                                          ev1.size()));
+
+        UnpackedEnvelope fast_stripped;
+        ASSERT_TRUE(ActiveEnvelope::unpack(stripped_env.view(), receiver_reg, fast_stripped).ok());
+        ASSERT_EQ(fast_stripped.type.get(), unpacked_single.type.get());
+        ASSERT_EQ(fast_stripped.items.size(), 1u);
+        ASSERT_EQ(*fast_stripped.items[0].try_get_i64(0, hk("ts_us")), 200);
+
+        // Fresh registry cannot unpack stripped envelope without type_def
+        ActiveTypeRegistry fresh_reg;
+        UnpackedEnvelope cold_stripped;
+        auto cold_r = ActiveEnvelope::unpack(stripped_env.view(), fresh_reg, cold_stripped);
+        ASSERT_FALSE(cold_r.ok());
+        ASSERT_EQ(cold_r.diagnostics()[0].code, ErrorCode::WireDecodeError);
+        ASSERT_TRUE(cold_stripped.type == nullptr);
+        ASSERT_TRUE(cold_stripped.items.empty());
+    }
+
+    // 3. pack_batch -> unpack on fresh registry (cold path) + zero-copy check
+    {
+        const std::array<lite3cpp::BufferView, 3> batch_in = {ev0.view(), ev1.view(), ev2.view()};
+        lite3cpp::Buffer batch_env(4096);
+        ASSERT_TRUE(ActiveEnvelope::pack_batch(*msg_ty, batch_in, batch_env).ok());
+
+        ActiveTypeRegistry fresh_batch_reg;
+        UnpackedEnvelope unpacked_batch;
+        ASSERT_TRUE(ActiveEnvelope::unpack(batch_env.view(), fresh_batch_reg, unpacked_batch).ok());
+        ASSERT_TRUE(unpacked_batch.type != nullptr);
+        ASSERT_EQ(unpacked_batch.type->type_fingerprint(), msg_ty->type_fingerprint());
+        ASSERT_EQ(unpacked_batch.items.size(), 3u);
+
+        EvalFrame frame;
+        for (size_t i = 0; i < 3; ++i) {
+            const lite3cpp::BufferView got = unpacked_batch.items[i];
+            const lite3cpp::BufferView exp = batch_in[i];
+            ASSERT_EQ(got.size(), exp.size());
+            ASSERT_EQ(std::memcmp(got.data(), exp.data(), exp.size()), 0);
+            ASSERT_TRUE(got.data() >= batch_env.data() &&
+                        got.data() + got.size() <= batch_env.data() + batch_env.size());
+            ASSERT_TRUE(unpacked_batch.type->validate(got, frame).ok);
+        }
+
+        // Empty batch is valid
+        lite3cpp::Buffer empty_batch_env(2048);
+        ASSERT_TRUE(ActiveEnvelope::pack_batch(*msg_ty, {}, empty_batch_env).ok());
+        UnpackedEnvelope unpacked_empty;
+        ASSERT_TRUE(ActiveEnvelope::unpack(empty_batch_env.view(), fresh_batch_reg, unpacked_empty).ok());
+        ASSERT_EQ(unpacked_empty.type.get(), unpacked_batch.type.get());
+        ASSERT_TRUE(unpacked_empty.items.empty());
+    }
+
+    // 4. Tampered type_fp / type_name / type_version fail closed with SchemaFingerprintMismatch
+    {
+        lite3cpp::Buffer tampered_fp(single_env);
+        tampered_fp.set_i64(0, hk("type_fp"), static_cast<int64_t>(msg_ty->type_fingerprint() ^ 0x1ULL));
+
+        ActiveTypeRegistry fresh_reg;
+        UnpackedEnvelope out;
+        out.type = msg_ty;  // pre-populate to prove fail-closed reset
+        out.items.push_back(ev0.view());
+
+        auto tr = ActiveEnvelope::unpack(tampered_fp.view(), fresh_reg, out);
+        ASSERT_FALSE(tr.ok());
+        ASSERT_EQ(tr.diagnostics()[0].code, ErrorCode::SchemaFingerprintMismatch);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
+        ASSERT_EQ(fresh_reg.size(), 0u);
+
+        // Tampered type_name on both cold path and warm path
+        lite3cpp::Buffer tampered_name(single_env);
+        tampered_name.set_str(0, hk("type_name"), "env.Evil");
+
+        auto tr_cold_name = ActiveEnvelope::unpack(tampered_name.view(), fresh_reg, out);
+        ASSERT_FALSE(tr_cold_name.ok());
+        ASSERT_EQ(tr_cold_name.diagnostics()[0].code, ErrorCode::SchemaFingerprintMismatch);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
+        ASSERT_EQ(fresh_reg.size(), 0u);
+
+        auto tr_warm_name = ActiveEnvelope::unpack(tampered_name.view(), receiver_reg, out);
+        ASSERT_FALSE(tr_warm_name.ok());
+        ASSERT_EQ(tr_warm_name.diagnostics()[0].code, ErrorCode::SchemaFingerprintMismatch);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
+
+        // Tampered type_version on both cold path and warm path
+        lite3cpp::Buffer tampered_ver(single_env);
+        tampered_ver.set_str(0, hk("type_version"), "999");
+
+        auto tr_cold_ver = ActiveEnvelope::unpack(tampered_ver.view(), fresh_reg, out);
+        ASSERT_FALSE(tr_cold_ver.ok());
+        ASSERT_EQ(tr_cold_ver.diagnostics()[0].code, ErrorCode::SchemaFingerprintMismatch);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
+        ASSERT_EQ(fresh_reg.size(), 0u);
+
+        auto tr_warm_ver = ActiveEnvelope::unpack(tampered_ver.view(), receiver_reg, out);
+        ASSERT_FALSE(tr_warm_ver.ok());
+        ASSERT_EQ(tr_warm_ver.diagnostics()[0].code, ErrorCode::SchemaFingerprintMismatch);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
+    }
+
+    // 5. Invalid envelope magic, missing/duplicate payload, corrupted item, and aliasing
+    {
+        ActiveTypeRegistry fresh_reg;
+        UnpackedEnvelope out;
+
+        // Wrong magic (__envelope = 2)
+        lite3cpp::Buffer bad_magic(single_env);
+        bad_magic.set_i64(0, hk("__envelope"), 2);
+        auto r_magic = ActiveEnvelope::unpack(bad_magic.view(), fresh_reg, out);
+        ASSERT_FALSE(r_magic.ok());
+        ASSERT_EQ(r_magic.diagnostics()[0].code, ErrorCode::WireDecodeError);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
+
+        // Missing payload (neither data nor batch)
+        lite3cpp::Buffer no_payload(256);
+        no_payload.init_object();
+        no_payload.set_i64(0, hk("__envelope"), 1);
+        no_payload.set_i64(0, hk("type_fp"), static_cast<int64_t>(msg_ty->type_fingerprint()));
+        auto r_nopay = ActiveEnvelope::unpack(no_payload.view(), receiver_reg, out);
+        ASSERT_FALSE(r_nopay.ok());
+        ASSERT_EQ(r_nopay.diagnostics()[0].code, ErrorCode::WireDecodeError);
+
+        // Both data and batch present
+        lite3cpp::Buffer both_payload(single_env);
+        both_payload.set_arr(0, hk("batch"));
+        auto r_both = ActiveEnvelope::unpack(both_payload.view(), receiver_reg, out);
+        ASSERT_FALSE(r_both.ok());
+        ASSERT_EQ(r_both.diagnostics()[0].code, ErrorCode::WireDecodeError);
+
+        // Truncated envelope
+        const std::array<uint8_t, 4> tiny = {1, 2, 3, 4};
+        auto r_tiny = ActiveEnvelope::unpack(lite3cpp::BufferView(tiny.data(), tiny.size()), receiver_reg, out);
+        ASSERT_FALSE(r_tiny.ok());
+        ASSERT_EQ(r_tiny.diagnostics()[0].code, ErrorCode::WireDecodeError);
+
+        // Aliasing in pack_single: must fail closed without clobbering ev0
+        auto r_alias_single = ActiveEnvelope::pack_single(*msg_ty, ev0.view(), ev0);
+        ASSERT_FALSE(r_alias_single.ok());
+        ASSERT_EQ(r_alias_single.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(*ev0.try_get_str(0, hk("kind")), "open");
+
+        // Aliasing in pack_batch: must fail closed without clobbering ev1
+        const std::array<lite3cpp::BufferView, 2> alias_items = {ev0.view(), ev1.view()};
+        auto r_alias_batch = ActiveEnvelope::pack_batch(*msg_ty, alias_items, ev1);
+        ASSERT_FALSE(r_alias_batch.ok());
+        ASSERT_EQ(r_alias_batch.diagnostics()[0].code, ErrorCode::DomainValidationFailed);
+        ASSERT_EQ(*ev1.try_get_str(0, hk("kind")), "close");
+
+        // Invalid data passed to pack_single / pack_batch clears out
+        lite3cpp::Buffer stale(128);
+        stale.init_object();
+        stale.set_i64(0, hk("stale"), 1);
+        auto r_bad_data = ActiveEnvelope::pack_single(
+            *msg_ty, lite3cpp::BufferView(tiny.data(), tiny.size()), stale);
+        ASSERT_FALSE(r_bad_data.ok());
+        ASSERT_EQ(r_bad_data.diagnostics()[0].code, ErrorCode::WireDecodeError);
+        ASSERT_EQ(stale.size(), 0u);
+
+        stale.init_object();
+        stale.set_i64(0, hk("stale"), 1);
+        const std::array<lite3cpp::BufferView, 2> bad_batch = {
+            ev0.view(), lite3cpp::BufferView(tiny.data(), tiny.size())};
+        auto r_bad_batch = ActiveEnvelope::pack_batch(*msg_ty, bad_batch, stale);
+        ASSERT_FALSE(r_bad_batch.ok());
+        ASSERT_EQ(r_bad_batch.diagnostics()[0].code, ErrorCode::WireDecodeError);
+        ASSERT_EQ(stale.size(), 0u);
+
+        // Non-bytes element inside batch array fails closed
+        lite3cpp::Buffer bad_batch_env(256);
+        bad_batch_env.init_object();
+        bad_batch_env.set_i64(0, hk("__envelope"), 1);
+        bad_batch_env.set_i64(0, hk("type_fp"), static_cast<int64_t>(msg_ty->type_fingerprint()));
+        const size_t b_arr = bad_batch_env.set_arr(0, hk("batch"));
+        bad_batch_env.arr_append_i64(b_arr, 12345);
+        auto r_nonbytes = ActiveEnvelope::unpack(bad_batch_env.view(), receiver_reg, out);
+        ASSERT_FALSE(r_nonbytes.ok());
+        ASSERT_EQ(r_nonbytes.diagnostics()[0].code, ErrorCode::WireDecodeError);
+        ASSERT_TRUE(out.type == nullptr);
+        ASSERT_TRUE(out.items.empty());
     }
 }

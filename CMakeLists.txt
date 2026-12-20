@@ -89,6 +89,7 @@ target_compile_options(dendron_lens_lite3 PRIVATE
 
 add_library(dendron_active_lite3 STATIC
     src/active_lite3/active_lite3.cpp
+    src/active_lite3/active_codec.cpp
 )
 
 target_link_libraries(dendron_active_lite3 PUBLIC dendron_lens_lite3)
