@@ -87,6 +87,29 @@ target_compile_options(dendron_lens_lite3 PRIVATE
     -Wextra
 )
 
+option(DENDRON_ENABLE_Z3 "Build optional dendron_smt_z3 library when libz3 is available" ON)
+if(DENDRON_ENABLE_Z3)
+    find_path(DENDRON_Z3_INCLUDE_DIR NAMES z3++.h HINTS ${Z3_INCLUDE_DIR} /usr/include /usr/local/include)
+    find_library(DENDRON_Z3_LIBRARY NAMES z3 HINTS ${Z3_LIB})
+    if(DENDRON_Z3_INCLUDE_DIR AND DENDRON_Z3_LIBRARY)
+        add_library(dendron_smt_z3 STATIC
+            src/smt_z3/smt_z3.cpp
+        )
+        target_include_directories(dendron_smt_z3 PUBLIC
+            ${DENDRON_Z3_INCLUDE_DIR}
+        )
+        target_link_libraries(dendron_smt_z3 PUBLIC
+            dendron_dialects
+            ${DENDRON_Z3_LIBRARY}
+        )
+        target_compile_options(dendron_smt_z3 PRIVATE
+            -fno-rtti
+            -Wall
+            -Wextra
+        )
+    endif()
+endif()
+
 set(_dendron_is_top_level OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_dendron_is_top_level ON)
@@ -150,6 +173,18 @@ if(DENDRON_BUILD_TESTS)
         -Wextra
     )
     add_test(NAME test_lens_lite3 COMMAND test_lens_lite3)
+
+    if(TARGET dendron_smt_z3)
+        add_executable(test_smt_z3 tests/test_smt_z3.cpp)
+        target_link_libraries(test_smt_z3 PRIVATE dendron_smt_z3)
+        target_include_directories(test_smt_z3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test_smt_z3 PRIVATE
+            -fno-rtti
+            -Wall
+            -Wextra
+        )
+        add_test(NAME test_smt_z3 COMMAND test_smt_z3)
+    endif()
 
     add_executable(pep_policy_demo examples/pep_policy_demo.cpp)
     target_link_libraries(pep_policy_demo PRIVATE dendron_dialects dendron_codec_lite3)
