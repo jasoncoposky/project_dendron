@@ -87,6 +87,18 @@ target_compile_options(dendron_lens_lite3 PRIVATE
     -Wextra
 )
 
+add_library(dendron_active_lite3 STATIC
+    src/active_lite3/active_lite3.cpp
+)
+
+target_link_libraries(dendron_active_lite3 PUBLIC dendron_lens_lite3)
+
+target_compile_options(dendron_active_lite3 PRIVATE
+    -fno-rtti
+    -Wall
+    -Wextra
+)
+
 option(DENDRON_ENABLE_Z3 "Build optional dendron_smt_z3 library when libz3 is available" ON)
 if(DENDRON_ENABLE_Z3)
     find_path(DENDRON_Z3_INCLUDE_DIR NAMES z3++.h HINTS ${Z3_INCLUDE_DIR} /usr/include /usr/local/include)
@@ -173,6 +185,16 @@ if(DENDRON_BUILD_TESTS)
         -Wextra
     )
     add_test(NAME test_lens_lite3 COMMAND test_lens_lite3)
+
+    add_executable(test_active_lite3 tests/test_active_lite3.cpp)
+    target_link_libraries(test_active_lite3 PRIVATE dendron_active_lite3)
+    target_include_directories(test_active_lite3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_options(test_active_lite3 PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_active_lite3 COMMAND test_active_lite3)
 
     if(TARGET dendron_smt_z3)
         add_executable(test_smt_z3 tests/test_smt_z3.cpp)
