@@ -1,11 +1,19 @@
 #include "dendron/synth.hpp"
+#include "dendron/active_lite3.hpp"
 #include "dendron/lens_lite3.hpp"
+#include "json.hpp"
 #include "test_main.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace dendron;
@@ -346,4 +354,674 @@ TEST(synthesis_registry_profile_validation_and_updates) {
     bad_replace.min_roots = 0;
     ASSERT_FALSE(reg.replace_profile(bad_replace).ok());
     ASSERT_EQ(reg.find("test.pred.v1")->description, "Updated predicate");
+}
+
+namespace {
+
+std::string format_fp_hex(uint64_t fp) {
+    char buf[20];
+    std::snprintf(buf, sizeof(buf), "0x%016" PRIx64, fp);
+    return std::string(buf);
+}
+
+std::vector<std::string> read_str_array(const lite3cpp::Buffer& buf, size_t arr_ofs) {
+    const auto view = buf.view();
+    const uint32_t n = view.arr_size(arr_ofs);
+    std::vector<std::string> out;
+    out.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto s = buf.arr_try_get_str(arr_ofs, i);
+        if (s.has_value()) {
+            out.emplace_back(*s);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> read_ref_array(const lite3cpp::Buffer& buf, size_t arr_ofs) {
+    const auto view = buf.view();
+    const uint32_t n = view.arr_size(arr_ofs);
+    std::vector<std::string> out;
+    out.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto obj = buf.arr_try_get_obj(arr_ofs, i);
+        if (obj.has_value()) {
+            auto ref = buf.try_get_str(*obj, lite3cpp::HashedKey("$ref"));
+            if (ref.has_value()) {
+                out.emplace_back(*ref);
+            }
+        }
+    }
+    return out;
+}
+
+bool contains_str(const std::vector<std::string>& vec, std::string_view needle) {
+    return std::find(vec.begin(), vec.end(), needle) != vec.end();
+}
+
+void collect_refs_recursive(const lite3cpp::Buffer& buf,
+                            size_t ofs,
+                            bool is_arr,
+                            std::vector<std::string>& out) {
+    const auto view = buf.view();
+    if (is_arr) {
+        const uint32_t n = view.arr_size(ofs);
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto t = buf.arr_get_type(ofs, i);
+            if (t == lite3cpp::Type::Object) {
+                if (auto sub = buf.arr_try_get_obj(ofs, i)) {
+                    collect_refs_recursive(buf, *sub, false, out);
+                }
+            } else if (t == lite3cpp::Type::Array) {
+                if (auto sub = buf.arr_try_get_arr(ofs, i)) {
+                    collect_refs_recursive(buf, *sub, true, out);
+                }
+            }
+        }
+        return;
+    }
+
+    for (auto it = view.begin(ofs); it != view.end(ofs); ++it) {
+        const std::string_view k = it->key;
+        const lite3cpp::HashedKey hk(k);
+        if (k == "$ref" && it->value_type == lite3cpp::Type::String) {
+            if (auto s = buf.try_get_str(ofs, hk)) {
+                out.emplace_back(*s);
+            }
+        } else if (it->value_type == lite3cpp::Type::Object) {
+            if (auto sub = buf.try_get_obj(ofs, hk)) {
+                collect_refs_recursive(buf, *sub, false, out);
+            }
+        } else if (it->value_type == lite3cpp::Type::Array) {
+            if (auto sub = buf.try_get_arr(ofs, hk)) {
+                collect_refs_recursive(buf, *sub, true, out);
+            }
+        }
+    }
+}
+
+std::shared_ptr<const ActiveType> make_sample_active_type(const std::shared_ptr<const Schema>& schema) {
+    ActiveTypeDef def;
+    def.name = "billing.Invoice";
+    def.version = "1";
+    def.fields = {
+        FieldSpec{"amount", kTypeInt64, true, {}, 0, std::nullopt, std::nullopt, std::nullopt},
+        FieldSpec{"status", kTypeString, true, {"draft", "paid"}, std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+        FieldSpec{"meta.region", kTypeString, false, {}, std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+    };
+
+    // Computed property: is_high = (lite3.lens.get("amount") > 100)
+    AstBuilder b;
+    b.set_schema_fingerprint(schema->fingerprint());
+    const NodeId get_amt = b.node(*schema->find_op("lite3.lens.get"), NodeCategory::Expr)
+                               .attr("path", Value::from_string("amount"))
+                               .build();
+    const NodeId lit_100 = b.node(*schema->find_op("core.literal.i64"), NodeCategory::Expr)
+                               .attr("value", Value::from_i64(100))
+                               .build();
+    const NodeId gt = b.node(*schema->find_op("core.cmp.gt"), NodeCategory::Expr)
+                          .child(get_amt)
+                          .child(lit_100)
+                          .build();
+    b.add_root(gt);
+    def.properties.emplace_back("is_high", b.finish());
+
+    auto compiled = ActiveType::compile(def, nullptr, schema);
+    assert(compiled.ok());
+    return compiled.value();
+}
+
+SynthesisProfile make_predicate_profile(const std::shared_ptr<const Schema>& schema) {
+    SynthesisProfile prof;
+    prof.name = "test.predicate.v1";
+    prof.description = "Pure read-only record predicate";
+    prof.artifact_kind = ArtifactKind::AstModule;
+    prof.schema = schema;
+    prof.allowed_ops = {
+        "core.literal.null",
+        "core.literal.bool",
+        "core.literal.i64",
+        "core.literal.f64",
+        "core.literal.str",
+        "core.literal.list",
+        "core.logic.all_of",
+        "core.logic.any_of",
+        "core.logic.not",
+        "core.logic.ite",
+        "core.cmp.eq",
+        "core.cmp.neq",
+        "core.cmp.lt",
+        "core.cmp.lte",
+        "core.cmp.gt",
+        "core.cmp.gte",
+        "core.cmp.in",
+        "core.cmp.prefix",
+        "core.cmp.between",
+        "lite3.lens.get",
+        "lite3.lens.has",
+        "lite3.lens.ctx_get",
+        "lite3.active.prop",
+    };
+    prof.denied_ops = {"lite3.lens.set", "core.control.for_each"};
+    prof.allowed_root_categories = {NodeCategory::Expr};
+    prof.expected_root_type = kTypeBool;
+    prof.min_roots = 1;
+    prof.max_roots = 1;
+    prof.trust_tier = TrustTier::PureReadOnly;
+    prof.auto_approve_verified = true;
+    return prof;
+}
+
+}  // namespace
+
+TEST(json_schema_pure_predicate_ast_module) {
+    auto schema = default_active_schema();
+    SynthesisProfile pred = make_predicate_profile(schema);
+
+    // effective_ops excludes lite3.active.prop when target_active_type == nullptr
+    const auto ops_unbound = effective_ops(pred, nullptr);
+    ASSERT_GT(ops_unbound.size(), 10u);
+    auto has_op = [](const std::vector<const OpDef*>& ops, std::string_view name) {
+        for (const OpDef* o : ops) {
+            if (o->name == name) return true;
+        }
+        return false;
+    };
+    ASSERT_TRUE(has_op(ops_unbound, "lite3.lens.get"));
+    ASSERT_TRUE(has_op(ops_unbound, "lite3.lens.has"));
+    ASSERT_TRUE(has_op(ops_unbound, "lite3.lens.ctx_get"));
+    ASSERT_FALSE(has_op(ops_unbound, "lite3.active.prop"));
+    ASSERT_FALSE(has_op(ops_unbound, "lite3.lens.set"));
+    ASSERT_FALSE(has_op(ops_unbound, "core.control.for_each"));
+
+    // Strict mode, allow_omit_fingerprint = true
+    JsonSchemaOptions opts;
+    opts.strict_mode = true;
+    opts.allow_omit_fingerprint = true;
+    opts.include_descriptions = true;
+
+    auto res = export_json_schema(pred, opts);
+    ASSERT_TRUE(res.ok());
+
+    const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(res.value());
+    ASSERT_EQ(*parsed.try_get_str(0, lite3cpp::HashedKey("$schema")),
+              "https://json-schema.org/draft/2020-12/schema");
+    ASSERT_EQ(*parsed.try_get_str(0, lite3cpp::HashedKey("type")), "object");
+    ASSERT_EQ(*parsed.try_get_bool(0, lite3cpp::HashedKey("additionalProperties")), false);
+
+    // Top-level required omits schema_fingerprint when allow_omit_fingerprint == true
+    const auto req_arr = parsed.try_get_arr(0, lite3cpp::HashedKey("required"));
+    ASSERT_TRUE(req_arr.has_value());
+    const auto req_fields = read_str_array(parsed, *req_arr);
+    ASSERT_EQ(req_fields.size(), 1u);
+    ASSERT_EQ(req_fields[0], "roots");
+
+    // Top-level properties.schema_fingerprint.const matches canonical 0x<16-hex>
+    const auto top_props = parsed.try_get_obj(0, lite3cpp::HashedKey("properties"));
+    ASSERT_TRUE(top_props.has_value());
+    const auto fp_prop = parsed.try_get_obj(*top_props, lite3cpp::HashedKey("schema_fingerprint"));
+    ASSERT_TRUE(fp_prop.has_value());
+    ASSERT_EQ(*parsed.try_get_str(*fp_prop, lite3cpp::HashedKey("const")),
+              format_fp_hex(schema->fingerprint()));
+
+    // Check stratified $defs buckets
+    const auto defs_ofs = parsed.try_get_obj(0, lite3cpp::HashedKey("$defs"));
+    ASSERT_TRUE(defs_ofs.has_value());
+
+    const auto expr_bool = parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("Expr_Bool"));
+    ASSERT_TRUE(expr_bool.has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("Expr_Int64")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("Expr_String")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("Expr_Any")).has_value());
+
+    // Strict mode uses anyOf (not oneOf)
+    const auto bool_any_of = parsed.try_get_arr(*expr_bool, lite3cpp::HashedKey("anyOf"));
+    ASSERT_TRUE(bool_any_of.has_value());
+    ASSERT_FALSE(parsed.try_get_arr(*expr_bool, lite3cpp::HashedKey("oneOf")).has_value());
+
+    const auto bool_refs = read_ref_array(parsed, *bool_any_of);
+    ASSERT_TRUE(contains_str(bool_refs, "#/$defs/op_core_cmp_eq"));
+    ASSERT_TRUE(contains_str(bool_refs, "#/$defs/op_core_literal_bool"));
+    ASSERT_TRUE(contains_str(bool_refs, "#/$defs/op_lite3_lens_get"));
+    ASSERT_TRUE(contains_str(bool_refs, "#/$defs/op_lite3_lens_has"));
+    ASSERT_TRUE(contains_str(bool_refs, "#/$defs/op_lite3_lens_ctx_get"));
+    ASSERT_FALSE(contains_str(bool_refs, "#/$defs/op_core_literal_i64"));
+    ASSERT_FALSE(contains_str(bool_refs, "#/$defs/op_core_literal_str"));
+
+    // Denied ops and unbound lite3.active.prop are absent from $defs
+    ASSERT_FALSE(parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("op_lite3_lens_set")).has_value());
+    ASSERT_FALSE(parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("op_core_control_for_each")).has_value());
+    ASSERT_FALSE(parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("op_lite3_active_prop")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("op_lite3_lens_ctx_get")).has_value());
+
+    // Non-strict mode with allow_omit_fingerprint = false
+    JsonSchemaOptions loose_opts;
+    loose_opts.strict_mode = false;
+    loose_opts.allow_omit_fingerprint = false;
+    loose_opts.include_descriptions = false;
+
+    auto loose_res = export_json_schema(pred, loose_opts);
+    ASSERT_TRUE(loose_res.ok());
+    const lite3cpp::Buffer loose_buf = lite3cpp::lite3_json::from_json_string(loose_res.value());
+    ASSERT_FALSE(loose_buf.try_get_bool(0, lite3cpp::HashedKey("additionalProperties")).has_value());
+
+    const auto loose_req = read_str_array(loose_buf, *loose_buf.try_get_arr(0, lite3cpp::HashedKey("required")));
+    ASSERT_TRUE(contains_str(loose_req, "version"));
+    ASSERT_TRUE(contains_str(loose_req, "schema_fingerprint"));
+    ASSERT_TRUE(contains_str(loose_req, "dialects"));
+    ASSERT_TRUE(contains_str(loose_req, "roots"));
+
+    const auto loose_defs = loose_buf.try_get_obj(0, lite3cpp::HashedKey("$defs"));
+    ASSERT_TRUE(loose_defs.has_value());
+    const auto loose_expr_bool = loose_buf.try_get_obj(*loose_defs, lite3cpp::HashedKey("Expr_Bool"));
+    ASSERT_TRUE(loose_expr_bool.has_value());
+    ASSERT_TRUE(loose_buf.try_get_arr(*loose_expr_bool, lite3cpp::HashedKey("oneOf")).has_value());
+    ASSERT_FALSE(loose_buf.try_get_arr(*loose_expr_bool, lite3cpp::HashedKey("anyOf")).has_value());
+}
+
+TEST(json_schema_bounded_depth_unrolling_acyclic) {
+    auto schema = default_active_schema();
+    SynthesisProfile pred = make_predicate_profile(schema);
+
+    // Reject absurd depth (> 16)
+    {
+        JsonSchemaOptions bad_opts;
+        bad_opts.max_inline_depth = 17;
+        ASSERT_FALSE(export_json_schema(pred, bad_opts).ok());
+    }
+
+    // max_inline_depth = 2 produces a strictly acyclic DAG with leaf-only depth 2
+    JsonSchemaOptions opts;
+    opts.strict_mode = true;
+    opts.max_inline_depth = 2;
+
+    auto res = export_json_schema(pred, opts);
+    ASSERT_TRUE(res.ok());
+
+    const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(res.value());
+    const auto defs_ofs = parsed.try_get_obj(0, lite3cpp::HashedKey("$defs"));
+    ASSERT_TRUE(defs_ofs.has_value());
+
+    // Build $ref adjacency map across all $defs entries and assert zero cycles via DFS
+    std::unordered_map<std::string, std::vector<std::string>> graph;
+    const auto view = parsed.view();
+    constexpr std::string_view kDefsPrefix = "#/$defs/";
+    for (auto it = view.begin(*defs_ofs); it != view.end(*defs_ofs); ++it) {
+        const std::string def_name(it->key);
+        const auto def_obj = parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey(it->key));
+        ASSERT_TRUE(def_obj.has_value());
+        std::vector<std::string> raw_refs;
+        collect_refs_recursive(parsed, *def_obj, false, raw_refs);
+        std::vector<std::string> targets;
+        for (const std::string& ref : raw_refs) {
+            ASSERT_TRUE(ref.rfind(kDefsPrefix, 0) == 0);
+            const std::string target = ref.substr(kDefsPrefix.size());
+            // Every referenced target must exist in $defs
+            ASSERT_TRUE(parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey(target)).has_value());
+            targets.push_back(target);
+        }
+        graph.emplace(def_name, std::move(targets));
+    }
+
+    // 3-color DFS cycle detection: 0 = unvisited, 1 = visiting, 2 = done
+    std::unordered_map<std::string, int> color;
+    std::function<bool(const std::string&)> has_cycle = [&](const std::string& node) -> bool {
+        color[node] = 1;
+        auto it = graph.find(node);
+        if (it != graph.end()) {
+            for (const std::string& nxt : it->second) {
+                const int c = color[nxt];
+                if (c == 1) return true;
+                if (c == 0 && has_cycle(nxt)) return true;
+            }
+        }
+        color[node] = 2;
+        return false;
+    };
+    for (const auto& [name, _] : graph) {
+        if (color[name] == 0) {
+            ASSERT_FALSE(has_cycle(name));
+        }
+    }
+
+    // Depth-2 buckets ONLY reference leaf ops, and every d2_op_* has 0 outgoing $refs
+    const auto d2_bool = parsed.try_get_obj(*defs_ofs, lite3cpp::HashedKey("d2_Expr_Bool"));
+    ASSERT_TRUE(d2_bool.has_value());
+    const auto d2_refs = read_ref_array(parsed, *parsed.try_get_arr(*d2_bool, lite3cpp::HashedKey("anyOf")));
+    ASSERT_TRUE(contains_str(d2_refs, "#/$defs/d2_op_core_literal_bool"));
+    ASSERT_TRUE(contains_str(d2_refs, "#/$defs/d2_op_lite3_lens_get"));
+    ASSERT_TRUE(contains_str(d2_refs, "#/$defs/d2_op_lite3_lens_has"));
+    ASSERT_FALSE(contains_str(d2_refs, "#/$defs/d2_op_core_cmp_eq"));
+    ASSERT_FALSE(contains_str(d2_refs, "#/$defs/d2_op_core_logic_not"));
+
+    for (const std::string& ref : d2_refs) {
+        const std::string leaf_def = ref.substr(kDefsPrefix.size());
+        ASSERT_TRUE(graph[leaf_def].empty());
+    }
+}
+
+TEST(json_schema_target_active_type_enum_narrowing) {
+    auto schema = default_active_schema();
+    auto active_type = make_sample_active_type(schema);
+    SynthesisProfile pred = make_predicate_profile(schema);
+
+    // effective_ops includes lite3.active.prop when bound to target_active_type
+    const auto ops_bound = effective_ops(pred, active_type.get());
+    bool found_prop = false;
+    for (const OpDef* o : ops_bound) {
+        if (o->name == "lite3.active.prop") {
+            found_prop = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(found_prop);
+
+    JsonSchemaOptions opts;
+    opts.strict_mode = true;
+    opts.target_active_type = active_type.get();
+
+    auto res = export_json_schema(pred, opts);
+    ASSERT_TRUE(res.ok());
+
+    const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(res.value());
+    const auto defs = parsed.try_get_obj(0, lite3cpp::HashedKey("$defs"));
+    ASSERT_TRUE(defs.has_value());
+
+    auto get_attr_enum = [&](std::string_view op_def_name,
+                             std::string_view attr_name) -> std::vector<std::string> {
+        const auto op_obj = parsed.try_get_obj(*defs, lite3cpp::HashedKey(op_def_name));
+        assert(op_obj.has_value());
+        const auto props = parsed.try_get_obj(*op_obj, lite3cpp::HashedKey("properties"));
+        assert(props.has_value());
+        const auto attrs = parsed.try_get_obj(*props, lite3cpp::HashedKey("attrs"));
+        assert(attrs.has_value());
+        const auto attr_props = parsed.try_get_obj(*attrs, lite3cpp::HashedKey("properties"));
+        assert(attr_props.has_value());
+        const auto attr_obj = parsed.try_get_obj(*attr_props, lite3cpp::HashedKey(attr_name));
+        assert(attr_obj.has_value());
+        const auto enum_arr = parsed.try_get_arr(*attr_obj, lite3cpp::HashedKey("enum"));
+        assert(enum_arr.has_value());
+        return read_str_array(parsed, *enum_arr);
+    };
+
+    // lite3.lens.get and lite3.lens.has narrow their "path" attribute to declared fields
+    const auto get_enum = get_attr_enum("op_lite3_lens_get", "path");
+    ASSERT_EQ(get_enum.size(), 3u);
+    ASSERT_EQ(get_enum[0], "amount");
+    ASSERT_EQ(get_enum[1], "status");
+    ASSERT_EQ(get_enum[2], "meta.region");
+
+    const auto has_enum = get_attr_enum("op_lite3_lens_has", "path");
+    ASSERT_EQ(has_enum, get_enum);
+
+    // lite3.active.prop narrows its "name" attribute to declared computed properties
+    const auto prop_enum = get_attr_enum("op_lite3_active_prop", "name");
+    ASSERT_EQ(prop_enum.size(), 1u);
+    ASSERT_EQ(prop_enum[0], "is_high");
+}
+
+TEST(json_schema_active_type_spec_envelope) {
+    auto schema = default_active_schema();
+    SynthesisProfile prof;
+    prof.name = "test.active_type.v1";
+    prof.description = "ActiveType specification";
+    prof.artifact_kind = ArtifactKind::ActiveTypeSpec;
+    prof.schema = schema;
+    prof.trust_tier = TrustTier::StateMutating;
+
+    // ActiveTypeSpec allows lite3.active.prop even when target_active_type == nullptr
+    const auto ops = effective_ops(prof, nullptr);
+    bool has_active_prop = false;
+    for (const OpDef* o : ops) {
+        if (o->name == "lite3.active.prop") {
+            has_active_prop = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(has_active_prop);
+
+    auto res = export_json_schema(prof, JsonSchemaOptions{});
+    ASSERT_TRUE(res.ok());
+
+    const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(res.value());
+    ASSERT_EQ(*parsed.try_get_str(0, lite3cpp::HashedKey("$schema")),
+              "https://json-schema.org/draft/2020-12/schema");
+
+    const auto props = parsed.try_get_obj(0, lite3cpp::HashedKey("properties"));
+    ASSERT_TRUE(props.has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("name")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("version")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("description")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("mixins")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("fields")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("invariants")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("properties")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("transition_guards")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("constructor")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("methods")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*props, lite3cpp::HashedKey("migrations")).has_value());
+
+    // Check invariants/guards reference Expr_Bool AST, properties reference Expr_Any AST, methods reference Stmt_Any AST
+    const auto defs = parsed.try_get_obj(0, lite3cpp::HashedKey("$defs"));
+    ASSERT_TRUE(defs.has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs, lite3cpp::HashedKey("Expr_Bool")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs, lite3cpp::HashedKey("Expr_Any")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs, lite3cpp::HashedKey("Stmt_Any")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs, lite3cpp::HashedKey("op_lite3_active_prop")).has_value());
+
+    auto assert_ast_wrapper_ref = [&](std::string_view wrapper_name, std::string_view expected_ref) {
+        const auto w = parsed.try_get_obj(*defs, lite3cpp::HashedKey(wrapper_name));
+        ASSERT_TRUE(w.has_value());
+        const auto wp = parsed.try_get_obj(*w, lite3cpp::HashedKey("properties"));
+        ASSERT_TRUE(wp.has_value());
+        const auto roots = parsed.try_get_obj(*wp, lite3cpp::HashedKey("roots"));
+        ASSERT_TRUE(roots.has_value());
+        const auto items = parsed.try_get_obj(*roots, lite3cpp::HashedKey("items"));
+        ASSERT_TRUE(items.has_value());
+        ASSERT_EQ(*parsed.try_get_str(*items, lite3cpp::HashedKey("$ref")), expected_ref);
+    };
+    assert_ast_wrapper_ref("AstModule_Expr_Bool", "#/$defs/Expr_Bool");
+    assert_ast_wrapper_ref("AstModule_Expr_Any", "#/$defs/Expr_Any");
+    assert_ast_wrapper_ref("AstModule_Stmt_Any", "#/$defs/Stmt_Any");
+
+    const auto inv_obj = parsed.try_get_obj(*props, lite3cpp::HashedKey("invariants"));
+    ASSERT_TRUE(inv_obj.has_value());
+    const auto inv_add = parsed.try_get_obj(*inv_obj, lite3cpp::HashedKey("additionalProperties"));
+    ASSERT_TRUE(inv_add.has_value());
+    ASSERT_EQ(*parsed.try_get_str(*inv_add, lite3cpp::HashedKey("$ref")), "#/$defs/AstModule_Expr_Bool");
+
+    const auto guards_obj = parsed.try_get_obj(*props, lite3cpp::HashedKey("transition_guards"));
+    ASSERT_TRUE(guards_obj.has_value());
+    const auto guards_add = parsed.try_get_obj(*guards_obj, lite3cpp::HashedKey("additionalProperties"));
+    ASSERT_TRUE(guards_add.has_value());
+    ASSERT_EQ(*parsed.try_get_str(*guards_add, lite3cpp::HashedKey("$ref")), "#/$defs/AstModule_Expr_Bool");
+
+    const auto method_def = parsed.try_get_obj(*defs, lite3cpp::HashedKey("ActiveMethodDef"));
+    ASSERT_TRUE(method_def.has_value());
+    const auto m_props = parsed.try_get_obj(*method_def, lite3cpp::HashedKey("properties"));
+    ASSERT_TRUE(m_props.has_value());
+    const auto m_body = parsed.try_get_obj(*m_props, lite3cpp::HashedKey("body"));
+    ASSERT_TRUE(m_body.has_value());
+    ASSERT_EQ(*parsed.try_get_str(*m_body, lite3cpp::HashedKey("$ref")), "#/$defs/AstModule_Stmt_Any");
+
+    // FieldSpec wire types match ActiveType::compile_json ("any","bool","i64","f64","str","bytes","list","map")
+    const auto field_spec = parsed.try_get_obj(*defs, lite3cpp::HashedKey("ActiveFieldSpec"));
+    ASSERT_TRUE(field_spec.has_value());
+    const auto fs_props = parsed.try_get_obj(*field_spec, lite3cpp::HashedKey("properties"));
+    ASSERT_TRUE(fs_props.has_value());
+    const auto fs_type = parsed.try_get_obj(*fs_props, lite3cpp::HashedKey("type"));
+    ASSERT_TRUE(fs_type.has_value());
+    const auto fs_enum = read_str_array(parsed, *parsed.try_get_arr(*fs_type, lite3cpp::HashedKey("enum")));
+    ASSERT_EQ(fs_enum.size(), 8u);
+    ASSERT_TRUE(contains_str(fs_enum, "i64"));
+    ASSERT_TRUE(contains_str(fs_enum, "f64"));
+    ASSERT_TRUE(contains_str(fs_enum, "str"));
+    ASSERT_TRUE(contains_str(fs_enum, "bool"));
+}
+
+TEST(json_schema_custom_envelope_and_registry_cache) {
+    auto schema = default_active_schema();
+    auto active_type = make_sample_active_type(schema);
+
+    int builder_calls = 0;
+    SynthesisProfile custom;
+    custom.name = "test.custom.env";
+    custom.description = "Custom multi-rule envelope";
+    custom.artifact_kind = ArtifactKind::CustomEnvelope;
+    custom.schema = schema;
+    custom.trust_tier = TrustTier::Governance;
+    custom.custom_schema_builder = [&builder_calls](const SynthesisProfile& prof,
+                                                    const JsonSchemaOptions&,
+                                                    std::string_view stratified_defs_json) -> Result<std::string> {
+        ++builder_calls;
+        if (stratified_defs_json.empty()) {
+            return Result<std::string>::failure(
+                Diagnostic{Severity::Error, ErrorCode::DomainValidationFailed, "empty defs", kInvalidNode, {}});
+        }
+        std::string out = R"({"$schema":"https://json-schema.org/draft/2020-12/schema","title":")" +
+                          prof.name + R"(","type":"object","properties":{"stmt":{"$ref":"#/$defs/Stmt_Any"}},"$defs":)" +
+                          std::string(stratified_defs_json) + "}";
+        return Result<std::string>::success(std::move(out));
+    };
+    custom.custom_envelope_codec = [](const SynthesisProfile&, std::string_view,
+                                      std::span<const uint8_t>, const ActiveTypeRegistry*) {
+        return CustomEnvelopeDecodeResult{};
+    };
+
+    SynthesisRegistry reg;
+    ASSERT_TRUE(reg.register_profile(custom).ok());
+    ASSERT_EQ(reg.schema_cache_size(), 0u);
+
+    // Unknown profile fails
+    ASSERT_FALSE(reg.export_json_schema("does.not.exist").ok());
+    ASSERT_EQ(reg.schema_cache_size(), 0u);
+
+    // First call generates & caches
+    JsonSchemaOptions opts1;
+    auto r1 = reg.export_json_schema("test.custom.env", opts1);
+    ASSERT_TRUE(r1.ok());
+    ASSERT_EQ(builder_calls, 1);
+    ASSERT_EQ(reg.schema_cache_size(), 1u);
+
+    const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(r1.value());
+    const auto defs = parsed.try_get_obj(0, lite3cpp::HashedKey("$defs"));
+    ASSERT_TRUE(defs.has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs, lite3cpp::HashedKey("Stmt_Any")).has_value());
+    ASSERT_TRUE(parsed.try_get_obj(*defs, lite3cpp::HashedKey("Expr_Bool")).has_value());
+
+    // Repeat call hits cache without calling builder
+    auto r1_repeat = reg.export_json_schema("test.custom.env", opts1);
+    ASSERT_TRUE(r1_repeat.ok());
+    ASSERT_EQ(r1_repeat.value(), r1.value());
+    ASSERT_EQ(builder_calls, 1);
+    ASSERT_EQ(reg.schema_cache_size(), 1u);
+
+    // Distinct option misses cache & inserts new entry
+    JsonSchemaOptions opts2;
+    opts2.strict_mode = false;
+    auto r2 = reg.export_json_schema("test.custom.env", opts2);
+    ASSERT_TRUE(r2.ok());
+    ASSERT_EQ(builder_calls, 2);
+    ASSERT_EQ(reg.schema_cache_size(), 2u);
+
+    // Distinct target_active_type misses cache & inserts new entry
+    JsonSchemaOptions opts3;
+    opts3.target_active_type = active_type.get();
+    auto r3 = reg.export_json_schema("test.custom.env", opts3);
+    ASSERT_TRUE(r3.ok());
+    ASSERT_EQ(builder_calls, 3);
+    ASSERT_EQ(reg.schema_cache_size(), 3u);
+
+    // clear_schema_cache empties cache
+    reg.clear_schema_cache();
+    ASSERT_EQ(reg.schema_cache_size(), 0u);
+
+    // Re-populate and verify set_formal_verifier invalidates cache
+    ASSERT_TRUE(reg.export_json_schema("test.custom.env", opts1).ok());
+    ASSERT_EQ(reg.schema_cache_size(), 1u);
+    ASSERT_EQ(builder_calls, 4);
+
+    ASSERT_TRUE(reg.set_formal_verifier("test.custom.env", nullptr).ok());
+    ASSERT_EQ(reg.schema_cache_size(), 0u);
+}
+
+TEST(json_schema_children_modes_allowed_values_and_custom_types) {
+    SchemaRegistry sreg;
+    auto d = sreg.dialect("demo", 1);
+    const TypeId tok_ty = d.opaque_type("demo.Token");
+    d.op("demo.make_token", NodeCategory::Expr)
+        .attr("mode", kTypeString, true, std::nullopt,
+              {Value::from_string("fast"), Value::from_string("safe")})
+        .attr("level", kTypeInt64, false, std::nullopt,
+              {Value::from_i64(1), Value::from_i64(2)})
+        .returns(tok_ty)
+        .description("Build a demo token");
+    d.op("demo.check_token", NodeCategory::Expr)
+        .child("tok", NodeCategory::Expr, tok_ty)
+        .returns(kTypeBool);
+    d.op("demo.all", NodeCategory::Expr)
+        .variadic_children(1, 16, NodeCategory::Expr, kTypeBool)
+        .returns(kTypeBool);
+
+    auto sres = sreg.freeze();
+    ASSERT_TRUE(sres.ok());
+    const auto schema = sres.value();
+
+    SynthesisProfile prof;
+    prof.name = "demo.custom_types.v1";
+    prof.schema = schema;
+    prof.allowed_root_categories = {NodeCategory::Expr};
+    prof.expected_root_type = kTypeBool;
+
+    auto res = export_json_schema(prof, JsonSchemaOptions{});
+    ASSERT_TRUE(res.ok());
+
+    const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(res.value());
+    const auto defs = parsed.try_get_obj(0, lite3cpp::HashedKey("$defs"));
+    ASSERT_TRUE(defs.has_value());
+
+    // Custom type bucket exists and references demo.make_token
+    const auto tok_bucket = parsed.try_get_obj(*defs, lite3cpp::HashedKey("Expr_demo_Token"));
+    ASSERT_TRUE(tok_bucket.has_value());
+    const auto tok_refs = read_ref_array(parsed, *parsed.try_get_arr(*tok_bucket, lite3cpp::HashedKey("anyOf")));
+    ASSERT_EQ(tok_refs.size(), 1u);
+    ASSERT_EQ(tok_refs[0], "#/$defs/op_demo_make_token");
+
+    // AttrSpec::allowed_values emitted as JSON Schema "enum"
+    const auto make_op = parsed.try_get_obj(*defs, lite3cpp::HashedKey("op_demo_make_token"));
+    ASSERT_TRUE(make_op.has_value());
+    ASSERT_EQ(*parsed.try_get_str(*make_op, lite3cpp::HashedKey("description")), "Build a demo token");
+    const auto make_props = parsed.try_get_obj(*make_op, lite3cpp::HashedKey("properties"));
+    const auto make_attrs = parsed.try_get_obj(*make_props, lite3cpp::HashedKey("attrs"));
+    const auto attr_props = parsed.try_get_obj(*make_attrs, lite3cpp::HashedKey("properties"));
+    const auto mode_attr = parsed.try_get_obj(*attr_props, lite3cpp::HashedKey("mode"));
+    const auto mode_enum = read_str_array(parsed, *parsed.try_get_arr(*mode_attr, lite3cpp::HashedKey("enum")));
+    ASSERT_EQ(mode_enum.size(), 2u);
+    ASSERT_EQ(mode_enum[0], "fast");
+    ASSERT_EQ(mode_enum[1], "safe");
+
+    const auto level_attr = parsed.try_get_obj(*attr_props, lite3cpp::HashedKey("level"));
+    const auto level_enum_arr = parsed.try_get_arr(*level_attr, lite3cpp::HashedKey("enum"));
+    ASSERT_TRUE(level_enum_arr.has_value());
+    ASSERT_EQ(*parsed.arr_try_get_i64(*level_enum_arr, 0), 1);
+    ASSERT_EQ(*parsed.arr_try_get_i64(*level_enum_arr, 1), 2);
+
+    // Fixed slot references custom bucket
+    const auto check_op = parsed.try_get_obj(*defs, lite3cpp::HashedKey("op_demo_check_token"));
+    const auto check_props = parsed.try_get_obj(*check_op, lite3cpp::HashedKey("properties"));
+    const auto check_children = parsed.try_get_obj(*check_props, lite3cpp::HashedKey("children"));
+    ASSERT_EQ(*parsed.try_get_str(*check_children, lite3cpp::HashedKey("type")), "object");
+    const auto slot_props = parsed.try_get_obj(*check_children, lite3cpp::HashedKey("properties"));
+    const auto tok_slot = parsed.try_get_obj(*slot_props, lite3cpp::HashedKey("tok"));
+    ASSERT_EQ(*parsed.try_get_str(*tok_slot, lite3cpp::HashedKey("$ref")), "#/$defs/Expr_demo_Token");
+
+    // Variadic children emits array with minItems/maxItems/items.$ref
+    const auto all_op = parsed.try_get_obj(*defs, lite3cpp::HashedKey("op_demo_all"));
+    const auto all_props = parsed.try_get_obj(*all_op, lite3cpp::HashedKey("properties"));
+    const auto all_children = parsed.try_get_obj(*all_props, lite3cpp::HashedKey("children"));
+    ASSERT_EQ(*parsed.try_get_str(*all_children, lite3cpp::HashedKey("type")), "array");
+    ASSERT_EQ(*parsed.try_get_i64(*all_children, lite3cpp::HashedKey("minItems")), 1);
+    ASSERT_EQ(*parsed.try_get_i64(*all_children, lite3cpp::HashedKey("maxItems")), 16);
+    const auto all_items = parsed.try_get_obj(*all_children, lite3cpp::HashedKey("items"));
+    ASSERT_EQ(*parsed.try_get_str(*all_items, lite3cpp::HashedKey("$ref")), "#/$defs/Expr_Bool");
 }
