@@ -1325,6 +1325,21 @@ TEST(repair_rank_candidates_edit_distance_and_edge_cases) {
         ASSERT_EQ(ranked[1], long_near);
         ASSERT_EQ(ranked[2], long_far);
     }
+
+    // 7. Needle > 512 bytes whose first 512 bytes match a haystack must NOT falsely receive substring bonus
+    {
+        const std::string query = std::string(512, 'a') + "B";
+        // Same ci_dist = 1, but all-uppercase first 512 chars + wrong tail (exact_dist = 128).
+        // If find_ci_ascii clamped needle.size() to 512, cand_false would falsely get -3 substring bonus.
+        const std::string cand_false = std::string(512, 'A') + "X";
+        // Same ci_dist = 1, exact case match everywhere except byte 0 (exact_dist = 1).
+        const std::string cand_case_match = "x" + std::string(511, 'a') + "B";
+        const std::vector<std::string_view> vocab = {cand_false, cand_case_match};
+        const auto ranked = rank_candidates(query, vocab, 2);
+        ASSERT_EQ(ranked.size(), 2u);
+        ASSERT_EQ(ranked[0], cand_case_match);
+        ASSERT_EQ(ranked[1], cand_false);
+    }
 }
 
 TEST(repair_enrich_diagnostics_unknown_op_and_path_normalization) {
@@ -1377,6 +1392,30 @@ TEST(repair_enrich_diagnostics_unknown_op_and_path_normalization) {
         ASSERT_EQ(repaired[2].json_path, "$");
         ASSERT_EQ(repaired[3].json_path, "$.roots[0]");
         ASSERT_EQ(repaired[4].json_path, "$[0].op");
+    }
+
+    // ProfilePolicy disallowed-op diagnostics ("Disallowed op '...'" and generic "Op '...'")
+    {
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::UnknownOp,
+                       "Disallowed op 'lite3.lens.set' in profile 'test.predicate.v1'",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::DomainValidationFailed,
+                       "Disallowed op 'lite3.lens.set' violates PureReadOnly tier",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::UnknownOp,
+                       "Op 'lite3.lens.set' is forbidden by profile policy",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+        };
+        const auto repaired = enrich_diagnostics(SynthStage::ProfilePolicy, diags, pred);
+        ASSERT_EQ(repaired.size(), 3u);
+        for (const RepairDiagnostic& rd : repaired) {
+            ASSERT_EQ(rd.stage, SynthStage::ProfilePolicy);
+            ASSERT_EQ(rd.actual, "lite3.lens.set");
+            ASSERT_FALSE(rd.candidates.empty());
+            ASSERT_EQ(rd.candidates[0], "lite3.lens.get");
+            ASSERT_FALSE(contains_str(rd.candidates, "lite3.lens.set"));
+        }
     }
 }
 
@@ -1531,7 +1570,36 @@ TEST(repair_enrich_diagnostics_attrs_enums_slots_types_and_domain) {
         }
     }
 
-    // 6. DomainValidationFailed with target_active_type ranks properties and fields
+    // 6. ArityMismatch on fixed and variadic ops
+    {
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::ArityMismatch,
+                       "Op 'core.cmp.eq' expects between 2 and 2 children, got 1",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::ArityMismatch,
+                       "Variadic op 'core.logic.all_of' expects between 1 and 65535 children, got 0",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+        };
+        const auto repaired = enrich_diagnostics(SynthStage::Validate, diags, pred);
+        ASSERT_EQ(repaired.size(), 2u);
+
+        // Fixed op: expected == "2", actual == "1", candidates == ["lhs", "rhs"] in declaration order
+        ASSERT_EQ(repaired[0].code, "ArityMismatch");
+        ASSERT_EQ(repaired[0].expected, "2");
+        ASSERT_EQ(repaired[0].actual, "1");
+        ASSERT_EQ(repaired[0].candidates.size(), 2u);
+        ASSERT_EQ(repaired[0].candidates[0], "lhs");
+        ASSERT_EQ(repaired[0].candidates[1], "rhs");
+
+        // Variadic op: expected == "1..65535", actual == "0", no named slots
+        ASSERT_EQ(repaired[1].code, "ArityMismatch");
+        ASSERT_EQ(repaired[1].expected, "1..65535");
+        ASSERT_EQ(repaired[1].actual, "0");
+        ASSERT_TRUE(repaired[1].candidates.empty());
+    }
+
+    // 7. DomainValidationFailed with target_active_type ranks properties and fields,
+    //    and does not corrupt quoted keywords like "Attribute 'path' on op 'lite3.lens.get'..."
     {
         auto active_schema = default_active_schema();
         auto active_type = make_sample_active_type(active_schema, true);
@@ -1544,10 +1612,13 @@ TEST(repair_enrich_diagnostics_attrs_enums_slots_types_and_domain) {
             Diagnostic{Severity::Error, ErrorCode::DomainValidationFailed,
                        "Op 'lite3.lens.get' references unknown field 'amnt'",
                        0, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::DomainValidationFailed,
+                       "Attribute 'path' on op 'lite3.lens.get' must not be empty",
+                       0, SourceSpan{0, 0, "/roots/0"}},
         };
         const auto repaired =
             enrich_diagnostics(SynthStage::Validate, diags, at_pred, active_type.get());
-        ASSERT_EQ(repaired.size(), 2u);
+        ASSERT_EQ(repaired.size(), 3u);
         ASSERT_EQ(repaired[0].code, "DomainValidationFailed");
         ASSERT_EQ(repaired[0].actual, "is_hgh");
         ASSERT_FALSE(repaired[0].candidates.empty());
@@ -1556,6 +1627,10 @@ TEST(repair_enrich_diagnostics_attrs_enums_slots_types_and_domain) {
         ASSERT_EQ(repaired[1].actual, "amnt");
         ASSERT_FALSE(repaired[1].candidates.empty());
         ASSERT_EQ(repaired[1].candidates[0], "amount");
+
+        // Quoted 'path' must NOT corrupt actual into " on op " or grab "lite3.lens.get"
+        ASSERT_TRUE(repaired[2].actual.empty());
+        ASSERT_TRUE(repaired[2].candidates.empty());
     }
 }
 

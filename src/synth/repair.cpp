@@ -1,13 +1,11 @@
 #include "dendron/synth.hpp"
+#include "json_writer.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -19,6 +17,8 @@
 namespace dendron::synth {
 
 namespace {
+
+using detail::JsonWriter;
 
 inline constexpr size_t kMaxEditLen = 128;
 inline constexpr size_t kEditPrefixLen = 96;
@@ -80,10 +80,10 @@ size_t find_ci_ascii(std::string_view haystack,
         return 0;
     }
     const size_t hlen = std::min(haystack.size(), max_scan);
-    const size_t nlen = std::min(needle.size(), max_scan);
-    if (nlen > hlen) {
+    if (needle.size() > hlen) {
         return std::string_view::npos;
     }
+    const size_t nlen = needle.size();
     for (size_t i = 0; i + nlen <= hlen; ++i) {
         bool match = true;
         for (size_t j = 0; j < nlen; ++j) {
@@ -320,6 +320,71 @@ bool is_word_boundary_before(std::string_view sv, size_t pos) noexcept {
     return !is_ident_char(sv[pos - 1]);
 }
 
+bool is_word_boundary_after(std::string_view sv, size_t end_pos) noexcept {
+    if (end_pos >= sv.size()) {
+        return true;
+    }
+    return !is_ident_char(sv[end_pos]);
+}
+
+size_t find_unquoted_keyword_ci(std::string_view msg, std::string_view keyword) noexcept {
+    if (keyword.empty() || keyword.size() > msg.size()) {
+        return std::string_view::npos;
+    }
+    bool in_single_quote = false;
+    for (size_t i = 0; i < msg.size(); ++i) {
+        if (msg[i] == '\'') {
+            in_single_quote = !in_single_quote;
+            continue;
+        }
+        if (in_single_quote) {
+            continue;
+        }
+        if (i + keyword.size() > msg.size()) {
+            break;
+        }
+        if (!is_word_boundary_before(msg, i) || !is_word_boundary_after(msg, i + keyword.size())) {
+            continue;
+        }
+        if (i > 0 && msg[i - 1] == '\'') {
+            continue;
+        }
+        if (iequals_ascii(msg.substr(i, keyword.size()), keyword)) {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+std::string_view extract_quoted_for_domain_keyword(std::string_view msg, size_t kw_end) noexcept {
+    size_t pos = kw_end;
+    auto skip_ws = [&]() {
+        while (pos < msg.size() && (msg[pos] == ' ' || msg[pos] == '\t' || msg[pos] == ':' || msg[pos] == '=')) {
+            ++pos;
+        }
+    };
+    skip_ws();
+    // Allow optional qualifier word immediately after keyword (e.g. "field path 'x'" or "property name 'x'")
+    for (std::string_view qual : {std::string_view("path"), std::string_view("name")}) {
+        if (pos + qual.size() <= msg.size() &&
+            iequals_ascii(msg.substr(pos, qual.size()), qual) &&
+            is_word_boundary_after(msg, pos + qual.size())) {
+            pos += qual.size();
+            skip_ws();
+            break;
+        }
+    }
+    if (pos >= msg.size() || msg[pos] != '\'') {
+        return {};
+    }
+    const size_t start = pos + 1;
+    const size_t end = msg.find('\'', start);
+    if (end == std::string_view::npos || end <= start) {
+        return {};
+    }
+    return msg.substr(start, end - start);
+}
+
 size_t find_word_marker(std::string_view msg, std::string_view marker, size_t from = 0) noexcept {
     size_t pos = from;
     while (pos < msg.size()) {
@@ -348,24 +413,13 @@ std::string_view extract_quoted_after(std::string_view msg, std::string_view pre
     return msg.substr(start, end - start);
 }
 
-std::string_view extract_first_quoted(std::string_view msg, size_t from_pos = 0) noexcept {
-    const size_t q1 = msg.find('\'', from_pos);
-    if (q1 == std::string_view::npos) {
-        return {};
-    }
-    const size_t q2 = msg.find('\'', q1 + 1);
-    if (q2 == std::string_view::npos || q2 <= q1 + 1) {
-        return {};
-    }
-    return msg.substr(q1 + 1, q2 - (q1 + 1));
-}
-
 std::string_view extract_op_name(std::string_view msg) noexcept {
-    static constexpr std::array<std::string_view, 5> kMarkers = {{
+    static constexpr std::array<std::string_view, 6> kMarkers = {{
         "on op '",
         "of op '",
         "for op '",
         "op '",
+        "Op '",
         "Unknown op '",
     }};
     for (std::string_view marker : kMarkers) {
@@ -469,132 +523,6 @@ std::optional<NodeCategory> resolve_category_token(std::string_view tok) noexcep
     return std::nullopt;
 }
 
-// Minimal zero-dependency RFC 8259 JSON Writer (mirrors src/synth/json_schema.cpp)
-class JsonWriter {
-public:
-    explicit JsonWriter(size_t reserve_bytes = 512) { out_.reserve(reserve_bytes); }
-
-    void raw(std::string_view sv) { out_.append(sv); }
-    void ch(char c) { out_.push_back(c); }
-
-    void str(std::string_view sv) {
-        out_.push_back('"');
-        for (unsigned char c : sv) {
-            switch (c) {
-                case '"':  out_.append("\\\""); break;
-                case '\\': out_.append("\\\\"); break;
-                case '\b': out_.append("\\b"); break;
-                case '\f': out_.append("\\f"); break;
-                case '\n': out_.append("\\n"); break;
-                case '\r': out_.append("\\r"); break;
-                case '\t': out_.append("\\t"); break;
-                default:
-                    if (c < 0x20u) {
-                        char esc[7];
-                        std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(c));
-                        out_.append(esc, 6);
-                    } else {
-                        out_.push_back(static_cast<char>(c));
-                    }
-                    break;
-            }
-        }
-        out_.push_back('"');
-    }
-
-    void key(std::string_view k) {
-        str(k);
-        out_.push_back(':');
-    }
-
-    void boolean(bool v) { out_.append(v ? "true" : "false"); }
-
-    void i64(int64_t v) {
-        char buf[32];
-        const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-        if (ec == std::errc{}) {
-            out_.append(buf, static_cast<size_t>(ptr - buf));
-        }
-    }
-
-    void f64(double v) {
-        if (!std::isfinite(v)) {
-            out_.append("null");
-            return;
-        }
-        if (v == 0.0) {
-            v = 0.0;
-        }
-        char buf[64];
-        const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-        if (ec != std::errc{}) {
-            out_.append("0.0");
-            return;
-        }
-        const std::string_view sv(buf, static_cast<size_t>(ptr - buf));
-        out_.append(sv);
-        if (sv.find_first_of(".eE") == std::string_view::npos) {
-            out_.append(".0");
-        }
-    }
-
-    void value(const Value& v) {
-        switch (v.type_id()) {
-            case kTypeVoid:
-                out_.append("null");
-                break;
-            case kTypeBool:
-                boolean(v.as_bool());
-                break;
-            case kTypeInt64:
-                i64(v.as_i64());
-                break;
-            case kTypeFloat64:
-                f64(v.as_f64());
-                break;
-            case kTypeString:
-                str(v.as_string_view());
-                break;
-            case kTypeBytes: {
-                const BytesView bv = v.as_bytes_view();
-                str(base64_encode(std::span<const uint8_t>(bv.data, bv.size)));
-                break;
-            }
-            case kTypeList: {
-                ch('[');
-                if (const auto& list = v.as_list()) {
-                    for (size_t i = 0; i < list->size(); ++i) {
-                        if (i > 0) ch(',');
-                        value((*list)[i]);
-                    }
-                }
-                ch(']');
-                break;
-            }
-            case kTypeMap: {
-                ch('{');
-                if (const auto& map = v.as_map()) {
-                    for (size_t i = 0; i < map->size(); ++i) {
-                        if (i > 0) ch(',');
-                        key((*map)[i].first);
-                        value((*map)[i].second);
-                    }
-                }
-                ch('}');
-                break;
-            }
-            default:
-                out_.append("null");
-                break;
-        }
-    }
-
-    std::string finish() && { return std::move(out_); }
-
-private:
-    std::string out_;
-};
-
 std::string stringify_allowed_value(const Value& v) {
     switch (v.type_id()) {
         case kTypeVoid:
@@ -673,12 +601,32 @@ std::vector<std::string> suggest_ops_for_bucket(const std::vector<const OpDef*>&
     return out;
 }
 
+std::string format_arity_range(size_t min_c, size_t max_c) {
+    if (min_c == max_c) {
+        return std::to_string(min_c);
+    }
+    return std::to_string(min_c) + ".." + std::to_string(max_c);
+}
+
 bool enrich_unknown_op(std::string_view msg,
                        const std::vector<std::string_view>& allowed_op_names,
-                       RepairDiagnostic& rd) {
-    std::string_view bad_op = extract_quoted_after(msg, "Unknown op '");
-    if (bad_op.empty()) {
-        bad_op = extract_quoted_after(msg, "unknown op '");
+                       RepairDiagnostic& rd,
+                       bool fallback_extract_op) {
+    static constexpr std::array<std::string_view, 4> kUnknownMarkers = {{
+        "Unknown op '",
+        "unknown op '",
+        "Disallowed op '",
+        "disallowed op '",
+    }};
+    std::string_view bad_op;
+    for (std::string_view marker : kUnknownMarkers) {
+        bad_op = extract_quoted_after(msg, marker);
+        if (!bad_op.empty()) {
+            break;
+        }
+    }
+    if (bad_op.empty() && fallback_extract_op) {
+        bad_op = extract_op_name(msg);
     }
     if (bad_op.empty()) {
         return false;
@@ -806,12 +754,67 @@ std::vector<RepairDiagnostic> enrich_diagnostics(SynthStage stage,
 
         switch (d.code) {
             case ErrorCode::UnknownOp: {
-                if (!enrich_unknown_op(msg, allowed_op_names, rd)) {
+                if (!enrich_unknown_op(msg, allowed_op_names, rd, /*fallback_extract_op=*/true)) {
                     // Fallback (e.g. "Unknown OpId 99") -> suggest top allowed ops
                     const size_t k = std::min(kDefaultMaxCandidates, allowed_op_names.size());
                     rd.candidates.reserve(k);
                     for (size_t i = 0; i < k; ++i) {
                         rd.candidates.emplace_back(allowed_op_names[i]);
+                    }
+                }
+                break;
+            }
+
+            case ErrorCode::ArityMismatch: {
+                // Parse "expects between <min> and <max> children, got <actual>"
+                const size_t between_pos = find_word_marker(msg, "expects between ");
+                if (between_pos != std::string_view::npos) {
+                    const size_t min_start = between_pos + 16;  // strlen("expects between ")
+                    const std::string_view min_tok = trim_token(msg.substr(min_start));
+                    const size_t and_pos = find_word_marker(msg, "and ", min_start + min_tok.size());
+                    if (and_pos != std::string_view::npos) {
+                        const std::string_view max_tok = trim_token(msg.substr(and_pos + 4));
+                        if (!min_tok.empty() && !max_tok.empty()) {
+                            rd.expected = (min_tok == max_tok)
+                                              ? std::string(min_tok)
+                                              : (std::string(min_tok) + ".." + std::string(max_tok));
+                        }
+                    }
+                    const size_t got_pos = find_word_marker(msg, "got ", min_start);
+                    if (got_pos != std::string_view::npos) {
+                        const std::string_view act_tok = trim_token(msg.substr(got_pos + 4));
+                        if (!act_tok.empty()) {
+                            rd.actual = std::string(act_tok);
+                        }
+                    }
+                } else {
+                    const auto [exp_tok, act_tok] = extract_expected_and_actual(msg);
+                    if (!exp_tok.empty()) {
+                        rd.expected = std::string(exp_tok);
+                    }
+                    if (!act_tok.empty()) {
+                        rd.actual = std::string(act_tok);
+                    }
+                }
+
+                if (const OpDef* op_def = find_schema_op(profile, extract_op_name(msg))) {
+                    if (op_def->children.mode == ChildSpec::Mode::Fixed) {
+                        if (rd.expected.empty()) {
+                            size_t req_count = 0;
+                            for (const ChildSlot& s : op_def->children.slots) {
+                                if (!s.optional) {
+                                    ++req_count;
+                                }
+                            }
+                            rd.expected = format_arity_range(req_count, op_def->children.slots.size());
+                        }
+                        rd.candidates.reserve(op_def->children.slots.size());
+                        for (const ChildSlot& s : op_def->children.slots) {
+                            rd.candidates.push_back(s.name);
+                        }
+                    } else if (rd.expected.empty()) {
+                        rd.expected = format_arity_range(
+                            op_def->children.min_count, op_def->children.max_count);
                     }
                 }
                 break;
@@ -897,7 +900,7 @@ std::vector<RepairDiagnostic> enrich_diagnostics(SynthStage stage,
             }
 
             case ErrorCode::WireDecodeError: {
-                if (enrich_unknown_op(msg, allowed_op_names, rd)) {
+                if (enrich_unknown_op(msg, allowed_op_names, rd, /*fallback_extract_op=*/false)) {
                     break;
                 }
                 if (std::string_view bad_slot =
@@ -1022,50 +1025,54 @@ std::vector<RepairDiagnostic> enrich_diagnostics(SynthStage stage,
             }
 
             case ErrorCode::DomainValidationFailed: {
+                if (enrich_unknown_op(msg, allowed_op_names, rd, /*fallback_extract_op=*/false)) {
+                    break;
+                }
                 if (target_active_type != nullptr) {
-                    size_t prop_pos = find_ci_ascii(msg, "property");
+                    size_t prop_pos = find_unquoted_keyword_ci(msg, "property");
+                    size_t prop_len = 8;
                     if (prop_pos == std::string_view::npos) {
-                        prop_pos = find_ci_ascii(msg, "active prop");
+                        prop_pos = find_unquoted_keyword_ci(msg, "active prop");
+                        prop_len = 11;
                     }
-                    size_t field_pos = find_ci_ascii(msg, "field");
+                    size_t field_pos = find_unquoted_keyword_ci(msg, "field");
+                    size_t field_len = 5;
                     if (field_pos == std::string_view::npos) {
-                        field_pos = find_ci_ascii(msg, "path");
+                        field_pos = find_unquoted_keyword_ci(msg, "path");
+                        field_len = 4;
                     }
 
                     if (prop_pos != std::string_view::npos) {
-                        std::string_view bad_prop = extract_first_quoted(msg, prop_pos);
-                        if (bad_prop.empty()) {
-                            bad_prop = extract_first_quoted(msg);
-                        }
+                        const std::string_view bad_prop =
+                            extract_quoted_for_domain_keyword(msg, prop_pos + prop_len);
                         if (!bad_prop.empty()) {
                             rd.actual = std::string(bad_prop);
-                        }
-                        const auto& props = target_active_type->flattened_def().properties;
-                        if (!props.empty()) {
-                            std::vector<std::string_view> vocab;
-                            vocab.reserve(props.size());
-                            for (const auto& [pname, _] : props) {
-                                vocab.emplace_back(pname);
+                            const auto& props = target_active_type->flattened_def().properties;
+                            if (!props.empty()) {
+                                std::vector<std::string_view> vocab;
+                                vocab.reserve(props.size());
+                                for (const auto& [pname, _] : props) {
+                                    vocab.emplace_back(pname);
+                                }
+                                rd.candidates =
+                                    rank_candidates(bad_prop, vocab, kDefaultMaxCandidates);
                             }
-                            rd.candidates = rank_candidates(bad_prop, vocab, kDefaultMaxCandidates);
                         }
                     } else if (field_pos != std::string_view::npos) {
-                        std::string_view bad_field = extract_first_quoted(msg, field_pos);
-                        if (bad_field.empty()) {
-                            bad_field = extract_first_quoted(msg);
-                        }
+                        const std::string_view bad_field =
+                            extract_quoted_for_domain_keyword(msg, field_pos + field_len);
                         if (!bad_field.empty()) {
                             rd.actual = std::string(bad_field);
-                        }
-                        const auto& fields = target_active_type->fields();
-                        if (!fields.empty()) {
-                            std::vector<std::string_view> vocab;
-                            vocab.reserve(fields.size());
-                            for (const FieldSpec& fs : fields) {
-                                vocab.emplace_back(fs.name);
+                            const auto& fields = target_active_type->fields();
+                            if (!fields.empty()) {
+                                std::vector<std::string_view> vocab;
+                                vocab.reserve(fields.size());
+                                for (const FieldSpec& fs : fields) {
+                                    vocab.emplace_back(fs.name);
+                                }
+                                rd.candidates =
+                                    rank_candidates(bad_field, vocab, kDefaultMaxCandidates);
                             }
-                            rd.candidates =
-                                rank_candidates(bad_field, vocab, kDefaultMaxCandidates);
                         }
                     }
                 }
