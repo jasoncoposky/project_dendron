@@ -927,8 +927,18 @@ TEST(synth_z3_extended_lens_predicate_and_active_type_edge_cases) {
     SynthesisPipeline pipeline(reg);
     auto sealer = make_test_sealer();
 
-    // 8a. Lens with copy_all_except, rename, let, if, ctx_get, and old_get safety invariants
+    // 8a. Lens with copy_all_except, rename, let, if, ctx_get, old_get, and target_active_type
     {
+        const std::string target_order_json = R"({
+            "name": "billing.Order",
+            "version": "1",
+            "fields": [
+                {"name": "amount", "type": "i64", "required": true, "min_i64": 0}
+            ]
+        })";
+        auto order_at = ActiveType::compile_json(target_order_json);
+        ASSERT_TRUE(order_at.ok());
+
         const std::string rich_lens = R"({
             "roots": [{
                 "op": "core.control.seq",
@@ -972,6 +982,7 @@ TEST(synth_z3_extended_lens_predicate_and_active_type_edge_cases) {
         req.profile_name = "dendron.lens.v1";
         req.payload_json = rich_lens;
         req.author_id = "lens-agent";
+        req.target_active_type = order_at.value().get();
         req.safety_invariants = {
             SafetyInvariantSpec{
                 "no_secret_or_old_uid",
@@ -985,7 +996,7 @@ TEST(synth_z3_extended_lens_predicate_and_active_type_edge_cases) {
             },
             SafetyInvariantSpec{
                 "fee_bounded_by_amount",
-                R"({"roots":[{"op":"core.cmp.gte","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"amount"}},"rhs":{"op":"core.literal.i64","attrs":{"value":0}}}}]})",
+                "",
                 R"({"roots":[{"op":"core.logic.all_of","children":[{"op":"core.cmp.gte","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"fee"}},"rhs":{"op":"core.literal.i64","attrs":{"value":0}}}},{"op":"core.cmp.lte","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"fee"}},"rhs":{"op":"lite3.active.old_get","attrs":{"path":"amount"}}}}]}]})",
             },
         };
@@ -1093,5 +1104,631 @@ TEST(synth_z3_extended_lens_predicate_and_active_type_edge_cases) {
         ASSERT_FALSE(res.diagnostics.empty());
         ASSERT_EQ(res.diagnostics[0].stage, SynthStage::FormalProof);
         ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+}
+
+// ============================================================================
+// 9. Regression: lens set / set_if_missing / mask with nullable RHS fails closed
+// ============================================================================
+
+TEST(synth_z3_regression_lens_null_rhs_fails_closed) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    attach_builtin_z3_verifiers(reg);
+
+    SynthesisProfile strict_lens = *reg.find("dendron.lens.v1");
+    strict_lens.name = "dendron.lens.strict_null_rhs.v1";
+    strict_lens.require_exact_proof = true;
+    ASSERT_TRUE(reg.register_profile(strict_lens).ok());
+
+    SynthesisPipeline pipeline(reg);
+    auto sealer = make_test_sealer();
+
+    const SafetyInvariantSpec no_ssn_when_opt_absent{
+        "no_ssn_when_opt_absent",
+        R"({"roots":[{"op":"core.logic.not","children":{"operand":{"op":"lite3.lens.has","attrs":{"path":"opt"}}}}]})",
+        R"({"roots":[{"op":"core.logic.not","children":{"operand":{"op":"lite3.lens.has","attrs":{"path":"ssn"}}}}]})",
+    };
+
+    // 9a. lens.set("ssn", get("opt")) -> runtime writes Type::Null (has == true!), MUST be Unknown
+    {
+        const std::string set_opt_lens = R"({
+            "roots": [{
+                "op": "lite3.lens.set",
+                "attrs": {"key": "ssn"},
+                "children": {"value": {"op": "lite3.lens.get", "attrs": {"path": "opt"}}}
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.strict_null_rhs.v1";
+        req.payload_json = set_opt_lens;
+        req.author_id = "soundness-agent";
+        req.safety_invariants = {no_ssn_when_opt_absent};
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+
+    // 9b. lens.set_if_missing("ssn", get("opt")) -> MUST be Unknown
+    {
+        const std::string sim_opt_lens = R"({
+            "roots": [{
+                "op": "lite3.lens.set_if_missing",
+                "attrs": {"key": "ssn"},
+                "children": {"value": {"op": "lite3.lens.get", "attrs": {"path": "opt"}}}
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.strict_null_rhs.v1";
+        req.payload_json = sim_opt_lens;
+        req.author_id = "soundness-agent";
+        req.safety_invariants = {no_ssn_when_opt_absent};
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+
+    // 9c. lens.mask("ssn", get("opt")) -> runtime preserves key with Type::Null, MUST be Unknown
+    {
+        const std::string mask_opt_lens = R"({
+            "roots": [{
+                "op": "core.control.seq",
+                "children": [
+                    {"op": "lite3.lens.copy_all"},
+                    {
+                        "op": "lite3.lens.mask",
+                        "attrs": {"key": "ssn"},
+                        "children": {"replacement": {"op": "lite3.lens.get", "attrs": {"path": "opt"}}}
+                    }
+                ]
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.strict_null_rhs.v1";
+        req.payload_json = mask_opt_lens;
+        req.author_id = "soundness-agent";
+        req.safety_invariants = {no_ssn_when_opt_absent};
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+
+    // 9d. lens.set("ssn", ctx_get("maybe")) -> ctx_get can be absent/null, MUST be Unknown
+    {
+        const std::string set_ctx_lens = R"({
+            "roots": [{
+                "op": "lite3.lens.set",
+                "attrs": {"key": "ssn"},
+                "children": {"value": {"op": "lite3.lens.ctx_get", "attrs": {"path": "maybe"}}}
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.strict_null_rhs.v1";
+        req.payload_json = set_ctx_lens;
+        req.author_id = "soundness-agent";
+        req.safety_invariants = {
+            SafetyInvariantSpec{
+                "ssn_present",
+                "",
+                R"({"roots":[{"op":"lite3.lens.has","attrs":{"path":"ssn"}}]})",
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+}
+
+// ============================================================================
+// 10. Regression: conflicting inferred sorts fail closed to Unknown (never Proven)
+// ============================================================================
+
+TEST(synth_z3_regression_sort_conflicts_fail_closed) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    attach_builtin_z3_verifiers(reg);
+
+    SynthesisProfile strict_pred = *reg.find("dendron.predicate.v1");
+    strict_pred.name = "dendron.predicate.strict_sort.v1";
+    strict_pred.require_exact_proof = true;
+    ASSERT_TRUE(reg.register_profile(strict_pred).ok());
+
+    SynthesisProfile strict_lens = *reg.find("dendron.lens.v1");
+    strict_lens.name = "dendron.lens.strict_sort.v1";
+    strict_lens.require_exact_proof = true;
+    ASSERT_TRUE(reg.register_profile(strict_lens).ok());
+
+    SynthesisPipeline pipeline(reg);
+    auto sealer = make_test_sealer();
+
+    // 10a. Untyped predicate `x != "one"` + invariant `x != 5` -> MUST be Unknown (not Proven!)
+    {
+        const std::string pred = R"({
+            "roots": [{
+                "op": "core.cmp.neq",
+                "children": {
+                    "lhs": {"op": "lite3.lens.get", "attrs": {"path": "x"}},
+                    "rhs": {"op": "core.literal.str", "attrs": {"value": "one"}}
+                }
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.strict_sort.v1";
+        req.payload_json = pred;
+        req.author_id = "sort-agent";
+        req.safety_invariants = {
+            SafetyInvariantSpec{
+                "x_not_5",
+                "",
+                R"({"roots":[{"op":"core.cmp.neq","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"x"}},"rhs":{"op":"core.literal.i64","attrs":{"value":5}}}}]})",
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        const ProofCheckResult* chk = find_check(res.certificate, "x_not_5");
+        ASSERT_TRUE(chk != nullptr);
+        ASSERT_EQ(chk->status, ProofCheckStatus::Unknown);
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+
+    // 10b. Untyped predicate `x == "a"` + invariant `x >= 0` -> MUST be Unknown (not Proven!)
+    {
+        const std::string pred = R"({
+            "roots": [{
+                "op": "core.cmp.eq",
+                "children": {
+                    "lhs": {"op": "lite3.lens.get", "attrs": {"path": "x"}},
+                    "rhs": {"op": "core.literal.str", "attrs": {"value": "a"}}
+                }
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.strict_sort.v1";
+        req.payload_json = pred;
+        req.author_id = "sort-agent";
+        req.safety_invariants = {
+            SafetyInvariantSpec{
+                "x_non_neg",
+                "",
+                R"({"roots":[{"op":"core.cmp.gte","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"x"}},"rhs":{"op":"core.literal.i64","attrs":{"value":0}}}}]})",
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        const ProofCheckResult* chk = find_check(res.certificate, "x_non_neg");
+        ASSERT_TRUE(chk != nullptr);
+        ASSERT_EQ(chk->status, ProofCheckStatus::Unknown);
+    }
+
+    // 10c. Lens copy_all with pre `x == "a"` and output invariant `x >= 0` -> MUST be Unknown
+    {
+        const std::string copy_lens = R"({"roots":[{"op":"lite3.lens.copy_all"}]})";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.strict_sort.v1";
+        req.payload_json = copy_lens;
+        req.author_id = "sort-agent";
+        req.safety_invariants = {
+            SafetyInvariantSpec{
+                "x_str_vs_int",
+                R"({"roots":[{"op":"core.cmp.eq","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"x"}},"rhs":{"op":"core.literal.str","attrs":{"value":"a"}}}}]})",
+                R"({"roots":[{"op":"core.cmp.gte","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"x"}},"rhs":{"op":"core.literal.i64","attrs":{"value":0}}}}]})",
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        const ProofCheckResult* chk = find_check(res.certificate, "x_str_vs_int");
+        ASSERT_TRUE(chk != nullptr);
+        ASSERT_EQ(chk->status, ProofCheckStatus::Unknown);
+    }
+}
+
+// ============================================================================
+// 11. Regression: ActiveType undeclared fields, kTypeAny fields & ctx sort conflicts
+// ============================================================================
+
+TEST(synth_z3_regression_active_type_undeclared_and_ctx_conflict) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    attach_builtin_z3_verifiers(reg);
+
+    SynthesisProfile strict_at = *reg.find("dendron.active_type.v1");
+    strict_at.name = "dendron.active_type.strict_inv.v1";
+    strict_at.require_exact_proof = true;
+    ASSERT_TRUE(reg.register_profile(strict_at).ok());
+
+    SynthesisPipeline pipeline(reg);
+    auto sealer = make_test_sealer();
+
+    const std::string at_json = R"({
+        "name": "sec.Resource",
+        "version": "1",
+        "fields": [
+            {"name": "balance", "type": "i64", "required": true, "min_i64": 0},
+            {"name": "meta", "type": "any", "required": false}
+        ],
+        "transition_guards": {
+            "admin_only_drop": {
+                "version": 1,
+                "roots": [{
+                    "op": "core.logic.any_of",
+                    "children": [
+                        {
+                            "op": "core.cmp.gte",
+                            "children": {
+                                "lhs": {"op": "lite3.active.new_get", "attrs": {"path": "balance"}},
+                                "rhs": {"op": "lite3.active.old_get", "attrs": {"path": "balance"}}
+                            }
+                        },
+                        {
+                            "op": "core.cmp.eq",
+                            "children": {
+                                "lhs": {"op": "lite3.lens.ctx_get", "attrs": {"path": "role"}},
+                                "rhs": {"op": "core.literal.str", "attrs": {"value": "admin"}}
+                            }
+                        }
+                    ]
+                }]
+            }
+        }
+    })";
+
+    // 11a. Undeclared string field `tag != "secret"` -> MUST be Unknown (not Proven!)
+    {
+        SynthesisRequest req;
+        req.profile_name = "dendron.active_type.strict_inv.v1";
+        req.payload_json = at_json;
+        req.author_id = "sec-agent";
+        req.safety_invariants = {
+            SafetyInvariantSpec{
+                "undeclared_tag",
+                "",
+                R"({"roots":[{"op":"core.cmp.neq","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"tag"}},"rhs":{"op":"core.literal.str","attrs":{"value":"secret"}}}}]})",
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        const ProofCheckResult* chk = find_check(res.certificate, "undeclared_tag");
+        ASSERT_TRUE(chk != nullptr);
+        ASSERT_EQ(chk->status, ProofCheckStatus::Unknown);
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+
+    // 11b. Declared kTypeAny field `meta != "secret"` -> MUST be Unknown (not Proven!)
+    {
+        SynthesisRequest req;
+        req.profile_name = "dendron.active_type.strict_inv.v1";
+        req.payload_json = at_json;
+        req.author_id = "sec-agent";
+        req.safety_invariants = {
+            SafetyInvariantSpec{
+                "untyped_meta",
+                "",
+                R"({"roots":[{"op":"core.cmp.neq","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"meta"}},"rhs":{"op":"core.literal.str","attrs":{"value":"secret"}}}}]})",
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        const ProofCheckResult* chk = find_check(res.certificate, "untyped_meta");
+        ASSERT_TRUE(chk != nullptr);
+        ASSERT_EQ(chk->status, ProofCheckStatus::Unknown);
+    }
+
+    // 11c. Conflicting ctx sort: guard uses ctx.role as String, invariant uses ctx.role as Int64
+    {
+        SynthesisRequest req;
+        req.profile_name = "dendron.active_type.strict_inv.v1";
+        req.payload_json = at_json;
+        req.author_id = "sec-agent";
+        req.safety_invariants = {
+            SafetyInvariantSpec{
+                "ctx_role_sort_conflict",
+                R"({"roots":[{"op":"core.cmp.lt","children":{"lhs":{"op":"lite3.active.new_get","attrs":{"path":"balance"}},"rhs":{"op":"lite3.active.old_get","attrs":{"path":"balance"}}}}]})",
+                R"({"roots":[{"op":"core.cmp.neq","children":{"lhs":{"op":"lite3.lens.ctx_get","attrs":{"path":"role"}},"rhs":{"op":"core.literal.i64","attrs":{"value":42}}}}]})",
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        const ProofCheckResult* chk = find_check(res.certificate, "ctx_role_sort_conflict");
+        ASSERT_TRUE(chk != nullptr);
+        ASSERT_EQ(chk->status, ProofCheckStatus::Unknown);
+    }
+}
+
+// ============================================================================
+// 12. Regression: nested-key mask & set_if_missing + invalid SafetyInvariantSpecs
+// ============================================================================
+
+TEST(synth_z3_regression_nested_keys_and_invalid_invariants) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    attach_builtin_z3_verifiers(reg);
+
+    SynthesisProfile strict_lens = *reg.find("dendron.lens.v1");
+    strict_lens.name = "dendron.lens.strict_nested.v1";
+    strict_lens.require_exact_proof = true;
+    ASSERT_TRUE(reg.register_profile(strict_lens).ok());
+
+    SynthesisProfile strict_pred = *reg.find("dendron.predicate.v1");
+    strict_pred.name = "dendron.predicate.strict_inv.v1";
+    strict_pred.require_exact_proof = true;
+    ASSERT_TRUE(reg.register_profile(strict_pred).ok());
+
+    SynthesisPipeline pipeline(reg);
+    auto sealer = make_test_sealer();
+
+    const SafetyInvariantSpec nested_user_ssn{
+        "nested_user_ssn",
+        R"({"roots":[{"op":"lite3.lens.has","attrs":{"path":"user.ssn"}}]})",
+        R"({"roots":[{"op":"lite3.lens.has","attrs":{"path":"user.ssn"}}]})",
+    };
+
+    // 12a. Nested-key lens.mask("user", "x") with invariant on "user.ssn" -> Unknown
+    {
+        const std::string lens_json = R"({
+            "roots": [{
+                "op": "core.control.seq",
+                "children": [
+                    {"op": "lite3.lens.copy_all"},
+                    {
+                        "op": "lite3.lens.mask",
+                        "attrs": {"key": "user"},
+                        "children": {"replacement": {"op": "core.literal.str", "attrs": {"value": "x"}}}
+                    }
+                ]
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.strict_nested.v1";
+        req.payload_json = lens_json;
+        req.author_id = "nested-agent";
+        req.safety_invariants = {nested_user_ssn};
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+
+    // 12b. Nested-key lens.set_if_missing("user", "x") with invariant on "user.ssn" -> Unknown
+    {
+        const std::string lens_json = R"({
+            "roots": [{
+                "op": "core.control.seq",
+                "children": [
+                    {"op": "lite3.lens.copy_all"},
+                    {
+                        "op": "lite3.lens.set_if_missing",
+                        "attrs": {"key": "user"},
+                        "children": {"value": {"op": "core.literal.str", "attrs": {"value": "x"}}}
+                    }
+                ]
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.strict_nested.v1";
+        req.payload_json = lens_json;
+        req.author_id = "nested-agent";
+        req.safety_invariants = {nested_user_ssn};
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+
+    // 12c. Non-boolean, statement, multi-root, empty, and malformed SafetyInvariantSpecs -> Unknown
+    {
+        const std::string valid_pred =
+            R"({"roots":[{"op":"core.cmp.gte","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"x"}},"rhs":{"op":"core.literal.i64","attrs":{"value":0}}}}]})";
+
+        const std::vector<SafetyInvariantSpec> bad_specs = {
+            {"non_bool_str", "", R"({"roots":[{"op":"core.literal.str","attrs":{"value":"hello"}}]})"},
+            {"stmt_root", "", R"({"roots":[{"op":"lite3.lens.copy_all"}]})"},
+            {"multi_root", "", R"({"roots":[{"op":"core.literal.bool","attrs":{"value":true}},{"op":"core.literal.bool","attrs":{"value":false}}]})"},
+            {"empty_prop", "", ""},
+            {"malformed_json", "", "{not valid json"},
+            {"non_bool_pre", R"({"roots":[{"op":"core.literal.i64","attrs":{"value":1}}]})", R"({"roots":[{"op":"core.literal.bool","attrs":{"value":true}}]})"},
+        };
+
+        for (const SafetyInvariantSpec& bad : bad_specs) {
+            SynthesisRequest req;
+            req.profile_name = "dendron.predicate.strict_inv.v1";
+            req.payload_json = valid_pred;
+            req.author_id = "inv-agent";
+            req.safety_invariants = {bad};
+
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+            const ProofCheckResult* chk = find_check(res.certificate, bad.name);
+            ASSERT_TRUE(chk != nullptr);
+            ASSERT_EQ(chk->status, ProofCheckStatus::Unknown);
+            ASSERT_FALSE(res.diagnostics.empty());
+            ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+        }
+    }
+}
+
+// ============================================================================
+// 13. core.cmp.prefix Z3 order + make_lens_z3_hook with target_active_type & prop inlining
+// ============================================================================
+
+TEST(synth_z3_prefix_order_and_lens_target_active_type_prop_inlining) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    attach_builtin_z3_verifiers(reg);
+    SynthesisPipeline pipeline(reg);
+    auto sealer = make_test_sealer();
+
+    // 13a. core.cmp.prefix end-to-end (verifying z3::prefixof(prefix, str) order)
+    {
+        const std::string public_pred = R"({
+            "roots": [{
+                "op": "core.cmp.prefix",
+                "children": {
+                    "str": {"op": "lite3.lens.get", "attrs": {"path": "path"}},
+                    "prefix": {"op": "core.literal.str", "attrs": {"value": "/public/"}}
+                }
+            }]
+        })";
+
+        // Proven: prefix(path, "/public/") => prefix(path, "/")
+        {
+            SynthesisRequest req;
+            req.profile_name = "dendron.predicate.v1";
+            req.payload_json = public_pred;
+            req.author_id = "route-agent";
+            req.safety_invariants = {
+                SafetyInvariantSpec{
+                    "starts_with_slash",
+                    "",
+                    R"({"roots":[{"op":"core.cmp.prefix","children":{"str":{"op":"lite3.lens.get","attrs":{"path":"path"}},"prefix":{"op":"core.literal.str","attrs":{"value":"/"}}}}]})",
+                },
+            };
+
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_TRUE(res.ok);
+            ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Proven);
+        }
+
+        // Counterexample: prefix(path, "/public/") !=> prefix(path, "/admin/")
+        {
+            SynthesisRequest req;
+            req.profile_name = "dendron.predicate.v1";
+            req.payload_json = public_pred;
+            req.author_id = "route-agent";
+            req.safety_invariants = {
+                SafetyInvariantSpec{
+                    "must_be_admin",
+                    "",
+                    R"({"roots":[{"op":"core.cmp.prefix","children":{"str":{"op":"lite3.lens.get","attrs":{"path":"path"}},"prefix":{"op":"core.literal.str","attrs":{"value":"/admin/"}}}}]})",
+                },
+            };
+
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Counterexample);
+            const auto witness = try_parse_witness_object(res.diagnostics[0].witness_json);
+            ASSERT_TRUE(witness.has_value());
+            const auto in_ofs = witness->try_get_obj(0, lite3cpp::HashedKey("in"));
+            ASSERT_TRUE(in_ofs.has_value());
+            const auto path_val = witness->try_get_str(*in_ofs, lite3cpp::HashedKey("path"));
+            ASSERT_TRUE(path_val.has_value());
+            ASSERT_TRUE(path_val->starts_with("/public/"));
+        }
+    }
+
+    // 13b. make_lens_z3_hook with target_active_type != nullptr (prop inlining + shape axioms)
+    {
+        SynthesisProfile active_lens = *reg.find("dendron.lens.v1");
+        active_lens.name = "dendron.active_lens.v1";
+        active_lens.schema = default_active_schema();
+        active_lens.require_exact_proof = true;
+        ASSERT_TRUE(reg.register_profile(active_lens).ok());
+
+        const std::string target_at_json = R"({
+            "name": "acct.Invoice",
+            "version": "1",
+            "fields": [
+                {"name": "total", "type": "i64", "required": true, "min_i64": 10},
+                {"name": "ssn", "type": "str", "required": true}
+            ],
+            "properties": {
+                "is_high_value": {
+                    "version": 1,
+                    "roots": [{
+                        "op": "core.cmp.gte",
+                        "children": {
+                            "lhs": {"op": "lite3.lens.get", "attrs": {"path": "total"}},
+                            "rhs": {"op": "core.literal.i64", "attrs": {"value": 100}}
+                        }
+                    }]
+                }
+            }
+        })";
+        auto at_res = ActiveType::compile_json(target_at_json);
+        ASSERT_TRUE(at_res.ok());
+
+        const std::string lens_with_prop = R"({
+            "roots": [{
+                "op": "core.control.seq",
+                "children": [
+                    {"op": "lite3.lens.copy_all"},
+                    {"op": "lite3.lens.drop", "attrs": {"key": "ssn"}},
+                    {
+                        "op": "core.control.if",
+                        "children": {
+                            "cond": {"op": "lite3.active.prop", "attrs": {"name": "is_high_value"}},
+                            "then": {
+                                "op": "lite3.lens.set",
+                                "attrs": {"key": "tier"},
+                                "children": {"value": {"op": "core.literal.str", "attrs": {"value": "enterprise"}}}
+                            },
+                            "else": {
+                                "op": "lite3.lens.set",
+                                "attrs": {"key": "tier"},
+                                "children": {"value": {"op": "core.literal.str", "attrs": {"value": "standard"}}}
+                            }
+                        }
+                    }
+                ]
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.active_lens.v1";
+        req.payload_json = lens_with_prop;
+        req.author_id = "active-lens-agent";
+        req.target_active_type = at_res.value().get();
+        req.safety_invariants = {
+            SafetyInvariantSpec{
+                "no_ssn_and_total_ge_10",
+                "",
+                R"({"roots":[{"op":"core.logic.all_of","children":[{"op":"core.logic.not","children":{"operand":{"op":"lite3.lens.has","attrs":{"path":"ssn"}}}},{"op":"core.cmp.gte","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"total"}},"rhs":{"op":"core.literal.i64","attrs":{"value":10}}}}]}]})",
+            },
+            SafetyInvariantSpec{
+                "high_value_gets_enterprise",
+                R"({"roots":[{"op":"lite3.active.prop","attrs":{"name":"is_high_value"}}]})",
+                R"({"roots":[{"op":"core.cmp.eq","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"tier"}},"rhs":{"op":"core.literal.str","attrs":{"value":"enterprise"}}}}]})",
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_TRUE(res.ok);
+        ASSERT_EQ(res.status, BundleStatus::Approved);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Proven);
     }
 }

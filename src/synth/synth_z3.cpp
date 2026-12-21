@@ -147,13 +147,6 @@ void configure_solver(z3::context& ctx, z3::solver& solver, uint32_t timeout_ms)
     solver.set(p);
 }
 
-[[nodiscard]] z3::expr conjoin_or_true(z3::context& ctx, const z3::expr_vector& vec) {
-    if (vec.empty()) {
-        return ctx.bool_val(true);
-    }
-    return z3::mk_and(vec);
-}
-
 [[nodiscard]] std::unordered_map<std::string, std::shared_ptr<const AstModule>> build_prop_map(
     const ActiveType& type) {
     std::unordered_map<std::string, std::shared_ptr<const AstModule>> out;
@@ -201,6 +194,40 @@ void configure_solver(z3::context& ctx, z3::solver& solver, uint32_t timeout_ms)
         }
     }
     return false;
+}
+
+template <typename Fn>
+[[nodiscard]] std::vector<ProofCheckResult> run_z3_hook_boundary(std::string_view hook_label,
+                                                                 Fn&& fn) noexcept {
+    std::vector<ProofCheckResult> checks;
+    try {
+        fn(checks);
+    } catch (const z3::exception& e) {
+        checks.push_back(ProofCheckResult{
+            std::string(hook_label),
+            ProofCheckStatus::Unknown,
+            0,
+            std::string("Z3 exception: ") + e.msg(),
+            "",
+        });
+    } catch (const std::exception& e) {
+        checks.push_back(ProofCheckResult{
+            std::string(hook_label),
+            ProofCheckStatus::Unknown,
+            0,
+            std::string("Exception during ") + std::string(hook_label) + ": " + e.what(),
+            "",
+        });
+    } catch (...) {
+        checks.push_back(ProofCheckResult{
+            std::string(hook_label),
+            ProofCheckStatus::Unknown,
+            0,
+            "Unknown exception during " + std::string(hook_label),
+            "",
+        });
+    }
+    return checks;
 }
 
 // ============================================================================
@@ -262,7 +289,6 @@ void configure_solver(z3::context& ctx, z3::solver& solver, uint32_t timeout_ms)
         }
         if (inner.starts_with("/ ")) {
             std::string_view rest = trim_ws(inner.substr(2));
-            // Split two top-level s-expression tokens
             size_t split = std::string_view::npos;
             int depth = 0;
             for (size_t i = 0; i < rest.size(); ++i) {
@@ -372,7 +398,6 @@ void write_typed_assignment_json(JsonWriter& w, std::string_view raw, TypeId typ
         return;
     }
 
-    // Untyped / ctx fallback: infer scalar literal cleanly
     if (raw == "true") {
         w.boolean(true);
         return;
@@ -474,7 +499,7 @@ void write_typed_assignment_json(JsonWriter& w, std::string_view raw, TypeId typ
         for (const std::string& k : keys) {
             const auto hit = g.has.find(k);
             if (hit != g.has.end() && !hit->second) {
-                continue;  // absent field
+                continue;
             }
             if (!first) w.ch(',');
             first = false;
@@ -528,78 +553,7 @@ void write_typed_assignment_json(JsonWriter& w, std::string_view raw, TypeId typ
 }
 
 // ============================================================================
-// SafetyInvariantSpec AST Decoding (matches pipeline.cpp metadata defaults)
-// ============================================================================
-
-[[nodiscard]] Result<AstModule> decode_invariant_ast_json(std::string_view json_str,
-                                                          const Schema& schema) {
-    auto make_err = [](ErrorCode code, std::string msg) {
-        Diagnostic d;
-        d.severity = Severity::Error;
-        d.code = code;
-        d.message = std::move(msg);
-        return Result<AstModule>::failure(std::move(d));
-    };
-
-    if (json_str.empty()) {
-        return make_err(ErrorCode::WireDecodeError, "SafetyInvariantSpec AST JSON is empty");
-    }
-
-    Buffer staged;
-    try {
-        lite3cpp::lite3_json::from_json_into(json_str, staged);
-        if (!is_valid_object_view(staged.view())) {
-            return make_err(ErrorCode::WireDecodeError,
-                            "SafetyInvariantSpec AST JSON root must be an object");
-        }
-        // Allow bare node object {"op": ...} by wrapping into {"roots": [...]}
-        if (staged.get_type_noexcept(0, kKeyRoots) == Type::Invalid &&
-            staged.get_type_noexcept(0, kKeyOp) == Type::String) {
-            std::string wrapped;
-            wrapped.reserve(json_str.size() + 16);
-            wrapped.append("{\"roots\":[");
-            wrapped.append(json_str);
-            wrapped.append("]}");
-            staged.clear();
-            lite3cpp::lite3_json::from_json_into(wrapped, staged);
-        }
-        if (staged.get_type_noexcept(0, kKeyVersion) == Type::Invalid) {
-            staged.set_i64(0, kKeyVersion, 1);
-        }
-        if (staged.get_type_noexcept(0, kKeySchemaFingerprint) == Type::Invalid) {
-            staged.set_str(0, kKeySchemaFingerprint, format_fingerprint_hex(schema.fingerprint()));
-        }
-        if (staged.get_type_noexcept(0, kKeyDialects) == Type::Invalid) {
-            const size_t d_arr = staged.set_arr(0, kKeyDialects);
-            for (const DialectInfo& d : schema.dialects()) {
-                staged.arr_append_str(d_arr, d.name + "@" + std::to_string(d.version));
-            }
-        }
-    } catch (const lite3cpp::exception& e) {
-        return make_err(ErrorCode::WireDecodeError,
-                        std::string("SafetyInvariantSpec JSON parse error: ") + e.what());
-    } catch (const std::exception& e) {
-        return make_err(ErrorCode::WireDecodeError,
-                        std::string("SafetyInvariantSpec parse error: ") + e.what());
-    }
-
-    DecodeOptions dopts;
-    dopts.verify_fingerprint = true;
-    dopts.validate_on_decode = true;
-    dopts.record_spans = false;
-
-    auto dec = decode_lite3(staged, schema, dopts);
-    if (!dec.ok()) {
-        return Result<AstModule>::failure(dec.diagnostics());
-    }
-    if (dec.value().roots.empty()) {
-        return make_err(ErrorCode::InvalidNodeId, "SafetyInvariantSpec AST has no root node");
-    }
-    return dec;
-}
-
-// ============================================================================
-// Cached Ops & Shared Symbolic Execution Engine (Predicates + Lenses)
+// Cached Ops & Pure-AST Type Prescanner (No Z3 Dependency)
 // ============================================================================
 
 struct CachedOps {
@@ -735,288 +689,36 @@ enum class BufView : uint8_t {
     Out = 1,
 };
 
-struct SymbolicField {
-    z3::expr has;
-    z3::expr val;
-};
-
-using SymbolicStateMap = std::map<std::string, SymbolicField, std::less<>>;
-
-[[nodiscard]] std::optional<std::pair<z3::expr, z3::expr>> align_ite_branches(
-    z3::context& ctx,
-    const z3::expr& a,
-    const z3::expr& b) {
-    if (Z3_is_eq_sort(ctx, a.get_sort(), b.get_sort())) {
-        return std::make_pair(a, b);
-    }
-    if ((a.is_int() || a.is_real()) && (b.is_int() || b.is_real())) {
-        return std::make_pair(smt::coerce_to_real(ctx, a), smt::coerce_to_real(ctx, b));
-    }
-    return std::nullopt;
-}
-
-[[nodiscard]] bool key_excluded(std::string_view key, const ValueList& excluded) noexcept {
-    if (!excluded) {
-        return false;
-    }
-    for (const Value& ex : *excluded) {
-        if (ex.type_id() != kTypeString) {
-            continue;
-        }
-        const std::string_view ex_sv = ex.as_string_view();
-        if (ex_sv.find('.') != std::string_view::npos) {
-            continue;
-        }
-        if (key == ex_sv) {
-            return true;
-        }
-        if (key.size() > ex_sv.size() && key.starts_with(ex_sv) && key[ex_sv.size()] == '.') {
-            return true;
-        }
-    }
-    return false;
-}
-
-void erase_key_and_children(SymbolicStateMap& state, std::string_view key) {
-    auto it = state.find(key);
-    if (it != state.end()) {
-        state.erase(it);
-    }
-    std::string prefix(key);
-    prefix.push_back('.');
-    for (auto cur = state.lower_bound(prefix); cur != state.end();) {
-        if (cur->first.starts_with(prefix)) {
-            cur = state.erase(cur);
-        } else {
-            break;
-        }
-    }
-}
-
-struct SymbolicLensPredModel {
-    z3::context& zctx;
-    const Schema& cand_schema;
-    const Schema& inv_schema;
-    CachedOps cand_ops;
-    CachedOps inv_ops;
-    smt::Z3LoweringContext lctx_cand;
-    smt::Z3LoweringContext lctx_inv;
-
-    z3::sort bytes_sort;
-    z3::sort map_sort;
-    z3::sort list_sort;
-
-    BufView active_view = BufView::In;
+struct AstTypePrescanner {
     std::map<std::string, TypeId, std::less<>> in_field_types;
     std::map<std::string, TypeId, std::less<>> out_field_types;
     std::map<std::string, TypeId, std::less<>> ctx_types;
     std::set<std::string, std::less<>> field_universe;
+    std::set<std::string, std::less<>> touched_fields;
+    std::set<std::string, std::less<>> touched_ctx;
+    bool has_conflict = false;
+    std::string conflict_reason;
 
-    std::map<std::string, z3::expr, std::less<>> all_vars;
-    std::map<std::string, z3::expr, std::less<>> local_has;
-    uint32_t fresh_counter = 0;
-
-    bool exact = true;
-    std::string inexact_reason;
-
-    SymbolicLensPredModel(z3::context& ctx,
-                          const Schema& c_schema,
-                          const Schema& i_schema,
-                          const ActiveType* target_at)
-        : zctx(ctx),
-          cand_schema(c_schema),
-          inv_schema(i_schema),
-          cand_ops(c_schema),
-          inv_ops(i_schema),
-          lctx_cand(ctx, c_schema),
-          lctx_inv(ctx, i_schema),
-          bytes_sort(ctx.uninterpreted_sort("DendronBytes")),
-          map_sort(ctx.uninterpreted_sort("DendronMap")),
-          list_sort(ctx.uninterpreted_sort("DendronList")) {
-        if (target_at != nullptr) {
-            for (const FieldSpec& fs : target_at->flattened_def().fields) {
-                in_field_types.insert_or_assign(fs.name, effective_field_type(fs));
-                field_universe.insert(fs.name);
+    void seed_from_active_type(const ActiveType* target_at, bool seed_out = false) {
+        if (!target_at) return;
+        for (const FieldSpec& fs : target_at->flattened_def().fields) {
+            const TypeId eff = effective_field_type(fs);
+            if (is_known_field_type(eff)) {
+                in_field_types.insert_or_assign(fs.name, eff);
+                if (seed_out) {
+                    out_field_types.insert_or_assign(fs.name, eff);
+                }
             }
-        }
-        install_dialect_lowerer(lctx_cand, cand_ops);
-        install_dialect_lowerer(lctx_inv, inv_ops);
-    }
-
-    void mark_inexact(std::string reason) {
-        exact = false;
-        if (inexact_reason.empty()) {
-            inexact_reason = std::move(reason);
+            field_universe.insert(fs.name);
         }
     }
 
-    [[nodiscard]] bool has_child_keys_in_universe(std::string_view key) const {
-        std::string prefix(key);
-        prefix.push_back('.');
-        auto it = field_universe.lower_bound(prefix);
-        return it != field_universe.end() && it->starts_with(prefix);
-    }
-
-    [[nodiscard]] bool expr_matches_type(const z3::expr& e, TypeId t) const {
-        switch (t) {
-            case kTypeBool:   return e.is_bool();
-            case kTypeInt64:  return e.is_int();
-            case kTypeFloat64: return e.is_real();
-            case kTypeString: return is_string_expr(e);
-            case kTypeBytes:  return Z3_is_eq_sort(zctx, e.get_sort(), bytes_sort);
-            case kTypeMap:    return Z3_is_eq_sort(zctx, e.get_sort(), map_sort);
-            case kTypeList:   return Z3_is_eq_sort(zctx, e.get_sort(), list_sort);
-            default:          return e.is_int();
+    void record_conflict(std::string reason) {
+        has_conflict = true;
+        if (conflict_reason.empty()) {
+            conflict_reason = std::move(reason);
         }
     }
-
-    [[nodiscard]] TypeId type_from_z3_expr(const z3::expr& e) const {
-        if (e.is_bool()) return kTypeBool;
-        if (e.is_int()) return kTypeInt64;
-        if (e.is_real()) return kTypeFloat64;
-        if (is_string_expr(e)) return kTypeString;
-        if (Z3_is_eq_sort(zctx, e.get_sort(), bytes_sort)) return kTypeBytes;
-        if (Z3_is_eq_sort(zctx, e.get_sort(), map_sort)) return kTypeMap;
-        if (Z3_is_eq_sort(zctx, e.get_sort(), list_sort)) return kTypeList;
-        return kTypeInt64;
-    }
-
-    [[nodiscard]] std::string_view prefix_for(BufView v) const noexcept {
-        return v == BufView::In ? "in" : "out";
-    }
-
-    [[nodiscard]] TypeId lookup_field_type(BufView v, std::string_view name) const {
-        const auto& primary = (v == BufView::Out) ? out_field_types : in_field_types;
-        if (auto it = primary.find(name); it != primary.end() && is_known_field_type(it->second)) {
-            return it->second;
-        }
-        const auto& secondary = (v == BufView::Out) ? in_field_types : out_field_types;
-        if (auto it = secondary.find(name);
-            it != secondary.end() && is_known_field_type(it->second)) {
-            return it->second;
-        }
-        return kTypeInt64;
-    }
-
-    [[nodiscard]] TypeId lookup_ctx_type(std::string_view name) const {
-        if (auto it = ctx_types.find(name);
-            it != ctx_types.end() && is_known_field_type(it->second)) {
-            return it->second;
-        }
-        return kTypeInt64;
-    }
-
-    [[nodiscard]] z3::expr get_or_create_var(std::string_view full_name, TypeId type) {
-        auto it = all_vars.find(full_name);
-        if (it != all_vars.end() && expr_matches_type(it->second, type)) {
-            return it->second;
-        }
-        std::string key(full_name);
-        z3::expr v = [&]() -> z3::expr {
-            switch (type) {
-                case kTypeBool:    return zctx.bool_const(key.c_str());
-                case kTypeInt64:   return zctx.int_const(key.c_str());
-                case kTypeFloat64: return zctx.real_const(key.c_str());
-                case kTypeString:  return zctx.string_const(key.c_str());
-                case kTypeBytes:   return zctx.constant(key.c_str(), bytes_sort);
-                case kTypeMap:     return zctx.constant(key.c_str(), map_sort);
-                case kTypeList:    return zctx.constant(key.c_str(), list_sort);
-                default:           return zctx.int_const(key.c_str());
-            }
-        }();
-        all_vars.insert_or_assign(std::move(key), v);
-        return v;
-    }
-
-    [[nodiscard]] z3::expr get_state_field_var(BufView view,
-                                               std::string_view name,
-                                               std::optional<TypeId> explicit_type = std::nullopt) {
-        field_universe.emplace(name);
-        std::string full;
-        full.reserve(name.size() + 6);
-        full.append(prefix_for(view));
-        full.push_back('.');
-        full.append(name);
-        if (!explicit_type.has_value()) {
-            if (auto it = all_vars.find(full); it != all_vars.end()) {
-                return it->second;
-            }
-        }
-        const TypeId t = explicit_type.value_or(lookup_field_type(view, name));
-        return get_or_create_var(full, t);
-    }
-
-    [[nodiscard]] z3::expr get_state_has_var(BufView view, std::string_view name) {
-        field_universe.emplace(name);
-        std::string full;
-        full.reserve(name.size() + 10);
-        full.append(prefix_for(view));
-        full.append(".has.");
-        full.append(name);
-        return get_or_create_var(full, kTypeBool);
-    }
-
-    [[nodiscard]] z3::expr get_ctx_var(std::string_view name, TypeId type) {
-        std::string full("ctx.");
-        full.append(name);
-        if (type == kTypeAny) {
-            if (auto it = all_vars.find(full); it != all_vars.end()) {
-                return it->second;
-            }
-            return get_or_create_var(full, lookup_ctx_type(name));
-        }
-        if (auto it = all_vars.find(full);
-            it != all_vars.end() && expr_matches_type(it->second, type)) {
-            return it->second;
-        }
-        if (is_known_field_type(type)) {
-            ctx_types.insert_or_assign(std::string(name), type);
-        }
-        return get_or_create_var(full, type);
-    }
-
-    void install_dialect_lowerer(smt::Z3LoweringContext& lctx, const CachedOps& ops) {
-        lctx.set_dialect_lowerer(
-            [this, &ops](smt::Z3LoweringContext&, NodeView node) -> std::optional<smt::LowerResult> {
-                const OpId op = node.op();
-                if (op != ops.lens_get && op != ops.lens_has && op != ops.lens_ctx_get &&
-                    op != ops.active_old_get && op != ops.active_old_has &&
-                    op != ops.active_new_get && op != ops.active_new_has) {
-                    return std::nullopt;
-                }
-
-                const AttrEntry* path_attr = node.find_attr_hashed(kHashPath, "path");
-                if (!path_attr || path_attr->value.type_id() != kTypeString) {
-                    return smt::LowerResult::failure(node.id(),
-                                                     "active/lens op missing string 'path'");
-                }
-                const std::string_view path = path_attr->value.as_string_view();
-
-                if (op == ops.lens_ctx_get) {
-                    return smt::LowerResult::success(get_ctx_var(path, lookup_ctx_type(path)));
-                }
-                if (op == ops.active_old_get) {
-                    return smt::LowerResult::success(get_state_field_var(BufView::In, path));
-                }
-                if (op == ops.active_old_has) {
-                    return smt::LowerResult::success(get_state_has_var(BufView::In, path));
-                }
-                if (op == ops.active_new_get) {
-                    return smt::LowerResult::success(get_state_field_var(BufView::Out, path));
-                }
-                if (op == ops.active_new_has) {
-                    return smt::LowerResult::success(get_state_has_var(BufView::Out, path));
-                }
-                if (op == ops.lens_get) {
-                    return smt::LowerResult::success(get_state_field_var(active_view, path));
-                }
-                return smt::LowerResult::success(get_state_has_var(active_view, path));
-            });
-    }
-
-    // ------------------------------------------------------------------------
-    // Fixpoint Type & Field-Universe Pre-Scan
-    // ------------------------------------------------------------------------
 
     struct InferenceState {
         std::map<std::string, TypeId, std::less<>> local_types;
@@ -1031,15 +733,21 @@ struct SymbolicLensPredModel {
         if (it == target.end() || !is_known_field_type(it->second)) {
             target.insert_or_assign(std::string(path), t);
             st.changed = true;
+        } else if (it->second != t) {
+            record_conflict("Conflicting inferred sorts for field '" + std::string(path) + "'");
         }
     }
 
     void record_ctx_type(std::string_view path, TypeId t, InferenceState& st) {
+        touched_ctx.emplace(path);
         if (!is_known_field_type(t)) return;
         auto it = ctx_types.find(path);
         if (it == ctx_types.end() || !is_known_field_type(it->second)) {
             ctx_types.insert_or_assign(std::string(path), t);
             st.changed = true;
+        } else if (it->second != t) {
+            record_conflict("Conflicting inferred sorts for context field 'ctx." +
+                            std::string(path) + "'");
         }
     }
 
@@ -1076,7 +784,7 @@ struct SymbolicLensPredModel {
         if (op == ops.ite) {
             const auto ch = nv.children();
             if (ch.size() >= 3) {
-                TypeId tt = infer_expr_type(mod, ch[1], ops, default_view, st);
+                const TypeId tt = infer_expr_type(mod, ch[1], ops, default_view, st);
                 if (is_known_field_type(tt)) return tt;
                 return infer_expr_type(mod, ch[2], ops, default_view, st);
             }
@@ -1155,11 +863,20 @@ struct SymbolicLensPredModel {
         if (op == ops.ctrl_var) {
             if (const AttrEntry* na = nv.find_attr_hashed(kHashName, "name");
                 na && na->value.type_id() == kTypeString) {
+                if (na->value.as_string_view() == "$result") {
+                    if (expected != kTypeBool) {
+                        record_conflict("Conflicting inferred sort for '$result'");
+                    }
+                    return;
+                }
                 auto it = st.local_types.find(na->value.as_string_view());
                 if (it == st.local_types.end() || !is_known_field_type(it->second)) {
                     st.local_types.insert_or_assign(std::string(na->value.as_string_view()),
                                                     expected);
                     st.changed = true;
+                } else if (it->second != expected) {
+                    record_conflict("Conflicting inferred sorts for local variable '" +
+                                    std::string(na->value.as_string_view()) + "'");
                 }
             }
             return;
@@ -1170,6 +887,11 @@ struct SymbolicLensPredModel {
                 propagate_expected_type(mod, ch[1], expected, ops, default_view, st);
                 propagate_expected_type(mod, ch[2], expected, ops, default_view, st);
             }
+            return;
+        }
+        const TypeId actual = infer_expr_type(mod, id, ops, default_view, st);
+        if (is_known_field_type(actual) && actual != expected) {
+            record_conflict("Incompatible expression sorts in symbolic lowering");
         }
     }
 
@@ -1195,8 +917,11 @@ struct SymbolicLensPredModel {
         if (op == ops.ctrl_if) {
             if (!ch.empty()) {
                 scan_node_for_types(mod, ch[0], ops, default_view, st);
-                if (!is_known_field_type(infer_expr_type(mod, ch[0], ops, default_view, st))) {
+                const TypeId ct = infer_expr_type(mod, ch[0], ops, default_view, st);
+                if (!is_known_field_type(ct)) {
                     propagate_expected_type(mod, ch[0], kTypeBool, ops, default_view, st);
+                } else if (ct != kTypeBool) {
+                    record_conflict("Non-boolean condition in core.control.if");
                 }
             }
             auto saved_locals = st.local_types;
@@ -1211,12 +936,22 @@ struct SymbolicLensPredModel {
             return;
         }
 
+        if (op == ops.lens_ctx_get) {
+            if (const AttrEntry* pa = nv.find_attr_hashed(kHashPath, "path");
+                pa && pa->value.type_id() == kTypeString) {
+                touched_ctx.emplace(pa->value.as_string_view());
+            }
+            return;
+        }
+
         if (op == ops.lens_get || op == ops.lens_has || op == ops.active_old_get ||
             op == ops.active_old_has || op == ops.active_new_get || op == ops.active_new_has) {
             if (const AttrEntry* pa = nv.find_attr_hashed(kHashPath, "path");
                 pa && pa->value.type_id() == kTypeString) {
                 field_universe.emplace(pa->value.as_string_view());
+                touched_fields.emplace(pa->value.as_string_view());
             }
+            return;
         }
 
         if (op == ops.lens_copy_all_except) {
@@ -1241,10 +976,14 @@ struct SymbolicLensPredModel {
                     const TypeId val_t = infer_expr_type(mod, ch[0], ops, default_view, st);
                     auto it = out_field_types.find(key);
                     const TypeId key_t = (it != out_field_types.end()) ? it->second : kTypeAny;
-                    if (is_known_field_type(key_t)) {
+                    if (is_known_field_type(key_t) && !is_known_field_type(val_t)) {
                         propagate_expected_type(mod, ch[0], key_t, ops, default_view, st);
-                    } else if (is_known_field_type(val_t)) {
+                    } else if (is_known_field_type(val_t) && !is_known_field_type(key_t)) {
                         record_field_type(BufView::Out, key, val_t, st);
+                    } else if (is_known_field_type(key_t) && is_known_field_type(val_t) &&
+                               key_t != val_t) {
+                        record_conflict("Conflicting sort written to output field '" +
+                                        std::string(key) + "'");
                     }
                 }
             }
@@ -1278,6 +1017,9 @@ struct SymbolicLensPredModel {
                     record_field_type(BufView::Out, dst, st_t, st);
                 } else if (is_known_field_type(dt_t) && !is_known_field_type(st_t)) {
                     record_field_type(BufView::In, src, dt_t, st);
+                } else if (is_known_field_type(st_t) && is_known_field_type(dt_t) && st_t != dt_t) {
+                    record_conflict("Conflicting sorts across copy_field '" + std::string(src) +
+                                    "' -> '" + std::string(dst) + "'");
                 }
             }
             return;
@@ -1299,6 +1041,9 @@ struct SymbolicLensPredModel {
                     record_field_type(BufView::Out, to, ft, st);
                 } else if (is_known_field_type(tt) && !is_known_field_type(ft)) {
                     record_field_type(BufView::Out, from, tt, st);
+                } else if (is_known_field_type(ft) && is_known_field_type(tt) && ft != tt) {
+                    record_conflict("Conflicting sorts across rename '" + std::string(from) +
+                                    "' -> '" + std::string(to) + "'");
                 }
             }
             return;
@@ -1313,9 +1058,12 @@ struct SymbolicLensPredModel {
                     const TypeId init_t = infer_expr_type(mod, ch[0], ops, default_view, st);
                     auto it = st.local_types.find(vname);
                     if (is_known_field_type(init_t)) {
-                        if (it == st.local_types.end() || it->second != init_t) {
+                        if (it == st.local_types.end() || !is_known_field_type(it->second)) {
                             st.local_types.insert_or_assign(std::string(vname), init_t);
                             st.changed = true;
+                        } else if (it->second != init_t) {
+                            record_conflict("Conflicting inferred sorts for local '" +
+                                            std::string(vname) + "'");
                         }
                     } else if (it != st.local_types.end() && is_known_field_type(it->second)) {
                         propagate_expected_type(mod, ch[0], it->second, ops, default_view, st);
@@ -1338,6 +1086,8 @@ struct SymbolicLensPredModel {
                     propagate_expected_type(mod, ch[1], t0, ops, default_view, st);
                 } else if (is_known_field_type(t1) && !is_known_field_type(t0)) {
                     propagate_expected_type(mod, ch[0], t1, ops, default_view, st);
+                } else if (is_known_field_type(t0) && is_known_field_type(t1) && t0 != t1) {
+                    record_conflict("Conflicting operand sorts in comparison");
                 }
             }
             return;
@@ -1348,8 +1098,11 @@ struct SymbolicLensPredModel {
             for (size_t i = 0; i < 3; ++i) {
                 const TypeId t = infer_expr_type(mod, ch[i], ops, default_view, st);
                 if (is_known_field_type(t)) {
-                    found = t;
-                    break;
+                    if (!is_known_field_type(found)) {
+                        found = t;
+                    } else if (found != t) {
+                        record_conflict("Conflicting operand sorts in core.cmp.between");
+                    }
                 }
             }
             if (is_known_field_type(found)) {
@@ -1383,6 +1136,12 @@ struct SymbolicLensPredModel {
             }
             if (list_val && list_val->as_list() && !list_val->as_list()->empty()) {
                 const TypeId elem_t = list_val->as_list()->front().type_id();
+                for (const Value& ev : *list_val->as_list()) {
+                    if (ev.type_id() != elem_t) {
+                        record_conflict("Heterogeneous element sorts in core.cmp.in list");
+                        break;
+                    }
+                }
                 if (is_concrete_scalar_type(elem_t)) {
                     propagate_expected_type(mod, ch[0], elem_t, ops, default_view, st);
                 }
@@ -1391,15 +1150,24 @@ struct SymbolicLensPredModel {
         }
 
         if (op == ops.add || op == ops.sub || op == ops.mul || op == ops.div || op == ops.neg) {
-            TypeId num_t = kTypeInt64;
+            TypeId num_t = kTypeAny;
             for (NodeId cid : ch) {
-                if (infer_expr_type(mod, cid, ops, default_view, st) == kTypeFloat64) {
-                    num_t = kTypeFloat64;
-                    break;
+                const TypeId t = infer_expr_type(mod, cid, ops, default_view, st);
+                if (is_known_field_type(t)) {
+                    if (t != kTypeInt64 && t != kTypeFloat64) {
+                        record_conflict("Non-numeric operand sort in arithmetic expression");
+                    } else if (!is_known_field_type(num_t)) {
+                        num_t = t;
+                    } else if (num_t != t) {
+                        record_conflict("Mixed int64/float64 operand sorts in arithmetic expression");
+                    }
                 }
             }
+            if (!is_known_field_type(num_t)) {
+                num_t = kTypeInt64;
+            }
             for (NodeId cid : ch) {
-                if (!is_concrete_scalar_type(infer_expr_type(mod, cid, ops, default_view, st))) {
+                if (!is_known_field_type(infer_expr_type(mod, cid, ops, default_view, st))) {
                     propagate_expected_type(mod, cid, num_t, ops, default_view, st);
                 }
             }
@@ -1408,16 +1176,22 @@ struct SymbolicLensPredModel {
 
         if (op == ops.all_of || op == ops.any_of || op == ops.logic_not) {
             for (NodeId cid : ch) {
-                if (!is_concrete_scalar_type(infer_expr_type(mod, cid, ops, default_view, st))) {
+                const TypeId t = infer_expr_type(mod, cid, ops, default_view, st);
+                if (!is_known_field_type(t)) {
                     propagate_expected_type(mod, cid, kTypeBool, ops, default_view, st);
+                } else if (t != kTypeBool) {
+                    record_conflict("Non-boolean operand sort in boolean logic expression");
                 }
             }
             return;
         }
 
         if (op == ops.ite && !ch.empty()) {
-            if (!is_concrete_scalar_type(infer_expr_type(mod, ch[0], ops, default_view, st))) {
+            const TypeId ct = infer_expr_type(mod, ch[0], ops, default_view, st);
+            if (!is_known_field_type(ct)) {
                 propagate_expected_type(mod, ch[0], kTypeBool, ops, default_view, st);
+            } else if (ct != kTypeBool) {
+                record_conflict("Non-boolean condition in core.logic.ite");
             }
             if (ch.size() >= 3) {
                 const TypeId t1 = infer_expr_type(mod, ch[1], ops, default_view, st);
@@ -1426,6 +1200,8 @@ struct SymbolicLensPredModel {
                     propagate_expected_type(mod, ch[2], t1, ops, default_view, st);
                 } else if (is_known_field_type(t2) && !is_known_field_type(t1)) {
                     propagate_expected_type(mod, ch[1], t2, ops, default_view, st);
+                } else if (is_known_field_type(t1) && is_known_field_type(t2) && t1 != t2) {
+                    record_conflict("Conflicting branch sorts in core.logic.ite");
                 }
             }
         }
@@ -1456,9 +1232,506 @@ struct SymbolicLensPredModel {
             if (!any_changed) break;
         }
     }
+};
+
+// ============================================================================
+// SafetyInvariantSpec Decoding & Property Inlining Helper
+// ============================================================================
+
+[[nodiscard]] Result<AstModule> decode_invariant_ast_json(std::string_view json_str,
+                                                          const Schema& schema,
+                                                          std::string_view field_label) {
+    auto make_err = [](ErrorCode code, std::string msg) {
+        Diagnostic d;
+        d.severity = Severity::Error;
+        d.code = code;
+        d.message = std::move(msg);
+        return Result<AstModule>::failure(std::move(d));
+    };
+
+    if (json_str.empty()) {
+        return make_err(ErrorCode::WireDecodeError,
+                        "SafetyInvariantSpec " + std::string(field_label) + " is empty");
+    }
+
+    Buffer staged;
+    try {
+        lite3cpp::lite3_json::from_json_into(json_str, staged);
+        if (!is_valid_object_view(staged.view())) {
+            return make_err(ErrorCode::WireDecodeError,
+                            "SafetyInvariantSpec " + std::string(field_label) +
+                                " root must be a JSON object");
+        }
+        // Allow bare node object {"op": ...} by wrapping into {"roots": [...]}
+        if (staged.get_type_noexcept(0, kKeyRoots) == Type::Invalid &&
+            staged.get_type_noexcept(0, kKeyOp) == Type::String) {
+            std::string wrapped;
+            wrapped.reserve(json_str.size() + 16);
+            wrapped.append("{\"roots\":[");
+            wrapped.append(json_str);
+            wrapped.append("]}");
+            staged.clear();
+            lite3cpp::lite3_json::from_json_into(wrapped, staged);
+        }
+        if (staged.get_type_noexcept(0, kKeyVersion) == Type::Invalid) {
+            staged.set_i64(0, kKeyVersion, 1);
+        }
+        if (staged.get_type_noexcept(0, kKeySchemaFingerprint) == Type::Invalid) {
+            staged.set_str(0, kKeySchemaFingerprint, format_fingerprint_hex(schema.fingerprint()));
+        }
+        if (staged.get_type_noexcept(0, kKeyDialects) == Type::Invalid) {
+            const size_t d_arr = staged.set_arr(0, kKeyDialects);
+            for (const DialectInfo& d : schema.dialects()) {
+                staged.arr_append_str(d_arr, d.name + "@" + std::to_string(d.version));
+            }
+        }
+    } catch (const lite3cpp::exception& e) {
+        return make_err(ErrorCode::WireDecodeError,
+                        "SafetyInvariantSpec " + std::string(field_label) +
+                            " JSON parse error: " + e.what());
+    } catch (const std::exception& e) {
+        return make_err(ErrorCode::WireDecodeError,
+                        "SafetyInvariantSpec " + std::string(field_label) +
+                            " parse error: " + e.what());
+    }
+
+    DecodeOptions dopts;
+    dopts.verify_fingerprint = true;
+    dopts.validate_on_decode = true;
+    dopts.record_spans = false;
+
+    auto dec = decode_lite3(staged, schema, dopts);
+    if (!dec.ok()) {
+        return Result<AstModule>::failure(dec.diagnostics());
+    }
+    const AstModule& mod = dec.value();
+    if (mod.roots.size() != 1) {
+        return make_err(ErrorCode::ArityMismatch,
+                        "SafetyInvariantSpec " + std::string(field_label) +
+                            " must have exactly 1 root, got " + std::to_string(mod.roots.size()));
+    }
+    const NodeId rid = mod.roots[0];
+    if (rid >= mod.nodes.size()) {
+        return make_err(ErrorCode::InvalidNodeId,
+                        "SafetyInvariantSpec " + std::string(field_label) + " has invalid root id");
+    }
+    const Node& root = mod.nodes[rid];
+    if (root.category != NodeCategory::Expr) {
+        return make_err(ErrorCode::CategoryMismatch,
+                        "SafetyInvariantSpec " + std::string(field_label) +
+                            " root must be an Expr");
+    }
+    if (!Validator::is_type_compatible(root.resolved_type, kTypeBool)) {
+        return make_err(ErrorCode::TypeMismatch,
+                        "SafetyInvariantSpec " + std::string(field_label) +
+                            " root must be boolean-compatible, got " +
+                            std::string(schema.type_name(root.resolved_type)));
+    }
+    return dec;
+}
+
+struct DecodedInvariant {
+    std::string check_name;
+    std::optional<AstModule> pre_mod;
+    AstModule prop_mod;
+    bool is_transition = false;
+};
+
+[[nodiscard]] std::optional<ProofCheckResult> decode_and_inline_invariant(
+    const SafetyInvariantSpec& spec,
+    size_t idx,
+    const Schema& schema,
+    const CachedOps& ops,
+    const ActiveType* prop_source_type,
+    std::chrono::steady_clock::time_point start_time,
+    std::optional<DecodedInvariant>& out) {
+    const std::string check_name =
+        !spec.name.empty() ? spec.name : ("safety_invariant_" + std::to_string(idx));
+
+    auto make_unknown = [&](std::string msg) {
+        return ProofCheckResult{
+            check_name,
+            ProofCheckStatus::Unknown,
+            elapsed_ms_since(start_time),
+            std::move(msg),
+            "",
+        };
+    };
+
+    if (spec.property_ast_json.empty()) {
+        return make_unknown("SafetyInvariantSpec missing required property_ast_json");
+    }
+
+    auto prop_dec = decode_invariant_ast_json(spec.property_ast_json, schema, "property_ast_json");
+    if (!prop_dec.ok()) {
+        return make_unknown("Failed to decode property_ast_json: " +
+                            format_diagnostics(prop_dec.diagnostics()));
+    }
+
+    std::optional<AstModule> pre_mod;
+    if (!spec.precondition_ast_json.empty()) {
+        auto pre_dec =
+            decode_invariant_ast_json(spec.precondition_ast_json, schema, "precondition_ast_json");
+        if (!pre_dec.ok()) {
+            return make_unknown("Failed to decode precondition_ast_json: " +
+                                format_diagnostics(pre_dec.diagnostics()));
+        }
+        pre_mod.emplace(std::move(pre_dec.value()));
+    }
+
+    bool is_transition = ast_uses_transition_ops(prop_dec.value(), ops) ||
+                         (pre_mod.has_value() && ast_uses_transition_ops(*pre_mod, ops));
+
+    AstModule prop_mod = std::move(prop_dec.value());
+    if (prop_source_type != nullptr) {
+        const auto prop_map = build_prop_map(*prop_source_type);
+
+        auto revalidate_bool = [&](AstModule& mod, std::string_view label) -> std::optional<std::string> {
+            ValidationResult vr = Validator::validate(mod, schema);
+            if (!vr.ok()) {
+                return "Post-inlining validation failed for " + std::string(label) + ": " +
+                       format_diagnostics(vr.diagnostics);
+            }
+            if (mod.roots.size() != 1 || mod.roots[0] >= mod.nodes.size()) {
+                return "Invalid root after property inlining in " + std::string(label);
+            }
+            const Node& root = mod.nodes[mod.roots[0]];
+            if (root.category != NodeCategory::Expr ||
+                !Validator::is_type_compatible(root.resolved_type, kTypeBool)) {
+                return "SafetyInvariantSpec " + std::string(label) +
+                       " must remain boolean Expr after property inlining";
+            }
+            return std::nullopt;
+        };
+
+        auto pi = inline_active_properties(prop_mod, schema, prop_map);
+        if (!pi.ok()) {
+            return make_unknown("Failed to inline ActiveType properties in property_ast_json: " +
+                                format_diagnostics(pi.diagnostics()));
+        }
+        prop_mod = std::move(pi.value());
+        if (auto err = revalidate_bool(prop_mod, "property_ast_json")) {
+            return make_unknown(std::move(*err));
+        }
+
+        if (pre_mod.has_value()) {
+            auto pri = inline_active_properties(*pre_mod, schema, prop_map);
+            if (!pri.ok()) {
+                return make_unknown(
+                    "Failed to inline ActiveType properties in precondition_ast_json: " +
+                    format_diagnostics(pri.diagnostics()));
+            }
+            pre_mod.emplace(std::move(pri.value()));
+            if (auto err = revalidate_bool(*pre_mod, "precondition_ast_json")) {
+                return make_unknown(std::move(*err));
+            }
+        }
+    }
+
+    is_transition = is_transition || ast_uses_transition_ops(prop_mod, ops) ||
+                    (pre_mod.has_value() && ast_uses_transition_ops(*pre_mod, ops));
+
+    out.emplace(DecodedInvariant{check_name, std::move(pre_mod), std::move(prop_mod), is_transition});
+    return std::nullopt;
+}
+
+// ============================================================================
+// Shared Symbolic Execution Engine (Predicates + Lenses)
+// ============================================================================
+
+struct SymbolicField {
+    z3::expr has;
+    z3::expr val;
+};
+
+using SymbolicStateMap = std::map<std::string, SymbolicField, std::less<>>;
+
+[[nodiscard]] std::optional<std::pair<z3::expr, z3::expr>> align_ite_branches(
+    z3::context& ctx,
+    const z3::expr& a,
+    const z3::expr& b) {
+    if (Z3_is_eq_sort(ctx, a.get_sort(), b.get_sort())) {
+        return std::make_pair(a, b);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool key_excluded(std::string_view key, const ValueList& excluded) noexcept {
+    if (!excluded) {
+        return false;
+    }
+    for (const Value& ex : *excluded) {
+        if (ex.type_id() != kTypeString) {
+            continue;
+        }
+        const std::string_view ex_sv = ex.as_string_view();
+        if (ex_sv.find('.') != std::string_view::npos) {
+            continue;
+        }
+        if (key == ex_sv) {
+            return true;
+        }
+        if (key.size() > ex_sv.size() && key.starts_with(ex_sv) && key[ex_sv.size()] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+void erase_key_and_children(SymbolicStateMap& state, std::string_view key) {
+    auto it = state.find(key);
+    if (it != state.end()) {
+        state.erase(it);
+    }
+    std::string prefix(key);
+    prefix.push_back('.');
+    for (auto cur = state.lower_bound(prefix); cur != state.end();) {
+        if (cur->first.starts_with(prefix)) {
+            cur = state.erase(cur);
+        } else {
+            break;
+        }
+    }
+}
+
+struct SymbolicLensPredModel {
+    z3::context& zctx;
+    const Schema& cand_schema;
+    const Schema& inv_schema;
+    CachedOps cand_ops;
+    CachedOps inv_ops;
+    smt::Z3LoweringContext lctx_cand;
+    smt::Z3LoweringContext lctx_inv;
+
+    z3::sort bytes_sort;
+    z3::sort map_sort;
+    z3::sort list_sort;
+
+    BufView active_view = BufView::In;
+    AstTypePrescanner scanner;
+    std::set<std::string, std::less<>> required_in_fields;
+
+    std::map<std::string, z3::expr, std::less<>> all_vars;
+    std::map<std::string, bool, std::less<>> local_non_null;
+    uint32_t fresh_counter = 0;
+
+    bool exact = true;
+    std::string inexact_reason;
+
+    SymbolicLensPredModel(z3::context& ctx,
+                          const Schema& c_schema,
+                          const Schema& i_schema,
+                          const ActiveType* target_at)
+        : zctx(ctx),
+          cand_schema(c_schema),
+          inv_schema(i_schema),
+          cand_ops(c_schema),
+          inv_ops(i_schema),
+          lctx_cand(ctx, c_schema),
+          lctx_inv(ctx, i_schema),
+          bytes_sort(ctx.uninterpreted_sort("DendronBytes")),
+          map_sort(ctx.uninterpreted_sort("DendronMap")),
+          list_sort(ctx.uninterpreted_sort("DendronList")) {
+        scanner.seed_from_active_type(target_at, /*seed_out=*/false);
+        if (target_at != nullptr) {
+            for (const FieldSpec& fs : target_at->flattened_def().fields) {
+                if (fs.required) {
+                    required_in_fields.insert(fs.name);
+                }
+            }
+        }
+        install_dialect_lowerer(lctx_cand, cand_ops);
+        install_dialect_lowerer(lctx_inv, inv_ops);
+    }
+
+    void mark_inexact(std::string reason) {
+        exact = false;
+        if (inexact_reason.empty()) {
+            inexact_reason = std::move(reason);
+        }
+    }
+
+    void prescan_batch(const std::vector<AstTypePrescanner::PrescanItem>& items) {
+        scanner.prescan_batch(items);
+        if (scanner.has_conflict) {
+            mark_inexact(scanner.conflict_reason);
+        }
+    }
+
+    [[nodiscard]] bool has_child_keys_in_universe(std::string_view key) const {
+        std::string prefix(key);
+        prefix.push_back('.');
+        auto it = scanner.field_universe.lower_bound(prefix);
+        return it != scanner.field_universe.end() && it->starts_with(prefix);
+    }
+
+    [[nodiscard]] bool expr_matches_type(const z3::expr& e, TypeId t) const {
+        switch (t) {
+            case kTypeBool:    return e.is_bool();
+            case kTypeInt64:   return e.is_int();
+            case kTypeFloat64: return e.is_real();
+            case kTypeString:  return is_string_expr(e);
+            case kTypeBytes:   return Z3_is_eq_sort(zctx, e.get_sort(), bytes_sort);
+            case kTypeMap:     return Z3_is_eq_sort(zctx, e.get_sort(), map_sort);
+            case kTypeList:    return Z3_is_eq_sort(zctx, e.get_sort(), list_sort);
+            default:           return e.is_int();
+        }
+    }
+
+    [[nodiscard]] TypeId type_from_z3_expr(const z3::expr& e) const {
+        if (e.is_bool()) return kTypeBool;
+        if (e.is_int()) return kTypeInt64;
+        if (e.is_real()) return kTypeFloat64;
+        if (is_string_expr(e)) return kTypeString;
+        if (Z3_is_eq_sort(zctx, e.get_sort(), bytes_sort)) return kTypeBytes;
+        if (Z3_is_eq_sort(zctx, e.get_sort(), map_sort)) return kTypeMap;
+        if (Z3_is_eq_sort(zctx, e.get_sort(), list_sort)) return kTypeList;
+        return kTypeInt64;
+    }
+
+    [[nodiscard]] std::string_view prefix_for(BufView v) const noexcept {
+        return v == BufView::In ? "in" : "out";
+    }
+
+    [[nodiscard]] TypeId lookup_field_type(BufView v, std::string_view name) const {
+        const auto& primary = (v == BufView::Out) ? scanner.out_field_types : scanner.in_field_types;
+        if (auto it = primary.find(name); it != primary.end() && is_known_field_type(it->second)) {
+            return it->second;
+        }
+        const auto& secondary = (v == BufView::Out) ? scanner.in_field_types : scanner.out_field_types;
+        if (auto it = secondary.find(name);
+            it != secondary.end() && is_known_field_type(it->second)) {
+            return it->second;
+        }
+        return kTypeInt64;
+    }
+
+    [[nodiscard]] TypeId lookup_ctx_type(std::string_view name) const {
+        if (auto it = scanner.ctx_types.find(name);
+            it != scanner.ctx_types.end() && is_known_field_type(it->second)) {
+            return it->second;
+        }
+        return kTypeInt64;
+    }
+
+    [[nodiscard]] z3::expr get_or_create_var(std::string_view full_name, TypeId type) {
+        auto it = all_vars.find(full_name);
+        if (it != all_vars.end()) {
+            if (expr_matches_type(it->second, type)) {
+                return it->second;
+            }
+            mark_inexact("Conflicting Z3 sorts for symbolic variable '" + std::string(full_name) +
+                         "'");
+            return it->second;
+        }
+        std::string key(full_name);
+        z3::expr v = [&]() -> z3::expr {
+            switch (type) {
+                case kTypeBool:    return zctx.bool_const(key.c_str());
+                case kTypeInt64:   return zctx.int_const(key.c_str());
+                case kTypeFloat64: return zctx.real_const(key.c_str());
+                case kTypeString:  return zctx.string_const(key.c_str());
+                case kTypeBytes:   return zctx.constant(key.c_str(), bytes_sort);
+                case kTypeMap:     return zctx.constant(key.c_str(), map_sort);
+                case kTypeList:    return zctx.constant(key.c_str(), list_sort);
+                default:           return zctx.int_const(key.c_str());
+            }
+        }();
+        all_vars.insert_or_assign(std::move(key), v);
+        return v;
+    }
+
+    [[nodiscard]] z3::expr get_state_field_var(BufView view,
+                                               std::string_view name,
+                                               std::optional<TypeId> explicit_type = std::nullopt) {
+        scanner.field_universe.emplace(name);
+        std::string full;
+        full.reserve(name.size() + 6);
+        full.append(prefix_for(view));
+        full.push_back('.');
+        full.append(name);
+        if (!explicit_type.has_value()) {
+            if (auto it = all_vars.find(full); it != all_vars.end()) {
+                return it->second;
+            }
+        }
+        const TypeId t = explicit_type.value_or(lookup_field_type(view, name));
+        return get_or_create_var(full, t);
+    }
+
+    [[nodiscard]] z3::expr get_state_has_var(BufView view, std::string_view name) {
+        scanner.field_universe.emplace(name);
+        std::string full;
+        full.reserve(name.size() + 10);
+        full.append(prefix_for(view));
+        full.append(".has.");
+        full.append(name);
+        return get_or_create_var(full, kTypeBool);
+    }
+
+    [[nodiscard]] z3::expr get_ctx_var(std::string_view name, TypeId type) {
+        std::string full("ctx.");
+        full.append(name);
+        if (type == kTypeAny) {
+            if (auto it = all_vars.find(full); it != all_vars.end()) {
+                return it->second;
+            }
+            return get_or_create_var(full, lookup_ctx_type(name));
+        }
+        if (auto it = all_vars.find(full); it != all_vars.end()) {
+            if (expr_matches_type(it->second, type)) {
+                return it->second;
+            }
+            mark_inexact("Conflicting Z3 sorts for context variable '" + full + "'");
+            return it->second;
+        }
+        if (is_known_field_type(type)) {
+            scanner.ctx_types.insert_or_assign(std::string(name), type);
+        }
+        return get_or_create_var(full, type);
+    }
+
+    void install_dialect_lowerer(smt::Z3LoweringContext& lctx, const CachedOps& ops) {
+        lctx.set_dialect_lowerer(
+            [this, &ops](smt::Z3LoweringContext&, NodeView node) -> std::optional<smt::LowerResult> {
+                const OpId op = node.op();
+                if (op != ops.lens_get && op != ops.lens_has && op != ops.lens_ctx_get &&
+                    op != ops.active_old_get && op != ops.active_old_has &&
+                    op != ops.active_new_get && op != ops.active_new_has) {
+                    return std::nullopt;
+                }
+
+                const AttrEntry* path_attr = node.find_attr_hashed(kHashPath, "path");
+                if (!path_attr || path_attr->value.type_id() != kTypeString) {
+                    return smt::LowerResult::failure(node.id(),
+                                                     "active/lens op missing string 'path'");
+                }
+                const std::string_view path = path_attr->value.as_string_view();
+
+                if (op == ops.lens_ctx_get) {
+                    return smt::LowerResult::success(get_ctx_var(path, lookup_ctx_type(path)));
+                }
+                if (op == ops.active_old_get) {
+                    return smt::LowerResult::success(get_state_field_var(BufView::In, path));
+                }
+                if (op == ops.active_old_has) {
+                    return smt::LowerResult::success(get_state_has_var(BufView::In, path));
+                }
+                if (op == ops.active_new_get) {
+                    return smt::LowerResult::success(get_state_field_var(BufView::Out, path));
+                }
+                if (op == ops.active_new_has) {
+                    return smt::LowerResult::success(get_state_has_var(BufView::Out, path));
+                }
+                if (op == ops.lens_get) {
+                    return smt::LowerResult::success(get_state_field_var(active_view, path));
+                }
+                return smt::LowerResult::success(get_state_has_var(active_view, path));
+            });
+    }
 
     // ------------------------------------------------------------------------
-    // Expression Lowering & Presence Tracking
+    // Expression Lowering & Provable Non-Null Check
     // ------------------------------------------------------------------------
 
     [[nodiscard]] smt::LowerResult lower_expr_checked(const AstModule& mod,
@@ -1486,67 +1759,66 @@ struct SymbolicLensPredModel {
         return r;
     }
 
-    [[nodiscard]] std::optional<z3::expr> compute_expr_has(const AstModule& mod,
-                                                           NodeId id,
-                                                           const CachedOps& ops,
-                                                           smt::Z3LoweringContext& lctx,
-                                                           std::string& err_out) {
+    // Returns true ONLY when the expression is provably guaranteed to evaluate to a non-null
+    // scalar/value at runtime (never Value::null()). Used by lens set/set_if_missing/mask to
+    // prevent falsely treating Type::Null writes as absent fields.
+    [[nodiscard]] bool expr_guaranteed_non_null(const AstModule& mod,
+                                                NodeId id,
+                                                const CachedOps& ops) const {
         if (id >= mod.nodes.size()) {
-            err_out = "Invalid NodeId computing expression presence";
-            return std::nullopt;
+            return false;
         }
         NodeView nv(&mod, id);
         const OpId op = nv.op();
 
-        if (op == ops.lit_null) {
-            return zctx.bool_val(false);
+        if (op == ops.lit_null || op == ops.lens_ctx_get) {
+            return false;
+        }
+        if (op == ops.lit_bool || op == ops.lit_i64 || op == ops.lit_f64 || op == ops.lit_str ||
+            op == ops.all_of || op == ops.any_of || op == ops.logic_not || op == ops.eq ||
+            op == ops.neq || op == ops.lt || op == ops.lte || op == ops.gt || op == ops.gte ||
+            op == ops.cmp_in || op == ops.prefix || op == ops.between || op == ops.lens_has ||
+            op == ops.active_old_has || op == ops.active_new_has) {
+            return true;
         }
         if (op == ops.lens_get || op == ops.active_old_get) {
             const AttrEntry* pa = nv.find_attr_hashed(kHashPath, "path");
             if (!pa || pa->value.type_id() != kTypeString) {
-                err_out = "get op missing string 'path'";
-                return std::nullopt;
+                return false;
             }
-            return get_state_has_var(BufView::In, pa->value.as_string_view());
+            return required_in_fields.find(pa->value.as_string_view()) != required_in_fields.end();
         }
         if (op == ops.ctrl_var) {
             const AttrEntry* na = nv.find_attr_hashed(kHashName, "name");
-            if (na && na->value.type_id() == kTypeString) {
-                if (auto it = local_has.find(na->value.as_string_view()); it != local_has.end()) {
-                    return it->second;
-                }
+            if (!na || na->value.type_id() != kTypeString) {
+                return false;
             }
-            return zctx.bool_val(true);
+            if (auto it = local_non_null.find(na->value.as_string_view());
+                it != local_non_null.end()) {
+                return it->second;
+            }
+            return false;
         }
         if (op == ops.ite) {
             const auto ch = nv.children();
-            if (ch.size() >= 3) {
-                auto cr = lower_expr_checked(mod, ch[0], ops, lctx, BufView::In);
-                if (!cr.ok()) {
-                    err_out = cr.error;
-                    return std::nullopt;
-                }
-                auto th = compute_expr_has(mod, ch[1], ops, lctx, err_out);
-                if (!th) return std::nullopt;
-                auto eh = compute_expr_has(mod, ch[2], ops, lctx, err_out);
-                if (!eh) return std::nullopt;
-                return z3::ite(smt::coerce_to_bool(zctx, *cr.expr), *th, *eh);
-            }
+            return ch.size() >= 3 && expr_guaranteed_non_null(mod, ch[1], ops) &&
+                   expr_guaranteed_non_null(mod, ch[2], ops);
         }
         if (op == ops.add || op == ops.sub || op == ops.mul || op == ops.div || op == ops.neg) {
-            z3::expr_vector parts(zctx);
-            for (NodeId cid : nv.children()) {
-                auto ch_has = compute_expr_has(mod, cid, ops, lctx, err_out);
-                if (!ch_has) return std::nullopt;
-                parts.push_back(*ch_has);
+            const auto ch = nv.children();
+            if (ch.empty()) return false;
+            for (NodeId cid : ch) {
+                if (!expr_guaranteed_non_null(mod, cid, ops)) {
+                    return false;
+                }
             }
-            return conjoin_or_true(zctx, parts);
+            return true;
         }
-        return zctx.bool_val(true);
+        return false;
     }
 
     // ------------------------------------------------------------------------
-    // Optional Target ActiveType Shape Axioms & Invariants on `in.*`
+    // Optional Target ActiveType Shape Axioms on `in.*`
     // ------------------------------------------------------------------------
 
     void collect_target_shape_axioms(const ActiveType& type, z3::expr_vector& out) {
@@ -1642,17 +1914,17 @@ struct SymbolicLensPredModel {
 
         if (op == cand_ops.ctrl_seq) {
             auto saved_locals = lctx_cand.locals();
-            auto saved_local_has = local_has;
+            auto saved_non_null = local_non_null;
             struct ScopeGuard {
                 smt::Z3LoweringContext& ctx;
-                std::map<std::string, z3::expr, std::less<>>& has_map;
+                std::map<std::string, bool, std::less<>>& nn_map;
                 std::map<std::string, z3::expr, std::less<>> prev_locals;
-                std::map<std::string, z3::expr, std::less<>> prev_has;
+                std::map<std::string, bool, std::less<>> prev_nn;
                 ~ScopeGuard() {
                     ctx.set_locals(std::move(prev_locals));
-                    has_map = std::move(prev_has);
+                    nn_map = std::move(prev_nn);
                 }
-            } scope{lctx_cand, local_has, std::move(saved_locals), std::move(saved_local_has)};
+            } scope{lctx_cand, local_non_null, std::move(saved_locals), std::move(saved_non_null)};
 
             for (NodeId cid : ch) {
                 exec_lens_stmt(mod, cid, state);
@@ -1668,15 +1940,10 @@ struct SymbolicLensPredModel {
             }
             auto r = lower_expr_checked(mod, ch[0], cand_ops, lctx_cand, BufView::In);
             if (!r.ok()) return;
-            std::string has_err;
-            auto h = compute_expr_has(mod, ch[0], cand_ops, lctx_cand, has_err);
-            if (!h) {
-                mark_inexact(has_err);
-                return;
-            }
+            const bool nn = expr_guaranteed_non_null(mod, ch[0], cand_ops);
             std::string vname(na->value.as_string_view());
             lctx_cand.bind_local(vname, *r.expr);
-            local_has.insert_or_assign(std::move(vname), std::move(*h));
+            local_non_null.insert_or_assign(std::move(vname), nn);
             return;
         }
 
@@ -1690,13 +1957,13 @@ struct SymbolicLensPredModel {
             z3::expr cond = smt::coerce_to_bool(zctx, *cr.expr);
 
             auto locals_before = lctx_cand.locals();
-            auto local_has_before = local_has;
+            auto non_null_before = local_non_null;
 
             SymbolicStateMap then_state = state;
             exec_lens_stmt(mod, ch[1], then_state);
 
             lctx_cand.set_locals(locals_before);
-            local_has = local_has_before;
+            local_non_null = non_null_before;
 
             SymbolicStateMap else_state = state;
             if (ch.size() >= 3) {
@@ -1704,7 +1971,7 @@ struct SymbolicLensPredModel {
             }
 
             lctx_cand.set_locals(std::move(locals_before));
-            local_has = std::move(local_has_before);
+            local_non_null = std::move(non_null_before);
 
             SymbolicStateMap merged;
             std::set<std::string, std::less<>> all_keys;
@@ -1749,7 +2016,7 @@ struct SymbolicLensPredModel {
         }
 
         if (op == cand_ops.lens_copy_all) {
-            for (const std::string& k : field_universe) {
+            for (const std::string& k : scanner.field_universe) {
                 z3::expr ih = get_state_has_var(BufView::In, k);
                 z3::expr iv = get_state_field_var(BufView::In, k);
                 merge_field_into_state(state, k, ih, iv, "lite3.lens.copy_all");
@@ -1764,7 +2031,7 @@ struct SymbolicLensPredModel {
                 return;
             }
             const ValueList& excluded = ka->value.as_list();
-            for (const std::string& k : field_universe) {
+            for (const std::string& k : scanner.field_universe) {
                 if (key_excluded(k, excluded)) {
                     continue;
                 }
@@ -1810,22 +2077,20 @@ struct SymbolicLensPredModel {
                 mark_inexact("lite3.lens.set with dotted key is not modeled exactly");
                 return;
             }
-            if (ch[0] < mod.nodes.size() && mod.nodes[ch[0]].op == cand_ops.lit_null) {
-                mark_inexact("lite3.lens.set with null literal is not modeled exactly");
+            // Runtime lite3.lens.set writes Type::Null (present=true) when RHS evaluates to null;
+            // fail closed whenever RHS is not provably non-null.
+            if (!expr_guaranteed_non_null(mod, ch[0], cand_ops)) {
+                mark_inexact("lite3.lens.set RHS for key '" + std::string(key_sv) +
+                             "' may evaluate to null (absent field/ctx) and is not modeled soundly");
                 return;
             }
             auto r = lower_expr_checked(mod, ch[0], cand_ops, lctx_cand, BufView::In);
             if (!r.ok()) return;
-            std::string has_err;
-            auto val_has = compute_expr_has(mod, ch[0], cand_ops, lctx_cand, has_err);
-            if (!val_has) {
-                mark_inexact(has_err);
-                return;
-            }
+
             std::string key(key_sv);
-            field_universe.insert(key);
+            scanner.field_universe.insert(key);
             erase_key_and_children(state, key);
-            state.emplace(std::move(key), SymbolicField{std::move(*val_has), *r.expr});
+            state.emplace(std::move(key), SymbolicField{zctx.bool_val(true), *r.expr});
             return;
         }
 
@@ -1836,27 +2101,23 @@ struct SymbolicLensPredModel {
                 return;
             }
             const std::string_view key_sv = ka->value.as_string_view();
-            if (key_sv.find('.') != std::string_view::npos) {
-                mark_inexact("lite3.lens.set_if_missing with dotted key is not modeled exactly");
+            if (key_sv.find('.') != std::string_view::npos || has_child_keys_in_universe(key_sv)) {
+                mark_inexact("lite3.lens.set_if_missing with dotted/nested key is not modeled exactly");
                 return;
             }
-            if (ch[0] < mod.nodes.size() && mod.nodes[ch[0]].op == cand_ops.lit_null) {
-                mark_inexact("lite3.lens.set_if_missing with null literal is not modeled exactly");
+            if (!expr_guaranteed_non_null(mod, ch[0], cand_ops)) {
+                mark_inexact("lite3.lens.set_if_missing RHS for key '" + std::string(key_sv) +
+                             "' may evaluate to null (absent field/ctx) and is not modeled soundly");
                 return;
             }
             auto r = lower_expr_checked(mod, ch[0], cand_ops, lctx_cand, BufView::In);
             if (!r.ok()) return;
-            std::string has_err;
-            auto val_has = compute_expr_has(mod, ch[0], cand_ops, lctx_cand, has_err);
-            if (!val_has) {
-                mark_inexact(has_err);
-                return;
-            }
+
             std::string key(key_sv);
-            field_universe.insert(key);
+            scanner.field_universe.insert(key);
             auto it = state.find(key);
             if (it == state.end()) {
-                state.emplace(std::move(key), SymbolicField{std::move(*val_has), *r.expr});
+                state.emplace(std::move(key), SymbolicField{zctx.bool_val(true), *r.expr});
             } else {
                 auto aligned = align_ite_branches(zctx, it->second.val, *r.expr);
                 if (!aligned) {
@@ -1864,9 +2125,8 @@ struct SymbolicLensPredModel {
                                  "'");
                     return;
                 }
-                z3::expr nh = it->second.has || (*val_has);
                 z3::expr nv_expr = z3::ite(it->second.has, aligned->first, aligned->second);
-                it->second = SymbolicField{std::move(nh), std::move(nv_expr)};
+                it->second = SymbolicField{zctx.bool_val(true), std::move(nv_expr)};
             }
             return;
         }
@@ -1893,33 +2153,28 @@ struct SymbolicLensPredModel {
                 return;
             }
             const std::string_view key_sv = ka->value.as_string_view();
-            if (key_sv.find('.') != std::string_view::npos) {
-                mark_inexact("lite3.lens.mask with dotted key is not modeled exactly");
+            if (key_sv.find('.') != std::string_view::npos || has_child_keys_in_universe(key_sv)) {
+                mark_inexact("lite3.lens.mask with dotted/nested key is not modeled exactly");
                 return;
             }
             auto it = state.find(key_sv);
             if (it == state.end()) {
                 return;  // never fabricates missing fields
             }
-            if (ch[0] < mod.nodes.size() && mod.nodes[ch[0]].op == cand_ops.lit_null) {
-                mark_inexact("lite3.lens.mask with null literal is not modeled exactly");
+            if (!expr_guaranteed_non_null(mod, ch[0], cand_ops)) {
+                mark_inexact("lite3.lens.mask RHS for key '" + std::string(key_sv) +
+                             "' may evaluate to null (absent field/ctx) and is not modeled soundly");
                 return;
             }
             auto r = lower_expr_checked(mod, ch[0], cand_ops, lctx_cand, BufView::In);
             if (!r.ok()) return;
-            std::string has_err;
-            auto val_has = compute_expr_has(mod, ch[0], cand_ops, lctx_cand, has_err);
-            if (!val_has) {
-                mark_inexact(has_err);
-                return;
-            }
 
-            z3::expr nh = it->second.has && (*val_has);
+            // Runtime mask preserves presence (overwrites when present, never deletes key)
+            z3::expr nh = it->second.has;
             if (auto aligned = align_ite_branches(zctx, *r.expr, it->second.val)) {
                 z3::expr nv_expr = z3::ite(it->second.has, aligned->first, aligned->second);
                 it->second = SymbolicField{std::move(nh), std::move(nv_expr)};
             } else {
-                // Cross-type mask (e.g., i64 -> "***"): when absent, value is unconstrained
                 const std::string fresh_name =
                     "__absent_mask_" + std::to_string(fresh_counter++);
                 z3::expr absent_val = zctx.constant(fresh_name.c_str(), r.expr->get_sort());
@@ -1963,7 +2218,7 @@ struct SymbolicLensPredModel {
     }
 
     void bind_out_state(const SymbolicStateMap& out_state, z3::solver& solver) {
-        std::set<std::string, std::less<>> all_keys = field_universe;
+        std::set<std::string, std::less<>> all_keys = scanner.field_universe;
         for (const auto& [k, _] : out_state) {
             all_keys.insert(k);
         }
@@ -1977,10 +2232,21 @@ struct SymbolicLensPredModel {
             }
             solver.add(out_h == it->second.has);
             const TypeId vt = type_from_z3_expr(it->second.val);
+            if (auto oit = scanner.out_field_types.find(k);
+                oit != scanner.out_field_types.end() && is_known_field_type(oit->second) &&
+                oit->second != vt) {
+                mark_inexact("Conflicting sort between lens output and invariant for field '" + k +
+                             "'");
+                continue;
+            }
             if (is_known_field_type(vt)) {
-                out_field_types.insert_or_assign(k, vt);
+                scanner.out_field_types.insert_or_assign(k, vt);
             }
             z3::expr out_v = get_state_field_var(BufView::Out, k, vt);
+            if (!Z3_is_eq_sort(zctx, out_v.get_sort(), it->second.val.get_sort())) {
+                mark_inexact("Conflicting Z3 sort binding for output field '" + k + "'");
+                continue;
+            }
             solver.add(out_v == it->second.val);
         }
     }
@@ -2021,7 +2287,7 @@ struct SymbolicLensPredModel {
             for (const std::string& k : keys) {
                 const auto hit = ns.has.find(k);
                 if (hit != ns.has.end() && !hit->second) {
-                    continue;  // field absent
+                    continue;
                 }
                 if (!first) w.ch(',');
                 first = false;
@@ -2053,7 +2319,6 @@ struct SymbolicLensPredModel {
     }
 };
 
-// Helper to inline target_active_type invariants & collect them for prescan + assumptions
 [[nodiscard]] std::optional<std::string> inline_target_active_invariants(
     const ActiveType& target_at,
     std::vector<AstModule>& out_invs) {
@@ -2072,6 +2337,16 @@ struct SymbolicLensPredModel {
         out_invs.push_back(std::move(inl.value()));
     }
     return std::nullopt;
+}
+
+[[nodiscard]] bool z3_expr_matches_scalar_type(const z3::expr& e, TypeId t) {
+    switch (t) {
+        case kTypeBool:    return e.is_bool();
+        case kTypeInt64:   return e.is_int();
+        case kTypeFloat64: return e.is_real();
+        case kTypeString:  return is_string_expr(e);
+        default:           return true;
+    }
 }
 
 // ============================================================================
@@ -2123,8 +2398,7 @@ FormalVerifierHook make_active_type_z3_hook() {
               uint32_t timeout_ms,
               const ActiveTypeRegistry* active_type_registry,
               const ActiveType*) -> std::vector<ProofCheckResult> {
-        std::vector<ProofCheckResult> checks;
-        try {
+        return run_z3_hook_boundary("active_type_z3", [&](std::vector<ProofCheckResult>& checks) {
             if (!compiled.active_type) {
                 checks.push_back(ProofCheckResult{
                     "active_type",
@@ -2133,7 +2407,7 @@ FormalVerifierHook make_active_type_z3_hook() {
                     "Compiled ActiveType artifact is missing",
                     "",
                 });
-                return checks;
+                return;
             }
 
             const ActiveType& at = *compiled.active_type;
@@ -2156,7 +2430,7 @@ FormalVerifierHook make_active_type_z3_hook() {
                     "method_preservation:" + method.name, apr, elapsed_ms_since(t0), at));
             }
 
-            // 3. Migration soundness for every declared migration (fail-closed Unknown if source version unavailable)
+            // 3. Migration soundness for every declared migration (fail-closed Unknown if unavailable)
             for (const auto& [from_ver, _] : at.flattened_def().migrations) {
                 const std::string check_name = "migration_soundness:" + from_ver;
                 if (active_type_registry == nullptr) {
@@ -2194,110 +2468,108 @@ FormalVerifierHook make_active_type_z3_hook() {
                     v1.get()));
             }
 
+            if (safety_invariants.empty()) {
+                return;
+            }
+
             // 4. Caller-supplied SafetyInvariantSpec checks
             const std::shared_ptr<const Schema> active_schema =
                 at.schema() ? at.schema() : default_active_schema();
             const CachedOps ops(*active_schema);
-            const auto prop_map = build_prop_map(at);
+
+            // Collect declared field types and ctx paths already touched by ActiveType's own
+            // invariants, transition guards, and properties (pure AST, no Z3 context).
+            std::map<std::string, TypeId, std::less<>> declared_fields;
+            for (const FieldSpec& fs : at.flattened_def().fields) {
+                declared_fields.insert_or_assign(fs.name, effective_field_type(fs));
+            }
+
+            AstTypePrescanner at_ctx_scanner;
+            at_ctx_scanner.seed_from_active_type(&at, /*seed_out=*/true);
+            {
+                std::vector<AstTypePrescanner::PrescanItem> at_items;
+                for (const auto& [_, ast] : at.flattened_def().invariants) {
+                    if (ast) at_items.push_back({ast.get(), &ops, BufView::In});
+                }
+                for (const auto& [_, ast] : at.flattened_def().transition_guards) {
+                    if (ast) at_items.push_back({ast.get(), &ops, BufView::Out});
+                }
+                for (const auto& [_, ast] : at.flattened_def().properties) {
+                    if (ast) at_items.push_back({ast.get(), &ops, BufView::In});
+                }
+                at_ctx_scanner.prescan_batch(at_items);
+            }
 
             for (size_t i = 0; i < safety_invariants.size(); ++i) {
-                const SafetyInvariantSpec& spec = safety_invariants[i];
-                const std::string check_name =
-                    !spec.name.empty() ? spec.name : ("safety_invariant_" + std::to_string(i));
                 const auto t0 = std::chrono::steady_clock::now();
-
-                if (spec.property_ast_json.empty()) {
-                    checks.push_back(ProofCheckResult{
-                        check_name,
-                        ProofCheckStatus::Unknown,
-                        elapsed_ms_since(t0),
-                        "SafetyInvariantSpec missing required property_ast_json",
-                        "",
-                    });
+                std::optional<DecodedInvariant> decoded;
+                if (auto err_res = decode_and_inline_invariant(
+                        safety_invariants[i], i, *active_schema, ops, &at, t0, decoded)) {
+                    checks.push_back(std::move(*err_res));
                     continue;
                 }
 
-                auto prop_dec = decode_invariant_ast_json(spec.property_ast_json, *active_schema);
-                if (!prop_dec.ok()) {
-                    checks.push_back(ProofCheckResult{
-                        check_name,
-                        ProofCheckStatus::Unknown,
-                        elapsed_ms_since(t0),
-                        "Failed to decode property_ast_json: " +
-                            format_diagnostics(prop_dec.diagnostics()),
-                        "",
-                    });
-                    continue;
-                }
-
-                std::optional<AstModule> pre_mod;
-                if (!spec.precondition_ast_json.empty()) {
-                    auto pre_dec =
-                        decode_invariant_ast_json(spec.precondition_ast_json, *active_schema);
-                    if (!pre_dec.ok()) {
-                        checks.push_back(ProofCheckResult{
-                            check_name,
-                            ProofCheckStatus::Unknown,
-                            elapsed_ms_since(t0),
-                            "Failed to decode precondition_ast_json: " +
-                                format_diagnostics(pre_dec.diagnostics()),
-                            "",
-                        });
-                        continue;
-                    }
-                    pre_mod.emplace(std::move(pre_dec.value()));
-                }
-
-                bool is_transition = ast_uses_transition_ops(prop_dec.value(), ops) ||
-                                     (pre_mod.has_value() && ast_uses_transition_ops(*pre_mod, ops));
-
-                auto prop_inl = inline_active_properties(prop_dec.value(), *active_schema, prop_map);
-                if (!prop_inl.ok()) {
-                    checks.push_back(ProofCheckResult{
-                        check_name,
-                        ProofCheckStatus::Unknown,
-                        elapsed_ms_since(t0),
-                        "Failed to inline ActiveType properties in property_ast_json: " +
-                            format_diagnostics(prop_inl.diagnostics()),
-                        "",
-                    });
-                    continue;
-                }
-
-                std::optional<AstModule> pre_inl;
-                if (pre_mod.has_value()) {
-                    auto pi = inline_active_properties(*pre_mod, *active_schema, prop_map);
-                    if (!pi.ok()) {
-                        checks.push_back(ProofCheckResult{
-                            check_name,
-                            ProofCheckStatus::Unknown,
-                            elapsed_ms_since(t0),
-                            "Failed to inline ActiveType properties in precondition_ast_json: " +
-                                format_diagnostics(pi.diagnostics()),
-                            "",
-                        });
-                        continue;
-                    }
-                    pre_inl.emplace(std::move(pi.value()));
-                }
-
-                is_transition = is_transition || ast_uses_transition_ops(prop_inl.value(), ops) ||
-                                (pre_inl.has_value() && ast_uses_transition_ops(*pre_inl, ops));
-
-                // Pre-scan ctx types using a lightweight throwaway inference pass
-                z3::context dummy_ctx;
-                SymbolicLensPredModel type_scanner(dummy_ctx, *active_schema, *active_schema, &at);
-                std::vector<SymbolicLensPredModel::PrescanItem> scan_items;
-                if (pre_inl.has_value()) {
-                    scan_items.push_back({&(*pre_inl), &type_scanner.inv_ops, BufView::In});
+                // Pure-AST type prescan over pre_mod and prop_mod seeded with declared fields
+                AstTypePrescanner inv_scanner;
+                inv_scanner.seed_from_active_type(&at, /*seed_out=*/true);
+                std::vector<AstTypePrescanner::PrescanItem> scan_items;
+                if (decoded->pre_mod.has_value()) {
+                    scan_items.push_back({&(*decoded->pre_mod), &ops, BufView::In});
                 }
                 scan_items.push_back(
-                    {&prop_inl.value(),
-                     &type_scanner.inv_ops,
-                     is_transition ? BufView::Out : BufView::In});
-                type_scanner.prescan_batch(scan_items);
-                const auto inferred_ctx_types = type_scanner.ctx_types;
+                    {&decoded->prop_mod, &ops, decoded->is_transition ? BufView::Out : BufView::In});
+                inv_scanner.prescan_batch(scan_items);
 
+                if (inv_scanner.has_conflict) {
+                    checks.push_back(ProofCheckResult{
+                        decoded->check_name,
+                        ProofCheckStatus::Unknown,
+                        elapsed_ms_since(t0),
+                        inv_scanner.conflict_reason,
+                        "",
+                    });
+                    continue;
+                }
+
+                // Verify every referenced field is declared in ActiveType with a compatible sort
+                std::string field_err;
+                for (const std::string& fpath : inv_scanner.touched_fields) {
+                    auto dit = declared_fields.find(fpath);
+                    if (dit == declared_fields.end()) {
+                        field_err = "SafetyInvariantSpec references undeclared ActiveType field '" +
+                                    fpath + "'";
+                        break;
+                    }
+                    if (dit->second == kTypeAny) {
+                        auto check_inferred = [&](const std::map<std::string, TypeId, std::less<>>& m) {
+                            if (auto it = m.find(fpath);
+                                it != m.end() && is_known_field_type(it->second) &&
+                                it->second != kTypeInt64) {
+                                field_err = "SafetyInvariantSpec uses untyped ActiveType field '" +
+                                            fpath + "' with non-int64 sort";
+                            }
+                        };
+                        check_inferred(inv_scanner.in_field_types);
+                        if (field_err.empty()) {
+                            check_inferred(inv_scanner.out_field_types);
+                        }
+                        if (!field_err.empty()) {
+                            break;
+                        }
+                    }
+                }
+                if (!field_err.empty()) {
+                    checks.push_back(ProofCheckResult{
+                        decoded->check_name,
+                        ProofCheckStatus::Unknown,
+                        elapsed_ms_since(t0),
+                        std::move(field_err),
+                        "",
+                    });
+                    continue;
+                }
+
+                const auto& inferred_ctx_types = inv_scanner.ctx_types;
                 bool lowering_exact = true;
                 std::string lowering_error;
 
@@ -2326,6 +2598,21 @@ FormalVerifierHook make_active_type_z3_hook() {
                                     it != inferred_ctx_types.end()) {
                                     ct = it->second;
                                 }
+                                // If ActiveType already touched ctx.<path>, verify sort compatibility
+                                // via kTypeAny before using it (never overwrite with a decoupled const).
+                                if (at_ctx_scanner.touched_ctx.find(path) !=
+                                    at_ctx_scanner.touched_ctx.end()) {
+                                    z3::expr existing = env.ctx_field(path, kTypeAny);
+                                    if (is_known_field_type(ct) &&
+                                        !z3_expr_matches_scalar_type(existing, ct)) {
+                                        lowering_exact = false;
+                                        lowering_error =
+                                            "Conflicting sort for context field 'ctx." +
+                                            std::string(path) +
+                                            "' between ActiveType and SafetyInvariantSpec";
+                                    }
+                                    return smt::LowerResult::success(existing);
+                                }
                                 return smt::LowerResult::success(env.ctx_field(path, ct));
                             }
                             if (op == ops.active_old_get) {
@@ -2348,10 +2635,12 @@ FormalVerifierHook make_active_type_z3_hook() {
                                 use_new_default ? env.new_has(path) : env.has_field(path));
                         });
 
-                    auto lower_checked = [&](const AstModule& m, bool new_default) -> std::optional<z3::expr> {
+                    auto lower_checked = [&](const AstModule& m,
+                                             bool new_default) -> std::optional<z3::expr> {
                         if (ast_contains_op(m, m.roots[0], ops.lit_null)) {
                             lowering_exact = false;
-                            lowering_error = "core.literal.null in safety invariant is not modeled soundly";
+                            lowering_error =
+                                "core.literal.null in safety invariant is not modeled soundly";
                         }
                         use_new_default = new_default;
                         smt::LowerResult lr = lctx.lower_expr(m, m.roots[0]);
@@ -2368,15 +2657,15 @@ FormalVerifierHook make_active_type_z3_hook() {
                     };
 
                     std::optional<z3::expr> pre_expr;
-                    if (pre_inl.has_value()) {
-                        pre_expr = lower_checked(*pre_inl, /*new_default=*/false);
+                    if (decoded->pre_mod.has_value()) {
+                        pre_expr = lower_checked(*decoded->pre_mod, /*new_default=*/false);
                         if (!pre_expr.has_value()) {
                             return env.z3_ctx().bool_val(true);
                         }
                     }
 
                     std::optional<z3::expr> goal_expr =
-                        lower_checked(prop_inl.value(), /*new_default=*/is_transition);
+                        lower_checked(decoded->prop_mod, /*new_default=*/decoded->is_transition);
                     if (!goal_expr.has_value()) {
                         return env.z3_ctx().bool_val(true);
                     }
@@ -2388,12 +2677,12 @@ FormalVerifierHook make_active_type_z3_hook() {
                 };
 
                 const ActiveProofResult apr =
-                    is_transition ? verifier.prove_transition_property(at, prop_fn)
-                                  : verifier.prove_invariant_implies(at, prop_fn);
+                    decoded->is_transition ? verifier.prove_transition_property(at, prop_fn)
+                                           : verifier.prove_invariant_implies(at, prop_fn);
 
                 if (!lowering_exact) {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Unknown,
                         elapsed_ms_since(t0),
                         lowering_error.empty()
@@ -2403,35 +2692,10 @@ FormalVerifierHook make_active_type_z3_hook() {
                     });
                 } else {
                     checks.push_back(convert_active_proof_result(
-                        check_name, apr, elapsed_ms_since(t0), at));
+                        decoded->check_name, apr, elapsed_ms_since(t0), at));
                 }
             }
-        } catch (const z3::exception& e) {
-            checks.push_back(ProofCheckResult{
-                "active_type_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                std::string("Z3 exception: ") + e.msg(),
-                "",
-            });
-        } catch (const std::exception& e) {
-            checks.push_back(ProofCheckResult{
-                "active_type_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                std::string("Exception during ActiveType Z3 proof: ") + e.what(),
-                "",
-            });
-        } catch (...) {
-            checks.push_back(ProofCheckResult{
-                "active_type_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                "Unknown exception during ActiveType Z3 proof",
-                "",
-            });
-        }
-        return checks;
+        });
     };
 }
 
@@ -2446,8 +2710,7 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                                uint32_t timeout_ms,
                                const ActiveTypeRegistry*,
                                const ActiveType* target_active_type) -> std::vector<ProofCheckResult> {
-        std::vector<ProofCheckResult> checks;
-        try {
+        return run_z3_hook_boundary("predicate_z3", [&](std::vector<ProofCheckResult>& checks) {
             if (!compiled.ast || compiled.ast->roots.empty()) {
                 checks.push_back(ProofCheckResult{
                     "predicate",
@@ -2456,7 +2719,7 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                     "Compiled predicate AST is missing",
                     "",
                 });
-                return checks;
+                return;
             }
             const std::shared_ptr<const Schema> cand_schema =
                 profile.schema ? profile.schema : default_active_schema();
@@ -2464,8 +2727,8 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                 (target_active_type != nullptr && target_active_type->schema())
                     ? target_active_type->schema()
                     : default_active_schema();
+            const CachedOps inv_ops(*inv_schema);
 
-            // Inline lite3.active.prop on predicate AST if target_active_type is bound
             std::optional<AstModule> pred_inlined_storage;
             const AstModule* pred_mod = compiled.ast.get();
             if (target_active_type != nullptr &&
@@ -2481,7 +2744,7 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                             format_diagnostics(inl.diagnostics()),
                         "",
                     });
-                    return checks;
+                    return;
                 }
                 pred_inlined_storage.emplace(std::move(inl.value()));
                 pred_mod = &(*pred_inlined_storage);
@@ -2497,15 +2760,15 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                         *err,
                         "",
                     });
-                    return checks;
+                    return;
                 }
             }
 
-            // Helper: build assumptions & lower pred_mod inside a SymbolicLensPredModel
-            auto setup_pred_model = [&](SymbolicLensPredModel& model,
-                                        const std::vector<SymbolicLensPredModel::PrescanItem>& extra_items,
-                                        z3::expr_vector& assumptions) -> std::optional<z3::expr> {
-                std::vector<SymbolicLensPredModel::PrescanItem> items;
+            auto setup_pred_model =
+                [&](SymbolicLensPredModel& model,
+                    const std::vector<AstTypePrescanner::PrescanItem>& extra_items,
+                    z3::expr_vector& assumptions) -> std::optional<z3::expr> {
+                std::vector<AstTypePrescanner::PrescanItem> items;
                 items.reserve(target_invs.size() + 1 + extra_items.size());
                 for (const AstModule& ti : target_invs) {
                     items.push_back({&ti, &model.inv_ops, BufView::In});
@@ -2593,103 +2856,28 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
             }
 
             // 2. Caller-supplied SafetyInvariantSpec checks
-            // Semantics: (pred(in, ctx) && precondition(in, ctx)) => property(in, ctx)
-            // If precondition or property explicitly uses core.control.var("$result"),
-            // binds $result = pred(in, ctx) and proves precondition => property.
             for (size_t i = 0; i < safety_invariants.size(); ++i) {
-                const SafetyInvariantSpec& spec = safety_invariants[i];
-                const std::string check_name =
-                    !spec.name.empty() ? spec.name : ("safety_invariant_" + std::to_string(i));
                 const auto t0 = std::chrono::steady_clock::now();
-
-                if (spec.property_ast_json.empty()) {
-                    checks.push_back(ProofCheckResult{
-                        check_name,
-                        ProofCheckStatus::Unknown,
-                        elapsed_ms_since(t0),
-                        "SafetyInvariantSpec missing required property_ast_json",
-                        "",
-                    });
+                std::optional<DecodedInvariant> decoded;
+                if (auto err_res = decode_and_inline_invariant(
+                        safety_invariants[i], i, *inv_schema, inv_ops, target_active_type, t0, decoded)) {
+                    checks.push_back(std::move(*err_res));
                     continue;
-                }
-
-                auto prop_dec = decode_invariant_ast_json(spec.property_ast_json, *inv_schema);
-                if (!prop_dec.ok()) {
-                    checks.push_back(ProofCheckResult{
-                        check_name,
-                        ProofCheckStatus::Unknown,
-                        elapsed_ms_since(t0),
-                        "Failed to decode property_ast_json: " +
-                            format_diagnostics(prop_dec.diagnostics()),
-                        "",
-                    });
-                    continue;
-                }
-
-                std::optional<AstModule> pre_mod;
-                if (!spec.precondition_ast_json.empty()) {
-                    auto pre_dec =
-                        decode_invariant_ast_json(spec.precondition_ast_json, *inv_schema);
-                    if (!pre_dec.ok()) {
-                        checks.push_back(ProofCheckResult{
-                            check_name,
-                            ProofCheckStatus::Unknown,
-                            elapsed_ms_since(t0),
-                            "Failed to decode precondition_ast_json: " +
-                                format_diagnostics(pre_dec.diagnostics()),
-                            "",
-                        });
-                        continue;
-                    }
-                    pre_mod.emplace(std::move(pre_dec.value()));
-                }
-
-                AstModule prop_mod = std::move(prop_dec.value());
-                if (target_active_type != nullptr) {
-                    const auto prop_map = build_prop_map(*target_active_type);
-                    auto pi = inline_active_properties(prop_mod, *inv_schema, prop_map);
-                    if (!pi.ok()) {
-                        checks.push_back(ProofCheckResult{
-                            check_name,
-                            ProofCheckStatus::Unknown,
-                            elapsed_ms_since(t0),
-                            "Failed to inline ActiveType properties in property_ast_json: " +
-                                format_diagnostics(pi.diagnostics()),
-                            "",
-                        });
-                        continue;
-                    }
-                    prop_mod = std::move(pi.value());
-                    if (pre_mod.has_value()) {
-                        auto pri = inline_active_properties(*pre_mod, *inv_schema, prop_map);
-                        if (!pri.ok()) {
-                            checks.push_back(ProofCheckResult{
-                                check_name,
-                                ProofCheckStatus::Unknown,
-                                elapsed_ms_since(t0),
-                                "Failed to inline ActiveType properties in precondition_ast_json: " +
-                                    format_diagnostics(pri.diagnostics()),
-                                "",
-                            });
-                            continue;
-                        }
-                        pre_mod.emplace(std::move(pri.value()));
-                    }
                 }
 
                 z3::context zctx;
                 SymbolicLensPredModel model(zctx, *cand_schema, *inv_schema, target_active_type);
-                std::vector<SymbolicLensPredModel::PrescanItem> extra_items;
-                if (pre_mod.has_value()) {
-                    extra_items.push_back({&(*pre_mod), &model.inv_ops, BufView::In});
+                std::vector<AstTypePrescanner::PrescanItem> extra_items;
+                if (decoded->pre_mod.has_value()) {
+                    extra_items.push_back({&(*decoded->pre_mod), &model.inv_ops, BufView::In});
                 }
-                extra_items.push_back({&prop_mod, &model.inv_ops, BufView::In});
+                extra_items.push_back({&decoded->prop_mod, &model.inv_ops, BufView::In});
 
                 z3::expr_vector assumptions(zctx);
                 auto pred_expr = setup_pred_model(model, extra_items, assumptions);
                 if (!pred_expr.has_value()) {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Unknown,
                         elapsed_ms_since(t0),
                         model.inexact_reason.empty()
@@ -2701,29 +2889,42 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                 }
 
                 const bool uses_result_var =
-                    ast_contains_var(prop_mod, prop_mod.roots[0], model.inv_ops.ctrl_var, "$result") ||
-                    (pre_mod.has_value() &&
-                     ast_contains_var(*pre_mod, pre_mod->roots[0], model.inv_ops.ctrl_var, "$result"));
+                    ast_contains_var(decoded->prop_mod,
+                                     decoded->prop_mod.roots[0],
+                                     model.inv_ops.ctrl_var,
+                                     "$result") ||
+                    (decoded->pre_mod.has_value() &&
+                     ast_contains_var(*decoded->pre_mod,
+                                      decoded->pre_mod->roots[0],
+                                      model.inv_ops.ctrl_var,
+                                      "$result"));
 
                 if (uses_result_var) {
                     model.lctx_inv.bind_local("$result", *pred_expr);
                 }
 
                 std::optional<z3::expr> pre_expr;
-                if (pre_mod.has_value()) {
-                    auto pr = model.lower_expr_checked(
-                        *pre_mod, pre_mod->roots[0], model.inv_ops, model.lctx_inv, BufView::In);
+                if (decoded->pre_mod.has_value()) {
+                    auto pr = model.lower_expr_checked(*decoded->pre_mod,
+                                                       decoded->pre_mod->roots[0],
+                                                       model.inv_ops,
+                                                       model.lctx_inv,
+                                                       BufView::In);
                     if (pr.ok()) {
                         pre_expr.emplace(smt::coerce_to_bool(zctx, *pr.expr));
                     }
                 }
 
-                auto prop_r = model.lower_expr_checked(
-                    prop_mod, prop_mod.roots[0], model.inv_ops, model.lctx_inv, BufView::In);
+                auto prop_r = model.lower_expr_checked(decoded->prop_mod,
+                                                       decoded->prop_mod.roots[0],
+                                                       model.inv_ops,
+                                                       model.lctx_inv,
+                                                       BufView::In);
 
-                if (!model.exact || !prop_r.ok() || (pre_mod.has_value() && !pre_expr.has_value())) {
+                if (!model.exact || !prop_r.ok() ||
+                    (decoded->pre_mod.has_value() && !pre_expr.has_value())) {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Unknown,
                         elapsed_ms_since(t0),
                         model.inexact_reason.empty()
@@ -2750,24 +2951,24 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                 const z3::check_result cr = solver.check();
                 if (cr == z3::unsat) {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Proven,
                         elapsed_ms_since(t0),
-                        "Predicate satisfies safety invariant '" + check_name + "'",
+                        "Predicate satisfies safety invariant '" + decoded->check_name + "'",
                         "",
                     });
                 } else if (cr == z3::sat) {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Counterexample,
                         elapsed_ms_since(t0),
                         "Counterexample found violating predicate safety invariant '" +
-                            check_name + "'",
+                            decoded->check_name + "'",
                         model.extract_witness_json(solver.get_model(), /*include_out=*/false),
                     });
                 } else {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Unknown,
                         elapsed_ms_since(t0),
                         solver.reason_unknown(),
@@ -2776,7 +2977,7 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                 }
             }
 
-            // 3. If neither satisfiability nor safety invariants were requested, still verify exactness
+            // 3. When neither satisfiability nor invariants requested, still verify exactness
             if (!check_satisfiable && safety_invariants.empty()) {
                 const auto t0 = std::chrono::steady_clock::now();
                 z3::context zctx;
@@ -2803,32 +3004,7 @@ FormalVerifierHook make_predicate_z3_hook(bool check_satisfiable) {
                     });
                 }
             }
-        } catch (const z3::exception& e) {
-            checks.push_back(ProofCheckResult{
-                "predicate_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                std::string("Z3 exception: ") + e.msg(),
-                "",
-            });
-        } catch (const std::exception& e) {
-            checks.push_back(ProofCheckResult{
-                "predicate_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                std::string("Exception during predicate Z3 proof: ") + e.what(),
-                "",
-            });
-        } catch (...) {
-            checks.push_back(ProofCheckResult{
-                "predicate_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                "Unknown exception during predicate Z3 proof",
-                "",
-            });
-        }
-        return checks;
+        });
     };
 }
 
@@ -2843,8 +3019,7 @@ FormalVerifierHook make_lens_z3_hook() {
               uint32_t timeout_ms,
               const ActiveTypeRegistry*,
               const ActiveType* target_active_type) -> std::vector<ProofCheckResult> {
-        std::vector<ProofCheckResult> checks;
-        try {
+        return run_z3_hook_boundary("lens_z3", [&](std::vector<ProofCheckResult>& checks) {
             if (!compiled.ast || compiled.ast->roots.empty()) {
                 checks.push_back(ProofCheckResult{
                     "lens",
@@ -2853,7 +3028,7 @@ FormalVerifierHook make_lens_z3_hook() {
                     "Compiled lens AST is missing",
                     "",
                 });
-                return checks;
+                return;
             }
 
             const std::shared_ptr<const Schema> cand_schema =
@@ -2862,6 +3037,7 @@ FormalVerifierHook make_lens_z3_hook() {
                 (target_active_type != nullptr && target_active_type->schema())
                     ? target_active_type->schema()
                     : default_active_schema();
+            const CachedOps inv_ops(*inv_schema);
 
             std::optional<AstModule> lens_inlined_storage;
             const AstModule* lens_mod = compiled.ast.get();
@@ -2878,7 +3054,7 @@ FormalVerifierHook make_lens_z3_hook() {
                             format_diagnostics(inl.diagnostics()),
                         "",
                     });
-                    return checks;
+                    return;
                 }
                 lens_inlined_storage.emplace(std::move(inl.value()));
                 lens_mod = &(*lens_inlined_storage);
@@ -2894,7 +3070,7 @@ FormalVerifierHook make_lens_z3_hook() {
                         *err,
                         "",
                     });
-                    return checks;
+                    return;
                 }
             }
 
@@ -2904,7 +3080,7 @@ FormalVerifierHook make_lens_z3_hook() {
                 const auto t0 = std::chrono::steady_clock::now();
                 z3::context zctx;
                 SymbolicLensPredModel model(zctx, *cand_schema, *inv_schema, target_active_type);
-                std::vector<SymbolicLensPredModel::PrescanItem> items;
+                std::vector<AstTypePrescanner::PrescanItem> items;
                 for (const AstModule& ti : target_invs) {
                     items.push_back({&ti, &model.inv_ops, BufView::In});
                 }
@@ -2933,102 +3109,30 @@ FormalVerifierHook make_lens_z3_hook() {
                         "",
                     });
                 }
-                return checks;
+                return;
             }
 
             for (size_t i = 0; i < safety_invariants.size(); ++i) {
-                const SafetyInvariantSpec& spec = safety_invariants[i];
-                const std::string check_name =
-                    !spec.name.empty() ? spec.name : ("safety_invariant_" + std::to_string(i));
                 const auto t0 = std::chrono::steady_clock::now();
-
-                if (spec.property_ast_json.empty()) {
-                    checks.push_back(ProofCheckResult{
-                        check_name,
-                        ProofCheckStatus::Unknown,
-                        elapsed_ms_since(t0),
-                        "SafetyInvariantSpec missing required property_ast_json",
-                        "",
-                    });
+                std::optional<DecodedInvariant> decoded;
+                if (auto err_res = decode_and_inline_invariant(
+                        safety_invariants[i], i, *inv_schema, inv_ops, target_active_type, t0, decoded)) {
+                    checks.push_back(std::move(*err_res));
                     continue;
-                }
-
-                auto prop_dec = decode_invariant_ast_json(spec.property_ast_json, *inv_schema);
-                if (!prop_dec.ok()) {
-                    checks.push_back(ProofCheckResult{
-                        check_name,
-                        ProofCheckStatus::Unknown,
-                        elapsed_ms_since(t0),
-                        "Failed to decode property_ast_json: " +
-                            format_diagnostics(prop_dec.diagnostics()),
-                        "",
-                    });
-                    continue;
-                }
-
-                std::optional<AstModule> pre_mod;
-                if (!spec.precondition_ast_json.empty()) {
-                    auto pre_dec =
-                        decode_invariant_ast_json(spec.precondition_ast_json, *inv_schema);
-                    if (!pre_dec.ok()) {
-                        checks.push_back(ProofCheckResult{
-                            check_name,
-                            ProofCheckStatus::Unknown,
-                            elapsed_ms_since(t0),
-                            "Failed to decode precondition_ast_json: " +
-                                format_diagnostics(pre_dec.diagnostics()),
-                            "",
-                        });
-                        continue;
-                    }
-                    pre_mod.emplace(std::move(pre_dec.value()));
-                }
-
-                AstModule prop_mod = std::move(prop_dec.value());
-                if (target_active_type != nullptr) {
-                    const auto prop_map = build_prop_map(*target_active_type);
-                    auto pi = inline_active_properties(prop_mod, *inv_schema, prop_map);
-                    if (!pi.ok()) {
-                        checks.push_back(ProofCheckResult{
-                            check_name,
-                            ProofCheckStatus::Unknown,
-                            elapsed_ms_since(t0),
-                            "Failed to inline ActiveType properties in property_ast_json: " +
-                                format_diagnostics(pi.diagnostics()),
-                            "",
-                        });
-                        continue;
-                    }
-                    prop_mod = std::move(pi.value());
-                    if (pre_mod.has_value()) {
-                        auto pri = inline_active_properties(*pre_mod, *inv_schema, prop_map);
-                        if (!pri.ok()) {
-                            checks.push_back(ProofCheckResult{
-                                check_name,
-                                ProofCheckStatus::Unknown,
-                                elapsed_ms_since(t0),
-                                "Failed to inline ActiveType properties in precondition_ast_json: " +
-                                    format_diagnostics(pri.diagnostics()),
-                                "",
-                            });
-                            continue;
-                        }
-                        pre_mod.emplace(std::move(pri.value()));
-                    }
                 }
 
                 z3::context zctx;
                 SymbolicLensPredModel model(zctx, *cand_schema, *inv_schema, target_active_type);
 
-                std::vector<SymbolicLensPredModel::PrescanItem> items;
+                std::vector<AstTypePrescanner::PrescanItem> items;
                 for (const AstModule& ti : target_invs) {
                     items.push_back({&ti, &model.inv_ops, BufView::In});
                 }
                 items.push_back({lens_mod, &model.cand_ops, BufView::In});
-                if (pre_mod.has_value()) {
-                    items.push_back({&(*pre_mod), &model.inv_ops, BufView::In});
+                if (decoded->pre_mod.has_value()) {
+                    items.push_back({&(*decoded->pre_mod), &model.inv_ops, BufView::In});
                 }
-                items.push_back({&prop_mod, &model.inv_ops, BufView::Out});
+                items.push_back({&decoded->prop_mod, &model.inv_ops, BufView::Out});
                 model.prescan_batch(items);
 
                 z3::expr_vector assumptions(zctx);
@@ -3046,10 +3150,10 @@ FormalVerifierHook make_lens_z3_hook() {
                 // Symbolically execute lens statement: in + ctx -> out_state
                 SymbolicStateMap out_state;
                 model.lctx_cand.set_locals({});
-                model.local_has.clear();
+                model.local_non_null.clear();
                 model.exec_lens_stmt(*lens_mod, lens_mod->roots[0], out_state);
                 model.lctx_cand.set_locals({});
-                model.local_has.clear();
+                model.local_non_null.clear();
 
                 z3::solver solver(zctx);
                 configure_solver(zctx, solver, timeout_ms);
@@ -3062,21 +3166,28 @@ FormalVerifierHook make_lens_z3_hook() {
 
                 // Lower precondition on `in.*` + `ctx.*`
                 std::optional<z3::expr> pre_expr;
-                if (pre_mod.has_value()) {
-                    auto pr = model.lower_expr_checked(
-                        *pre_mod, pre_mod->roots[0], model.inv_ops, model.lctx_inv, BufView::In);
+                if (decoded->pre_mod.has_value()) {
+                    auto pr = model.lower_expr_checked(*decoded->pre_mod,
+                                                       decoded->pre_mod->roots[0],
+                                                       model.inv_ops,
+                                                       model.lctx_inv,
+                                                       BufView::In);
                     if (pr.ok()) {
                         pre_expr.emplace(smt::coerce_to_bool(zctx, *pr.expr));
                     }
                 }
 
                 // Lower property on `out.*` + `ctx.*` (with old_get/old_has reading `in.*`)
-                auto prop_r = model.lower_expr_checked(
-                    prop_mod, prop_mod.roots[0], model.inv_ops, model.lctx_inv, BufView::Out);
+                auto prop_r = model.lower_expr_checked(decoded->prop_mod,
+                                                       decoded->prop_mod.roots[0],
+                                                       model.inv_ops,
+                                                       model.lctx_inv,
+                                                       BufView::Out);
 
-                if (!model.exact || !prop_r.ok() || (pre_mod.has_value() && !pre_expr.has_value())) {
+                if (!model.exact || !prop_r.ok() ||
+                    (decoded->pre_mod.has_value() && !pre_expr.has_value())) {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Unknown,
                         elapsed_ms_since(t0),
                         model.inexact_reason.empty()
@@ -3095,24 +3206,24 @@ FormalVerifierHook make_lens_z3_hook() {
                 const z3::check_result cr = solver.check();
                 if (cr == z3::unsat) {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Proven,
                         elapsed_ms_since(t0),
-                        "Lens satisfies safety invariant '" + check_name + "'",
+                        "Lens satisfies safety invariant '" + decoded->check_name + "'",
                         "",
                     });
                 } else if (cr == z3::sat) {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Counterexample,
                         elapsed_ms_since(t0),
                         "Counterexample found violating lens safety invariant '" +
-                            check_name + "'",
+                            decoded->check_name + "'",
                         model.extract_witness_json(solver.get_model(), /*include_out=*/true),
                     });
                 } else {
                     checks.push_back(ProofCheckResult{
-                        check_name,
+                        decoded->check_name,
                         ProofCheckStatus::Unknown,
                         elapsed_ms_since(t0),
                         solver.reason_unknown(),
@@ -3120,32 +3231,7 @@ FormalVerifierHook make_lens_z3_hook() {
                     });
                 }
             }
-        } catch (const z3::exception& e) {
-            checks.push_back(ProofCheckResult{
-                "lens_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                std::string("Z3 exception: ") + e.msg(),
-                "",
-            });
-        } catch (const std::exception& e) {
-            checks.push_back(ProofCheckResult{
-                "lens_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                std::string("Exception during lens Z3 proof: ") + e.what(),
-                "",
-            });
-        } catch (...) {
-            checks.push_back(ProofCheckResult{
-                "lens_z3",
-                ProofCheckStatus::Unknown,
-                0,
-                "Unknown exception during lens Z3 proof",
-                "",
-            });
-        }
-        return checks;
+        });
     };
 }
 
