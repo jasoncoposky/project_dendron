@@ -31,6 +31,20 @@ Every Dendron program—whether a policy rule, a storage-shard predicate, a buff
 - **Maximum Flexibility with a Strong Eye to Performance**: Dynamic user-defined dialects, `ActiveType`s, and `SynthesisProfile`s compile down to flat-arena IR, pre-hashed Lite3 lookups, and O(1) dense-opcode `BytecodeVM` dispatch.
 - **Fail Closed Everywhere**: Unmodeled Z3 ops downgrade to `Unknown` (never falsely `Proven`); production bundle ingestion requires `APPROVED` status, keyed cryptographic seals, exact profile/fingerprint match, and pinned `ExecLimits`; self-approval (`approver_id == author_id`) is structurally blocked.
 
+### What Is Z3—and Why Does It Matter Here?
+
+**[Z3](https://github.com/Z3Prover/z3)** is Microsoft Research's open-source **Satisfiability Modulo Theories (SMT) theorem prover**. Instead of executing a program on one concrete input at a time, an SMT solver translates program logic into mathematical formulas over booleans, integers, real numbers, strings, regular expressions, and algebraic constraints, and asks a fundamental question: *"Does there exist **any** input anywhere in the universe that breaks this property?"*
+
+- **Testing proves the presence of bugs; Z3 proves their absence.** Unit tests and dry-run vectors check the handful of cases a human or agent thought to write. Z3 exhaustively reasons over *all possible combinations* of fields, roles, clearance levels, paths, and state transitions before a single byte executes in production:
+  - **`UNSAT` (Unsatisfiable → `Proven`)** — Z3 mathematically proved that *no input can violate the invariant* (e.g., no principal with low assurance can ever delete a Write-Once-Read-Many (WORM)-locked branch; a redaction lens can never leak `ssn`; an Active Object method can never corrupt its invariants).
+  - **`SAT` (Satisfiable → `Counterexample`)** — Z3 found a loophole and extracts a **concrete witness** (the exact failing input/context JSON). In `dendron_synth_z3`, that witness is returned directly inside `RepairDiagnostic::witness_json`, giving an AI agent an exact failing case so it can self-repair in the next turn instead of guessing.
+  - **`Unknown` (Fail-Closed)** — If a program hits the solver timeout or uses an unmodeled construct (e.g., a loop, a nullable write, or a conflicting dynamic type), Dendron *never* fakes a proof: it reports `Unknown`, and strict/governance profiles reject activation automatically.
+- **Why Dendron + Z3 work together uniquely well**: General-purpose languages (C++, Python, Lua) are notoriously difficult to verify automatically because of pointers, aliasing, hidden mutable globals, and arbitrary Input/Output (I/O). Because Dendron programs are compact, statically typed, schema-constrained ASTs, **one single IR** simultaneously compiles to zero-allocation `BytecodeVM` instructions (millions of evaluations per second) *and* lowers cleanly to Z3 across every layer:
+  - **`dendron_smt_z3`**: policy safety proofs, dead/shadowed/unreachable rule detection, and monotonic policy tightening.
+  - **`dendron_active_z3`**: Active Object satisfiability, inductive method invariant preservation, transition safety, and `v1 → v2` migration soundness.
+  - **`dendron_synth_z3`**: automated formal verification gates and counterexample-guided repair loops for AI-synthesized predicates, lenses, policies, and Active Objects.
+- **Always optional**: Z3 runs strictly at compile/publish/verify time—never on the hot execution path—and is an optional build dependency (`-DDENDRON_ENABLE_Z3=OFF` builds the core IR, `BytecodeVM`, lenses, Active Objects, and `dendron_synth` cleanly without `libz3`).
+
 ---
 
 ## Architecture & Targets
@@ -194,7 +208,7 @@ For cross-node federation, wrap a compiled type + one or more records in a self-
 ---
 
 ### CUJ 4: Formal Verification of Custom Policies & Predicates (`dendron_smt_z3`)
-*When you want to prove security invariants (e.g., "no low-assurance principal can delete a Write-Once-Read-Many (WORM)-locked branch"), detect dead/shadowed rules, or obtain a concrete counterexample witness.*
+*When you want to prove security invariants (e.g., "no low-assurance principal can delete a WORM-locked branch"), detect dead/shadowed rules, or obtain a concrete counterexample witness.*
 
 Register a `DialectExprLowerer` callback for your domain's read ops and let `dendron::smt::Z3LoweringContext` lower all `core.logic.*`, `core.cmp.*` (including exact glob/CSV regex matching), `core.arith.*`, `core.control.let`/`if` expressions into a Z3 solver:
 
