@@ -46,7 +46,7 @@ inline constexpr bool kZ3Enabled = false;
 
 inline constexpr size_t kMaxStdioLineBytes = 1048576;       // 1 MiB
 inline constexpr size_t kMaxCliFileBytes = 16 * 1024 * 1024;  // 16 MiB
-inline constexpr uint32_t kMaxJsonDepth = 64;
+inline constexpr uint32_t kMaxJsonDepth = 256;
 inline constexpr uint32_t kMaxVectorItems = 4096;
 inline constexpr uint32_t kMaxInvariantItems = 1024;
 
@@ -249,6 +249,11 @@ bool init_sealer(const SealerConfig& cfg,
             return false;
         }
         std::string secret(reinterpret_cast<const char*>(raw.data()), raw.size());
+        for (uint8_t& b : raw) {
+            volatile uint8_t* p = &b;
+            *p = 0;
+        }
+        raw.clear();
         while (!secret.empty() && (secret.back() == '\n' || secret.back() == '\r')) {
             secret.pop_back();
         }
@@ -394,7 +399,7 @@ bool write_lite3_object(BufferView v, size_t obj_ofs, JsonWriter& w, uint32_t de
         first = false;
         w.key(it->key);
         const HashedKey hk(it->key);
-        if (!write_lite3_field_value(v, obj_ofs, hk, it->value_type, w, depth + 1)) {
+        if (!write_lite3_field_value(v, obj_ofs, hk, it->value_type, w, depth)) {
             return false;
         }
     }
@@ -1695,12 +1700,17 @@ int run_stdio_server(const SynthesisRegistry& reg,
             id_json = std::move(*ser_id);
         }
 
+        const auto jsonrpc_opt = req.try_get_str(0, kKeyJsonRpc);
+        if (!jsonrpc_opt.has_value() || *jsonrpc_opt != "2.0") {
+            write_stdout_line(
+                make_jsonrpc_error(id_json, -32600, "Invalid Request: expected jsonrpc '2.0'"));
+            continue;
+        }
+
         const auto method_opt = req.try_get_str(0, kKeyMethod);
         if (!method_opt.has_value() || method_opt->empty()) {
-            if (has_id) {
-                write_stdout_line(
-                    make_jsonrpc_error(id_json, -32600, "Invalid Request: missing string method"));
-            }
+            write_stdout_line(
+                make_jsonrpc_error(id_json, -32600, "Invalid Request: missing string method"));
             continue;
         }
         const std::string_view method = *method_opt;

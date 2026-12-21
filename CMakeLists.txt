@@ -306,6 +306,7 @@ if(DENDRON_BUILD_TESTS)
 
     if(TARGET dendron-synth)
         add_executable(test_synth_cli tests/test_synth_cli.cpp)
+        add_dependencies(test_synth_cli dendron-synth)
         target_link_libraries(test_synth_cli PRIVATE dendron_synth)
         target_include_directories(test_synth_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
         target_compile_definitions(test_synth_cli PRIVATE DENDRON_SYNTH_BIN="$<TARGET_FILE:dendron-synth>")

@@ -1030,7 +1030,9 @@ TEST(mcp_stdio_unkeyed_session) {
         const auto res = doc.view().try_get_obj(0, HashedKey("result"));
         ASSERT_TRUE(res.has_value());
         const auto contents = doc.view().try_get_arr(*res, HashedKey("contents"));
+        ASSERT_TRUE(contents.has_value());
         const auto c0 = doc.view().arr_try_get_obj(*contents, 0);
+        ASSERT_TRUE(c0.has_value());
         const auto text = doc.view().try_get_str(*c0, HashedKey("text"));
         ASSERT_TRUE(text.has_value());
         Buffer pdoc;
@@ -1046,7 +1048,9 @@ TEST(mcp_stdio_unkeyed_session) {
         const auto res = doc.view().try_get_obj(0, HashedKey("result"));
         ASSERT_TRUE(res.has_value());
         const auto contents = doc.view().try_get_arr(*res, HashedKey("contents"));
+        ASSERT_TRUE(contents.has_value());
         const auto c0 = doc.view().arr_try_get_obj(*contents, 0);
+        ASSERT_TRUE(c0.has_value());
         const auto text = doc.view().try_get_str(*c0, HashedKey("text"));
         ASSERT_TRUE(text.has_value());
         Buffer mdoc;
@@ -1131,7 +1135,9 @@ TEST(mcp_stdio_unkeyed_session) {
         ASSERT_TRUE(res.has_value());
         ASSERT_EQ(doc.view().try_get_bool(*res, HashedKey("isError")).value_or(true), false);
         const auto content = doc.view().try_get_arr(*res, HashedKey("content"));
+        ASSERT_TRUE(content.has_value());
         const auto c0 = doc.view().arr_try_get_obj(*content, 0);
+        ASSERT_TRUE(c0.has_value());
         const auto text = doc.view().try_get_str(*c0, HashedKey("text"));
         ASSERT_TRUE(text.has_value());
 
@@ -1154,7 +1160,9 @@ TEST(mcp_stdio_unkeyed_session) {
         ASSERT_TRUE(res.has_value());
         ASSERT_EQ(doc.view().try_get_bool(*res, HashedKey("isError")).value_or(true), false);
         const auto content = doc.view().try_get_arr(*res, HashedKey("content"));
+        ASSERT_TRUE(content.has_value());
         const auto c0 = doc.view().arr_try_get_obj(*content, 0);
+        ASSERT_TRUE(c0.has_value());
         const auto text = doc.view().try_get_str(*c0, HashedKey("text"));
         ASSERT_TRUE(text.has_value());
 
@@ -1186,6 +1194,83 @@ TEST(mcp_stdio_unkeyed_session) {
         const auto err = doc.view().try_get_obj(0, HashedKey("error"));
         ASSERT_TRUE(err.has_value());
         ASSERT_EQ(doc.view().try_get_i64(*err, HashedKey("code")).value_or(0), -32700);
+    }
+
+    // 12b. Strict JSON-RPC 2.0 envelope validation -> -32600
+    // Missing "jsonrpc"
+    ASSERT_TRUE(sess.send_line(R"({"id":120,"method":"ping"})"));
+    ASSERT_TRUE(sess.read_line(line));
+    {
+        Buffer doc;
+        ASSERT_TRUE(parse_json_obj(line, doc));
+        ASSERT_EQ(doc.view().try_get_i64(0, HashedKey("id")).value_or(-1), 120);
+        const auto err = doc.view().try_get_obj(0, HashedKey("error"));
+        ASSERT_TRUE(err.has_value());
+        ASSERT_EQ(doc.view().try_get_i64(*err, HashedKey("code")).value_or(0), -32600);
+    }
+    // Wrong "jsonrpc": "1.0"
+    ASSERT_TRUE(sess.send_line(R"({"jsonrpc":"1.0","id":121,"method":"ping"})"));
+    ASSERT_TRUE(sess.read_line(line));
+    {
+        Buffer doc;
+        ASSERT_TRUE(parse_json_obj(line, doc));
+        ASSERT_EQ(doc.view().try_get_i64(0, HashedKey("id")).value_or(-1), 121);
+        const auto err = doc.view().try_get_obj(0, HashedKey("error"));
+        ASSERT_TRUE(err.has_value());
+        ASSERT_EQ(doc.view().try_get_i64(*err, HashedKey("code")).value_or(0), -32600);
+    }
+    // Empty object {} (missing both jsonrpc and method, no id -> id: null, -32600)
+    ASSERT_TRUE(sess.send_line("{}"));
+    ASSERT_TRUE(sess.read_line(line));
+    {
+        Buffer doc;
+        ASSERT_TRUE(parse_json_obj(line, doc));
+        ASSERT_EQ(doc.view().get_type_noexcept(0, HashedKey("id")), Type::Null);
+        const auto err = doc.view().try_get_obj(0, HashedKey("error"));
+        ASSERT_TRUE(err.has_value());
+        ASSERT_EQ(doc.view().try_get_i64(*err, HashedKey("code")).value_or(0), -32600);
+    }
+    // Valid jsonrpc "2.0" but missing method and no id -> -32600
+    ASSERT_TRUE(sess.send_line(R"({"jsonrpc":"2.0"})"));
+    ASSERT_TRUE(sess.read_line(line));
+    {
+        Buffer doc;
+        ASSERT_TRUE(parse_json_obj(line, doc));
+        ASSERT_EQ(doc.view().get_type_noexcept(0, HashedKey("id")), Type::Null);
+        const auto err = doc.view().try_get_obj(0, HashedKey("error"));
+        ASSERT_TRUE(err.has_value());
+        ASSERT_EQ(doc.view().try_get_i64(*err, HashedKey("code")).value_or(0), -32600);
+    }
+
+    // 12c. Deeply nested (20-level) inline AST payload over MCP dendron_verify_and_package
+    {
+        // Build 20 nested core.logic.not nodes around a satisfiable core.cmp.eq leaf (40+ JSON levels)
+        std::string nested =
+            R"({"op":"core.cmp.eq","children":{"lhs":{"op":"lite3.lens.get","attrs":{"path":"status"}},"rhs":{"op":"core.literal.str","attrs":{"value":"paid"}}}})";
+        for (int depth = 0; depth < 20; ++depth) {
+            nested = R"({"op":"core.logic.not","children":{"operand":)" + nested + R"(}})";
+        }
+        const std::string deep_req =
+            std::string(R"({"jsonrpc":"2.0","id":122,"method":"tools/call","params":{"name":"dendron_verify_and_package","arguments":{"profile":"dendron.predicate.v1","author_id":"deep-agent","payload":{"roots":[)") +
+            nested + R"(]}}}})";
+        ASSERT_TRUE(sess.send_line(deep_req));
+        ASSERT_TRUE(sess.read_line(line));
+        Buffer doc;
+        ASSERT_TRUE(parse_json_obj(line, doc));
+        ASSERT_EQ(doc.view().try_get_i64(0, HashedKey("id")).value_or(-1), 122);
+        const auto res = doc.view().try_get_obj(0, HashedKey("result"));
+        ASSERT_TRUE(res.has_value());
+        ASSERT_EQ(doc.view().try_get_bool(*res, HashedKey("isError")).value_or(true), false);
+        const auto content = doc.view().try_get_arr(*res, HashedKey("content"));
+        ASSERT_TRUE(content.has_value());
+        const auto c0 = doc.view().arr_try_get_obj(*content, 0);
+        ASSERT_TRUE(c0.has_value());
+        const auto text = doc.view().try_get_str(*c0, HashedKey("text"));
+        ASSERT_TRUE(text.has_value());
+        Buffer inner;
+        ASSERT_TRUE(parse_json_obj(*text, inner));
+        ASSERT_EQ(inner.view().try_get_bool(0, HashedKey("ok")).value_or(false), true);
+        ASSERT_EQ(inner.view().try_get_str(0, HashedKey("status")).value_or(""), "APPROVED");
     }
 
     // 13. Oversized line (> 1 MiB) rejected cleanly without killing server
@@ -1238,7 +1323,9 @@ TEST(mcp_stdio_keyed_governance_and_fail_closed) {
             ASSERT_TRUE(res.has_value());
             ASSERT_EQ(doc.view().try_get_bool(*res, HashedKey("isError")).value_or(true), false);
             const auto content = doc.view().try_get_arr(*res, HashedKey("content"));
+            ASSERT_TRUE(content.has_value());
             const auto c0 = doc.view().arr_try_get_obj(*content, 0);
+            ASSERT_TRUE(c0.has_value());
             const auto text = doc.view().try_get_str(*c0, HashedKey("text"));
             ASSERT_TRUE(text.has_value());
 
@@ -1277,7 +1364,9 @@ TEST(mcp_stdio_keyed_governance_and_fail_closed) {
             ASSERT_TRUE(res.has_value());
             ASSERT_EQ(doc.view().try_get_bool(*res, HashedKey("isError")).value_or(true), false);
             const auto content = doc.view().try_get_arr(*res, HashedKey("content"));
+            ASSERT_TRUE(content.has_value());
             const auto c0 = doc.view().arr_try_get_obj(*content, 0);
+            ASSERT_TRUE(c0.has_value());
             const auto text = doc.view().try_get_str(*c0, HashedKey("text"));
             ASSERT_TRUE(text.has_value());
 
@@ -1303,7 +1392,9 @@ TEST(mcp_stdio_keyed_governance_and_fail_closed) {
             ASSERT_TRUE(res.has_value());
             ASSERT_EQ(doc.view().try_get_bool(*res, HashedKey("isError")).value_or(true), false);
             const auto content = doc.view().try_get_arr(*res, HashedKey("content"));
+            ASSERT_TRUE(content.has_value());
             const auto c0 = doc.view().arr_try_get_obj(*content, 0);
+            ASSERT_TRUE(c0.has_value());
             const auto text = doc.view().try_get_str(*c0, HashedKey("text"));
             ASSERT_TRUE(text.has_value());
 
