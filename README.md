@@ -2,17 +2,17 @@
 
 **A standalone, zero-dependency C++20 active-data compute & synthesis substrate.**
 
-`project_dendron` combines a schema-validated flat-arena AST IR, a 3-tier static validator, an optimization pass pipeline, a zero-allocation computed-goto `BytecodeVM`, zero-copy `lite3-cpp` data lenses and Active Objects, optional Z3 formal verification, and an agent-safe executable synthesis plane (`dendron_synth` + standalone `dendron-synth` CLI / MCP `--stdio` server).
+`project_dendron` combines a schema-validated flat-arena Abstract Syntax Tree (AST) Intermediate Representation (IR), a 3-tier static validator, an optimization pass pipeline, a zero-allocation computed-goto Bytecode Virtual Machine (`BytecodeVM`), zero-copy `lite3-cpp` data lenses and Active Objects, optional Z3 formal verification, and an agent-safe executable synthesis plane (`dendron_synth` + standalone `dendron-synth` Command-Line Interface (CLI) / Model Context Protocol (MCP) `--stdio` server).
 
 ---
 
 ## Background & Intent
 
-Modern storage engines, policy enforcement points, query engines, and autonomous AI agent harnesses repeatedly hit the same architectural wall: **how do you run dynamic, inspectable, mobile logic directly over binary data without sacrificing safety or speed?**
+Modern storage engines, Policy Enforcement Points (PEPs), query engines, and autonomous Artificial Intelligence (AI) agent harnesses repeatedly hit the same architectural wall: **how do you run dynamic, inspectable, mobile logic directly over binary data without sacrificing safety or speed?**
 
 Traditional options force an uncomfortable trade-off:
 - **Hard-coded C++** gives maximum throughput, but binds behavior to compiled machine code. Changing a policy, query filter, redaction rule, or state-machine invariant requires recompiling and redeploying; inspecting or mathematically proving what the logic will do before running it is impossible; shipping behavior safely across storage shards or federated nodes is a non-starter.
-- **Embedded scripting languages (Lua, Python, JS, Wasm blobs)** add flexibility, but bring GC pauses, heap allocations, opaque side effects, serialization/deserialization copies across FFI boundaries, and weak static analyzability—and letting an LLM emit arbitrary scripts creates an immediate sandbox and governance liability.
+- **Embedded scripting languages (Lua, Python, JavaScript (JS), WebAssembly (Wasm) blobs)** add flexibility, but bring Garbage Collection (GC) pauses, heap allocations, opaque side effects, serialization/deserialization copies across Foreign Function Interface (FFI) boundaries, and weak static analyzability—and letting a Large Language Model (LLM) emit arbitrary scripts creates an immediate sandbox and governance liability.
 
 ### Core Thesis: Code-as-Data Meets Zero-Copy Binary State
 
@@ -23,8 +23,8 @@ Every Dendron program—whether a policy rule, a storage-shard predicate, a buff
 1. **Schema-First Dialects**: Hosts compose standard `core.*` dialects with domain-specific ops (`lite3.lens@1`, `lite3.active@1`, `lithos.pep@2`, `insight.smt@1`, etc.) frozen into an immutable `Schema` with a deterministic 64-bit `schema_fingerprint`.
 2. **3-Tier Static Validation**: Structural & resource-budget checks (acyclic, bounded nodes/depth) → gradual static type checking → pluggable domain validators—catching bad programs before they ever reach execution.
 3. **Zero-Copy, Zero-Alloc Execution**: Compiled into 8-byte instructions on a computed-goto `BytecodeVM` using a 16-slot stack `EvalFrame` and borrowed `std::string_view` / `BytesView` values pointing directly into `lite3cpp::BufferView`s (**0 hot-path heap allocations**, **4.8M–12M+ evals/s**).
-4. **Optional Mathematical Proofs (Z3)**: Lower expressions, policies, lenses, and Active Object methods/migrations into Z3 SMT to prove invariants across *all possible inputs* before deployment—returning concrete counterexample witnesses on violation and failing closed to `Unknown` on unmodeled ops.
-5. **Agent-Safe Executable Synthesis**: Export type-stratified Draft-2020-12 JSON Schema directly from any `SynthesisProfile` for LLM constrained decoding, emit edit-distance `RepairDiagnostic`s + Z3 witnesses for 1–2 turn self-repair, dry-run inside strict `ExecLimits`, and seal verified artifacts into tamper-evident Lite3 `ExecutableBundle`s with tiered governance and enforced separation of duties.
+4. **Optional Mathematical Proofs (Z3)**: Lower expressions, policies, lenses, and Active Object methods/migrations into Z3 Satisfiability Modulo Theories (SMT) constraints to prove invariants across *all possible inputs* before deployment—returning concrete counterexample witnesses on violation and failing closed to `Unknown` on unmodeled ops.
+5. **Agent-Safe Executable Synthesis**: Export type-stratified Draft-2020-12 JavaScript Object Notation (JSON) Schema directly from any `SynthesisProfile` for LLM constrained decoding, emit edit-distance `RepairDiagnostic`s + Z3 witnesses for 1–2 turn self-repair, dry-run inside strict `ExecLimits`, and seal verified artifacts into tamper-evident Lite3 `ExecutableBundle`s with tiered governance and enforced separation of duties.
 
 ### Guiding Principles
 - **Standalone First**: `project_dendron` has zero runtime dependencies on daemons, brokers, or external crypto libraries. Downstream systems (`l3kvg`, `project_lithos`, `project_insight`, `agentic_blackboard`, or any standalone LLM/MCP harness) consume it as an equal, self-contained substrate.
@@ -68,21 +68,21 @@ flowchart TB
 
 | CMake Target | Dependencies | Flags | Responsibility |
 |---|---|---|---|
-| `dendron_core` | None (C++20 STL) | `-fno-rtti -fno-exceptions` | Flat-arena IR (`AstModule`, `AstBuilder`, `NodeView`), `Value`/`Type`, `SchemaRegistry`/`Schema`, 3-tier `Validator`, `PassManager`, `ExecutionEngine` |
+| `dendron_core` | None (C++20 Standard Template Library (STL)) | `-fno-rtti -fno-exceptions` | Flat-arena IR (`AstModule`, `AstBuilder`, `NodeView`), `Value`/`Type`, `SchemaRegistry`/`Schema`, 3-tier `Validator`, `PassManager`, `ExecutionEngine` |
 | `dendron_dialects` | `dendron_core` | `-fno-rtti -fno-exceptions` | Standard composable dialects (`core.literal`, `core.logic`, `core.cmp`, `core.arith`, `core.control`), handlers, and computed-goto `BytecodeVM` |
 | `dendron_codec_lite3` | `dendron_core`, `lite3-cpp` | `-fno-rtti` | Direct binary `lite3cpp::Buffer` & JSON (`lite3_json`) AST/schema codecs with exception-free `Result<T>` boundary |
 | `dendron_lens_lite3` | `dendron_dialects`, `dendron_codec_lite3` | `-fno-rtti` | Zero-copy `lite3.lens@1` dialect & `CompiledLens` (`BufferView` → `Buffer` redaction, projection, and schema migration) |
 | `dendron_active_lite3` | `dendron_lens_lite3` | `-fno-rtti` | Zero-copy Active Objects (`lite3.active@1` dialect, compile-time mixins & property inlining, `ActiveType`, `create_object`, `validate`, `eval_property`, `can_transition`, `invoke_method`, `migrate`, `ActiveTypeRegistry`, `ActiveEnvelope`) |
-| `dendron_synth` | `dendron_active_lite3` | `-fno-rtti` | Agent-Safe Executable Synthesis (`SynthesisRegistry`, type-stratified Draft-2020-12 JSON Schema export, `RepairDiagnostic` feedback, `SynthesisPipeline`, pure-C++20 SHA-256 / `HmacSha256Sealer` / `IBundleSealer`, signed `ExecutableBundle` v1 lifecycle, built-in profiles) |
-| `dendron_smt_z3` *(optional)* | `dendron_dialects`, `libz3` | `-fno-rtti` | Built when `DENDRON_ENABLE_Z3=ON` and `libz3` is found; lowers `core.*` expressions + extensible `DialectExprLowerer` callbacks to Z3, including exact wildcard glob & CSV regex lowering and SAT model extraction |
+| `dendron_synth` | `dendron_active_lite3` | `-fno-rtti` | Agent-Safe Executable Synthesis (`SynthesisRegistry`, type-stratified Draft-2020-12 JSON Schema export, `RepairDiagnostic` feedback, `SynthesisPipeline`, pure-C++20 Secure Hash Algorithm 256-bit (SHA-256) / Hash-based Message Authentication Code (`HmacSha256Sealer`) / `IBundleSealer`, signed `ExecutableBundle` v1 lifecycle, built-in profiles) |
+| `dendron_smt_z3` *(optional)* | `dendron_dialects`, `libz3` | `-fno-rtti` | Built when `DENDRON_ENABLE_Z3=ON` and `libz3` is found; lowers `core.*` expressions + extensible `DialectExprLowerer` callbacks to Z3, including exact wildcard glob & Comma-Separated Values (CSV) regex lowering and Satisfiability (SAT) model extraction |
 | `dendron_active_z3` *(optional)* | `dendron_active_lite3`, `dendron_smt_z3` | `-fno-rtti` | Built when `dendron_smt_z3` is enabled; Z3 `ActiveTypeVerifier` (SAT, symbolic `lite3.lens@1` execution, inductive invariant preservation, transition safety, `v1 → v2` migration soundness) |
 | `dendron_synth_z3` *(optional)* | `dendron_synth`, `dendron_active_z3` | `-fno-rtti` | Built when `dendron_active_z3` is enabled; Z3 formal verifier hooks (`make_predicate_z3_hook`, `make_lens_z3_hook`, `make_active_type_z3_hook`, `attach_builtin_z3_verifiers`) with fail-closed `Unknown` handling and SAT counterexample witnesses |
-| `dendron-synth` *(CLI/MCP)* | `dendron_synth` *(+ `dendron_synth_z3`)* | `-fno-rtti` | Built when `DENDRON_BUILD_CLI=ON`; standalone synthesis CLI (7 subcommands) and `--stdio` MCP JSON-RPC 2.0 server (7 tools + `dendron://` resources) |
+| `dendron-synth` *(CLI/MCP)* | `dendron_synth` *(+ `dendron_synth_z3`)* | `-fno-rtti` | Built when `DENDRON_BUILD_CLI=ON`; standalone synthesis CLI (7 subcommands) and `--stdio` MCP JavaScript Object Notation Remote Procedure Call (JSON-RPC) 2.0 server (7 tools + `dendron://` resources) |
 
 ### Zero-Copy, Zero-Latency Guarantees
 - **Zero heap allocations on steady-state evaluation**: verified by `test_zero_alloc` (`0` allocations across 1,000 `exec` + `eval` iterations) and `test_active_lite3` (`0` allocations across 10,000 `validate` + `eval_property` + `can_transition` iterations).
 - **Flat-arena IR**: relocatable 32-bit `NodeId` indices, contiguous `std::vector<char>` / `std::vector<uint8_t>` literal pools, 16-byte `NodeView` returning `std::span`s, immutable `std::shared_ptr<const AstModule>` for lock-free hot reload.
-- **O(1) dense `OpId` dispatch & Computed-Goto `BytecodeVM`**: flat function-pointer tables (no `std::function`, no virtuals, no hash maps, no RTTI), 16-slot stack-allocated `EvalFrame`, 8-byte bytecode instructions with constant/local superinstructions and inverted `for_each` loops (**4.8M PEP evals/s**, **10.8M GenQuery rows/s**, **12M+ shard pushdown rec/s** in `l3kvg`).
+- **O(1) dense `OpId` dispatch & Computed-Goto `BytecodeVM`**: flat function-pointer tables (no `std::function`, no virtuals, no hash maps, no Run-Time Type Information (RTTI)), 16-slot stack-allocated `EvalFrame`, 8-byte bytecode instructions with constant/local superinstructions and inverted `for_each` loops (**4.8M PEP evals/s**, **10.8M GenQuery rows/s**, **12M+ shard pushdown rec/s** in `l3kvg`).
 - **Zero-copy borrowed `Value`s**: `std::string_view` and `BytesView` pointing directly into `lite3cpp::BufferView`s with explicit `materialize()` only at async boundaries (`AsyncScheduler` / `core.control.delay`).
 
 ---
@@ -134,7 +134,7 @@ See [examples/pep_policy_demo.cpp](examples/pep_policy_demo.cpp) and [examples/g
 ---
 
 ### CUJ 2: Zero-Copy Redaction, Projection & Migration Lenses (`lite3.lens@1`)
-*When you want to redact PII, reshape wide storage records, or lazily migrate Lite3 buffers without deserializing into C++ structs or JSON DOMs.*
+*When you want to redact Personally Identifiable Information (PII), reshape wide storage records, or lazily migrate Lite3 buffers without deserializing into C++ structs or JSON Document Object Models (DOMs).*
 
 `CompiledLens` reads directly from a `lite3cpp::BufferView` (plus an optional `ctx` `BufferView` carrying caller role/clearance) and writes directly into an output `lite3cpp::Buffer`.
 
@@ -194,7 +194,7 @@ For cross-node federation, wrap a compiled type + one or more records in a self-
 ---
 
 ### CUJ 4: Formal Verification of Custom Policies & Predicates (`dendron_smt_z3`)
-*When you want to prove security invariants (e.g., "no low-assurance principal can delete a WORM-locked branch"), detect dead/shadowed rules, or obtain a concrete counterexample witness.*
+*When you want to prove security invariants (e.g., "no low-assurance principal can delete a Write-Once-Read-Many (WORM)-locked branch"), detect dead/shadowed rules, or obtain a concrete counterexample witness.*
 
 Register a `DialectExprLowerer` callback for your domain's read ops and let `dendron::smt::Z3LoweringContext` lower all `core.logic.*`, `core.cmp.*` (including exact glob/CSV regex matching), `core.arith.*`, `core.control.let`/`if` expressions into a Z3 solver:
 
@@ -342,7 +342,7 @@ Reference downstream integrations in the ecosystem:
 | **Lifecycle & Separation of Duties** | `PureReadOnly` profiles may set `auto_approve_verified = true`; `StateMutating` / `Governance` profiles reject `auto_approve_verified` at registration and stop at `VERIFIED`. `approve_bundle` strictly rejects `approver_id == provenance.author_id`. |
 | **Pre-Approval vs. Production Gate** | `dry_run_bundle` allows `VERIFIED` or `APPROVED` (`allow_verified_only = true`, still rejecting `PROPOSED`/`REVOKED`/tampered) so verifiers can test before approving; production `unpack_verified_bundle` strictly requires `APPROVED` (`allow_verified_only = false`). |
 | **Resource Ceilings** | `ValidationLimits` (node/depth/byte caps) + pinned `BundleExecLimits` (`max_steps`, `max_depth`, `max_loop_iterations`, `max_output_bytes`, `max_bytecode_ops`) enforced during synthesis, dry-run, and consumer unpack (`exec_limits <= consumer_max_limits`). |
-| **Z3 Soundness** | Any unmodeled op, nullable `lens.set`/`mask` RHS, sort conflict, or missing migration source version downgrades to `ProofCheckStatus::Unknown` (never falsely `Proven`); `require_exact_proof = true` fails closed on `Unknown`. |
+| **Z3 Soundness** | Any unmodeled op, nullable `lens.set`/`mask` right-hand side (RHS), sort conflict, or missing migration source version downgrades to `ProofCheckStatus::Unknown` (never falsely `Proven`); `require_exact_proof = true` fails closed on `Unknown`. |
 
 ---
 
