@@ -2491,6 +2491,50 @@ ActiveValidationResult ActiveType::migrate(lite3cpp::BufferView old_view,
     }
 }
 
+size_t ActiveType::max_program_bytecode_ops() const noexcept {
+    size_t max_ops = 0;
+    auto consider = [&](const std::shared_ptr<const BytecodeProgram>& p) noexcept {
+        if (p && p->code.size() > max_ops) {
+            max_ops = p->code.size();
+        }
+    };
+    for (const CompiledNamedProgram& c : compiled_invariants_) consider(c.program);
+    for (const CompiledNamedProgram& c : compiled_properties_) consider(c.program);
+    for (const CompiledNamedProgram& c : compiled_guards_) consider(c.program);
+    if (compiled_constructor_.has_value()) {
+        consider(compiled_constructor_->precondition);
+        consider(compiled_constructor_->body);
+    }
+    for (const CompiledMethod& m : compiled_methods_) {
+        consider(m.precondition);
+        consider(m.body);
+    }
+    for (const CompiledNamedProgram& c : compiled_migrations_) consider(c.program);
+    return max_ops;
+}
+
+size_t ActiveType::total_bytecode_ops() const noexcept {
+    size_t total = 0;
+    auto add = [&](const std::shared_ptr<const BytecodeProgram>& p) noexcept {
+        if (p) {
+            total += p->code.size();
+        }
+    };
+    for (const CompiledNamedProgram& c : compiled_invariants_) add(c.program);
+    for (const CompiledNamedProgram& c : compiled_properties_) add(c.program);
+    for (const CompiledNamedProgram& c : compiled_guards_) add(c.program);
+    if (compiled_constructor_.has_value()) {
+        add(compiled_constructor_->precondition);
+        add(compiled_constructor_->body);
+    }
+    for (const CompiledMethod& m : compiled_methods_) {
+        add(m.precondition);
+        add(m.body);
+    }
+    for (const CompiledNamedProgram& c : compiled_migrations_) add(c.program);
+    return total;
+}
+
 // ============================================================================
 // ActiveTypeRegistry
 // ============================================================================

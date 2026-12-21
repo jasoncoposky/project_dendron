@@ -428,7 +428,8 @@ Result<std::shared_ptr<const BytecodeProgram>> compile_ast_to_owned_program(
     const Schema& schema,
     const ValidationLimits& validation_limits,
     uint32_t max_bytecode_ops,
-    const ActiveType* target_active_type) {
+    const ActiveType* target_active_type,
+    TypeId expected_root_type = kTypeAny) {
     std::optional<AstModule> inlined_storage;
     const AstModule* pass_input = &validated_mod;
 
@@ -455,6 +456,30 @@ Result<std::shared_ptr<const BytecodeProgram>> compile_ast_to_owned_program(
     if (opt_mod->roots.empty()) {
         return Result<std::shared_ptr<const BytecodeProgram>>::failure(
             make_error(ErrorCode::InvalidNodeId, "AST module has no roots to compile"));
+    }
+
+    if (expected_root_type != kTypeAny) {
+        std::vector<Diagnostic> root_type_diags;
+        for (size_t i = 0; i < opt_mod->roots.size(); ++i) {
+            const NodeId rid = opt_mod->roots[i];
+            if (rid >= opt_mod->nodes.size()) {
+                continue;
+            }
+            const TypeId actual_type = opt_mod->nodes[rid].resolved_type;
+            if (!Validator::is_type_compatible(actual_type, expected_root_type)) {
+                root_type_diags.push_back(make_error(
+                    ErrorCode::TypeMismatch,
+                    "Root " + std::to_string(i) + " type mismatch after property inlining: expected " +
+                        std::string(schema.type_name(expected_root_type)) + ", got " +
+                        std::string(schema.type_name(actual_type)),
+                    rid,
+                    span_for_node(*opt_mod, rid)));
+            }
+        }
+        if (!root_type_diags.empty()) {
+            return Result<std::shared_ptr<const BytecodeProgram>>::failure(
+                std::move(root_type_diags));
+        }
     }
 
     auto engine = std::make_shared<ExecutionEngine>(schema);
@@ -759,7 +784,8 @@ SynthesisResult SynthesisPipeline::verify_and_package(const SynthesisRequest& re
             *profile->schema,
             profile->validation_limits,
             profile->exec_limits.max_bytecode_ops,
-            req.target_active_type);
+            req.target_active_type,
+            profile->expected_root_type);
         if (!prog_res.ok()) {
             res.diagnostics = diagnostics_to_stage_repairs(
                 SynthStage::Compile, prog_res.diagnostics(), *profile, req.target_active_type);
@@ -790,11 +816,13 @@ SynthesisResult SynthesisPipeline::verify_and_package(const SynthesisRequest& re
 
         std::shared_ptr<const ActiveType> at = std::move(at_res.value());
 
-        // Enforce profile policy & validation_limits across every embedded AST (original + flattened)
+        // Enforce profile policy & pre/post-inlining validation_limits across every deduplicated embedded AST
         std::unordered_set<const AstModule*> seen_asts;
         std::vector<const AstModule*> embedded_asts;
         collect_active_type_asts(at->def(), seen_asts, embedded_asts);
         collect_active_type_asts(at->flattened_def(), seen_asts, embedded_asts);
+
+        const auto prop_map = build_prop_map(*at);
 
         std::vector<Diagnostic> policy_diags;
         std::vector<Diagnostic> val_diags;
@@ -811,7 +839,26 @@ SynthesisResult SynthesisPipeline::verify_and_package(const SynthesisRequest& re
                     for (const Diagnostic& d : vr.diagnostics()) {
                         val_diags.push_back(d);
                     }
-                } else if (profile->domain_validator != nullptr) {
+                    continue;
+                }
+                if (!prop_map.empty()) {
+                    auto inlined = inline_active_properties(*emb, *profile->schema, prop_map);
+                    if (!inlined.ok()) {
+                        for (const Diagnostic& d : inlined.diagnostics()) {
+                            val_diags.push_back(d);
+                        }
+                        continue;
+                    }
+                    auto post_vr = validate_only_pm.run(
+                        inlined.value(), *profile->schema, profile->validation_limits);
+                    if (!post_vr.ok()) {
+                        for (const Diagnostic& d : post_vr.diagnostics()) {
+                            val_diags.push_back(d);
+                        }
+                        continue;
+                    }
+                }
+                if (profile->domain_validator != nullptr) {
                     auto ddiags = profile->domain_validator(*vr.value(), *profile->schema);
                     for (Diagnostic& d : ddiags) {
                         if (d.severity == Severity::Error) {
@@ -830,6 +877,21 @@ SynthesisResult SynthesisPipeline::verify_and_package(const SynthesisRequest& re
         if (!val_diags.empty()) {
             res.diagnostics = diagnostics_to_stage_repairs(
                 SynthStage::Validate, val_diags, *profile, at.get());
+            return res;
+        }
+
+        const size_t max_prog_ops = at->max_program_bytecode_ops();
+        if (max_prog_ops > profile->exec_limits.max_bytecode_ops) {
+            res.diagnostics.push_back(make_repair_diag(
+                SynthStage::Compile,
+                ErrorCode::NodeLimitExceeded,
+                "NodeLimitExceeded",
+                "$",
+                "ActiveType compiled program bytecode size (" + std::to_string(max_prog_ops) +
+                    ") exceeds max_bytecode_ops (" +
+                    std::to_string(profile->exec_limits.max_bytecode_ops) + ")",
+                std::to_string(profile->exec_limits.max_bytecode_ops),
+                std::to_string(max_prog_ops)));
             return res;
         }
 
@@ -1151,7 +1213,8 @@ Result<DryRunResult> SynthesisPipeline::dry_run_bundle(
             *profile->schema,
             profile->validation_limits,
             view.exec_limits.max_bytecode_ops,
-            target_active_type);
+            target_active_type,
+            profile->expected_root_type);
         if (!prog_res.ok()) {
             return Result<DryRunResult>::failure(prog_res.diagnostics());
         }
@@ -1165,6 +1228,11 @@ Result<DryRunResult> SynthesisPipeline::dry_run_bundle(
             payload_buf, active_type_registry, profile->schema, view.exec_limits.vm_limits);
         if (!at_res.ok()) {
             return Result<DryRunResult>::failure(at_res.diagnostics());
+        }
+        if (at_res.value()->max_program_bytecode_ops() > view.exec_limits.max_bytecode_ops) {
+            return Result<DryRunResult>::failure(make_error(
+                ErrorCode::NodeLimitExceeded,
+                "ActiveType bytecode size exceeds bundle max_bytecode_ops"));
         }
         compiled.active_type = std::move(at_res.value());
     } else {

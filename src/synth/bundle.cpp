@@ -406,10 +406,10 @@ Result<VerifiedBundleView> parse_and_verify_bundle_core(BufferView bundle_view,
         const auto parent_opt = bundle_view.try_get_str(*prov_ofs, kKeyParentBundleId);
         const auto created_opt = bundle_view.try_get_i64(*prov_ofs, kKeyCreatedAtMs);
         const auto tier_opt = bundle_view.try_get_str(*prov_ofs, kKeyTrustTier);
-        if (!author_opt || !parent_opt || !created_opt || !tier_opt) {
+        if (!author_opt || author_opt->empty() || !parent_opt || !created_opt || !tier_opt) {
             return Result<VerifiedBundleView>::failure(make_error(
                 ErrorCode::WireDecodeError,
-                "ExecutableBundle 'provenance' missing required fields"));
+                "ExecutableBundle 'provenance' missing required fields or empty author_id"));
         }
         const auto parsed_tier = parse_trust_tier(*tier_opt);
         if (!parsed_tier.has_value()) {
@@ -626,6 +626,11 @@ Result<lite3cpp::Buffer> encode_executable_bundle(const ExecutableBundleBuildSpe
             return Result<Buffer>::failure(make_error(
                 ErrorCode::DomainValidationFailed,
                 "ExecutableBundle profile name must not be empty"));
+        }
+        if (spec.provenance.author_id.empty()) {
+            return Result<Buffer>::failure(make_error(
+                ErrorCode::DomainValidationFailed,
+                "ExecutableBundle provenance.author_id must not be empty"));
         }
         if (spec.payload_lite3.empty()) {
             return Result<Buffer>::failure(make_error(

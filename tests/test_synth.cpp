@@ -2507,17 +2507,67 @@ TEST(bundle_tamper_and_replay_resistance) {
                         .ok());
     }
 
-    // 7. Wrong expected_profile, wrong expected_schema_fp, over-budget exec_limits all rejected
+    // 7. Wrong expected_profile, wrong expected_schema_fp, and all 5 BundleExecLimits ceilings rejected
     ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "wrong.profile.v1", *schema, sealer).ok());
     ASSERT_FALSE(
         unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", schema->fingerprint() ^ 1ULL, sealer)
             .ok());
     {
-        UnpackOptions tight_opts;
-        tight_opts.max_allowed_limits.vm_limits.max_steps = 1000;  // bundle requires 5000
-        ASSERT_FALSE(unpack_verified_bundle(
-                         base_buf.view(), "dendron.predicate.v1", *schema, sealer, tight_opts)
-                         .ok());
+        UnpackOptions o;
+        o.max_allowed_limits.vm_limits.max_steps = 1000;  // bundle requires 5000
+        ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, sealer, o).ok());
+    }
+    {
+        UnpackOptions o;
+        o.max_allowed_limits.vm_limits.max_depth = 16;  // bundle requires 32
+        ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, sealer, o).ok());
+    }
+    {
+        UnpackOptions o;
+        o.max_allowed_limits.vm_limits.max_loop_iterations = 100;  // bundle requires 500
+        ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, sealer, o).ok());
+    }
+    {
+        UnpackOptions o;
+        o.max_allowed_limits.max_output_bytes = 4096;  // bundle requires 8192
+        ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, sealer, o).ok());
+    }
+    {
+        UnpackOptions o;
+        o.max_allowed_limits.max_bytecode_ops = 512;  // bundle requires 1024
+        ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, sealer, o).ok());
+    }
+
+    // 7b. Empty provenance.author_id rejected on encode
+    {
+        ExecutableBundleBuildSpec no_author = spec;
+        no_author.provenance.author_id.clear();
+        ASSERT_FALSE(encode_executable_bundle(no_author, sealer).ok());
+    }
+
+    // 7c. approve_bundle & revoke_bundle reject Sha256IntegritySealer by default (allow_unkeyed=false)
+    //     and succeed when allow_unkeyed=true
+    {
+        ExecutableBundleBuildSpec unkeyed_ver_spec = spec;
+        unkeyed_ver_spec.lifecycle.status = BundleStatus::Verified;
+        unkeyed_ver_spec.lifecycle.approver_id.clear();
+        auto unkeyed_ver = encode_executable_bundle(unkeyed_ver_spec, unkeyed_sealer);
+        ASSERT_TRUE(unkeyed_ver.ok());
+
+        // Default allow_unkeyed == false rejects unkeyed approve & revoke
+        ASSERT_FALSE(approve_bundle(unkeyed_ver.value().view(), "reviewer-2", unkeyed_sealer, 500).ok());
+        ASSERT_FALSE(revoke_bundle(unkeyed_ver.value().view(), "revoker-1", "test", unkeyed_sealer).ok());
+
+        // Explicit allow_unkeyed == true succeeds
+        auto unkeyed_appr =
+            approve_bundle(unkeyed_ver.value().view(), "reviewer-2", unkeyed_sealer, 500, /*allow_unkeyed=*/true);
+        ASSERT_TRUE(unkeyed_appr.ok());
+        auto unkeyed_rev =
+            revoke_bundle(unkeyed_appr.value().view(), "revoker-1", "test", unkeyed_sealer, /*allow_unkeyed=*/true);
+        ASSERT_TRUE(unkeyed_rev.ok());
+        auto insp = inspect_bundle(unkeyed_rev.value().view(), unkeyed_sealer, /*require_keyed_seal=*/false);
+        ASSERT_TRUE(insp.ok());
+        ASSERT_EQ(insp.value().lifecycle.status, BundleStatus::Revoked);
     }
 
     // 8. Invalid & moved-from HmacSha256Sealer rejected on encode_executable_bundle
@@ -2911,5 +2961,274 @@ TEST(pipeline_stage_limits_root_arity_and_dedup_diagnostics) {
         ASSERT_EQ(res.diagnostics.size(), 1u);  // Deduplicated: exactly 1 diagnostic, not 2
         ASSERT_EQ(res.diagnostics[0].stage, SynthStage::ProfilePolicy);
         ASSERT_EQ(res.diagnostics[0].actual, "core.cmp.gt");
+    }
+
+    // 5. Post-inlining expected_root_type check rejects non-bool lite3.active.prop root
+    {
+        auto schema = default_active_schema();
+        const std::string at_json = R"({
+            "name": "billing.Metric",
+            "version": "1",
+            "fields": [{"name": "amount", "type": "i64", "required": true}],
+            "properties": {
+                "double_amount": {
+                    "version": 1,
+                    "roots": [{
+                        "op": "core.arith.mul",
+                        "children": {
+                            "lhs": {"op": "core.literal.i64", "attrs": {"value": 2}},
+                            "rhs": {"op": "core.literal.i64", "attrs": {"value": 21}}
+                        }
+                    }]
+                }
+            }
+        })";
+        auto at_res = ActiveType::compile_json(at_json, nullptr, schema);
+        ASSERT_TRUE(at_res.ok());
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.v1";
+        req.payload_json = R"({"roots":[{"op":"lite3.active.prop","attrs":{"name":"double_amount"}}]})";
+        req.author_id = "agent-1";
+        req.target_active_type = at_res.value().get();
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::Compile);
+        ASSERT_EQ(res.diagnostics[0].error_code, ErrorCode::TypeMismatch);
+    }
+
+    // 6. ActiveTypeSpec max_bytecode_ops & post-inlining validation_limits enforcement
+    {
+        const std::string at_json = R"({
+            "name": "test.BytecodeCheck",
+            "version": "1",
+            "fields": [{"name": "x", "type": "i64", "required": true}],
+            "properties": {
+                "p1": {
+                    "version": 1,
+                    "roots": [{
+                        "op": "core.arith.add",
+                        "children": {
+                            "lhs": {"op": "lite3.lens.get", "attrs": {"path": "x"}},
+                            "rhs": {"op": "core.literal.i64", "attrs": {"value": 1}}
+                        }
+                    }]
+                },
+                "p2": {
+                    "version": 1,
+                    "roots": [{
+                        "op": "core.arith.add",
+                        "children": {
+                            "lhs": {"op": "lite3.active.prop", "attrs": {"name": "p1"}},
+                            "rhs": {"op": "lite3.active.prop", "attrs": {"name": "p1"}}
+                        }
+                    }]
+                }
+            }
+        })";
+
+        // Tight max_bytecode_ops rejects ActiveTypeSpec at Compile stage
+        SynthesisProfile tight_bc = *reg.find("dendron.active_type.v1");
+        tight_bc.name = "dendron.active_type.tight_bc.v1";
+        tight_bc.exec_limits.max_bytecode_ops = 2;
+        ASSERT_TRUE(reg.register_profile(tight_bc).ok());
+
+        SynthesisRequest bc_req;
+        bc_req.profile_name = "dendron.active_type.tight_bc.v1";
+        bc_req.payload_json = at_json;
+        bc_req.author_id = "agent-1";
+        const SynthesisResult bc_res = pipeline.verify_and_package(bc_req, sealer);
+        ASSERT_FALSE(bc_res.ok);
+        ASSERT_FALSE(bc_res.diagnostics.empty());
+        ASSERT_EQ(bc_res.diagnostics[0].stage, SynthStage::Compile);
+        ASSERT_EQ(bc_res.diagnostics[0].error_code, ErrorCode::NodeLimitExceeded);
+
+        // Tight validation_limits.max_nodes catches post-inlined expansion (pre-inlined p2 has 3 nodes,
+        // post-inlined p2 has 7 nodes)
+        SynthesisProfile tight_nodes = *reg.find("dendron.active_type.v1");
+        tight_nodes.name = "dendron.active_type.tight_nodes.v1";
+        tight_nodes.validation_limits.max_nodes = 4;
+        ASSERT_TRUE(reg.register_profile(tight_nodes).ok());
+
+        SynthesisRequest nodes_req;
+        nodes_req.profile_name = "dendron.active_type.tight_nodes.v1";
+        nodes_req.payload_json = at_json;
+        nodes_req.author_id = "agent-1";
+        const SynthesisResult nodes_res = pipeline.verify_and_package(nodes_req, sealer);
+        ASSERT_FALSE(nodes_res.ok);
+        ASSERT_FALSE(nodes_res.diagnostics.empty());
+        ASSERT_EQ(nodes_res.diagnostics[0].stage, SynthStage::Validate);
+        ASSERT_EQ(nodes_res.diagnostics[0].error_code, ErrorCode::NodeLimitExceeded);
+    }
+
+    // 7. Binary payload_lite3 round-trip for both AstModule and ActiveTypeSpec
+    {
+        auto schema = default_active_schema();
+
+        // 7a. AstModule binary payload_lite3
+        const std::string pred_json = R"({
+            "version": 1,
+            "roots": [{
+                "op": "core.cmp.eq",
+                "children": {
+                    "lhs": {"op": "lite3.lens.get", "attrs": {"path": "ok"}},
+                    "rhs": {"op": "core.literal.bool", "attrs": {"value": true}}
+                }
+            }]
+        })";
+        auto dec = decode_json(pred_json, *schema);
+        ASSERT_TRUE(dec.ok());
+        lite3cpp::Buffer ast_bin;
+        ASSERT_TRUE(encode_lite3(dec.value(), *schema, ast_bin).ok());
+
+        SynthesisRequest ast_req;
+        ast_req.profile_name = "dendron.predicate.v1";
+        ast_req.payload_lite3 = ast_bin.release();
+        ast_req.author_id = "binary-agent";
+        ast_req.test_vectors = {
+            TestVector{"bin_true", R"({"ok":true})", "", "", "", "", "true", true},
+            TestVector{"bin_false", R"({"ok":false})", "", "", "", "", "false", true},
+        };
+        const SynthesisResult ast_res = pipeline.verify_and_package(ast_req, sealer);
+        ASSERT_TRUE(ast_res.ok);
+        ASSERT_EQ(ast_res.status, BundleStatus::Approved);
+        ASSERT_EQ(ast_res.candidate_sha256, sha256_hex(std::span<const uint8_t>(ast_req.payload_lite3)));
+
+        // 7b. ActiveTypeSpec binary payload_lite3
+        const std::string at_json = R"({
+            "name": "bin.Counter",
+            "version": "1",
+            "fields": [{"name": "n", "type": "i64", "required": true, "min_i64": 0}]
+        })";
+        auto compiled_at = ActiveType::compile_json(at_json, nullptr, schema);
+        ASSERT_TRUE(compiled_at.ok());
+        lite3cpp::Buffer at_bin;
+        ASSERT_TRUE(compiled_at.value()->encode_lite3(at_bin).ok());
+
+        SynthesisRequest at_req;
+        at_req.profile_name = "dendron.active_type.v1";
+        at_req.payload_lite3 = at_bin.release();
+        at_req.author_id = "binary-agent";
+        at_req.test_vectors = {
+            TestVector{"bin_at_ok", R"({"n":5})", "", "", "validate", "", "true", true},
+            TestVector{"bin_at_neg", R"({"n":-1})", "", "", "validate", "", std::nullopt, false},
+        };
+        const SynthesisResult at_res = pipeline.verify_and_package(at_req, sealer);
+        ASSERT_TRUE(at_res.ok);
+        ASSERT_EQ(at_res.status, BundleStatus::Verified);
+        ASSERT_EQ(at_res.candidate_sha256, sha256_hex(std::span<const uint8_t>(at_req.payload_lite3)));
+    }
+
+    // 8. Stage 0 request guards + Stage 5 MissingFormalVerifier
+    {
+        // EmptyInput
+        {
+            SynthesisRequest req;
+            req.profile_name = "dendron.predicate.v1";
+            req.author_id = "agent-1";
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.diagnostics[0].code, "EmptyInput");
+        }
+        // AmbiguousInput
+        {
+            SynthesisRequest req;
+            req.profile_name = "dendron.predicate.v1";
+            req.payload_json = "{}";
+            req.payload_lite3 = {1, 2, 3};
+            req.author_id = "agent-1";
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.diagnostics[0].code, "AmbiguousInput");
+        }
+        // MissingAuthorId
+        {
+            SynthesisRequest req;
+            req.profile_name = "dendron.predicate.v1";
+            req.payload_json = R"({"roots":[{"op":"core.literal.bool","attrs":{"value":true}}]})";
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.diagnostics[0].code, "MissingAuthorId");
+        }
+        // UnknownProfile
+        {
+            SynthesisRequest req;
+            req.profile_name = "does.not.exist.v1";
+            req.payload_json = R"({"roots":[{"op":"core.literal.bool","attrs":{"value":true}}]})";
+            req.author_id = "agent-1";
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.diagnostics[0].code, "UnknownProfile");
+        }
+        // InputLimitExceeded
+        {
+            SynthesisProfile tiny_in = *reg.find("dendron.predicate.v1");
+            tiny_in.name = "dendron.predicate.tiny_in.v1";
+            tiny_in.max_input_bytes = 16;
+            ASSERT_TRUE(reg.register_profile(tiny_in).ok());
+
+            SynthesisRequest req;
+            req.profile_name = "dendron.predicate.tiny_in.v1";
+            req.payload_json = R"({"roots":[{"op":"core.literal.bool","attrs":{"value":true}}]})";
+            req.author_id = "agent-1";
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.diagnostics[0].code, "InputLimitExceeded");
+        }
+        // MissingFormalVerifier (require_exact_proof == true with formal_verifier == nullptr)
+        {
+            SynthesisProfile no_fv = *reg.find("dendron.predicate.v1");
+            no_fv.name = "dendron.predicate.no_fv.v1";
+            no_fv.require_exact_proof = true;
+            no_fv.formal_verifier = nullptr;
+            ASSERT_TRUE(reg.register_profile(no_fv).ok());
+
+            SynthesisRequest req;
+            req.profile_name = "dendron.predicate.no_fv.v1";
+            req.payload_json = R"({"roots":[{"op":"core.literal.bool","attrs":{"value":true}}]})";
+            req.author_id = "agent-1";
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.diagnostics[0].stage, SynthStage::FormalProof);
+            ASSERT_EQ(res.diagnostics[0].code, "MissingFormalVerifier");
+        }
+    }
+
+    // 9. ExecLoopLimitExceeded dry-run trap
+    {
+        SynthesisProfile tight_loop = *reg.find("dendron.lens.v1");
+        tight_loop.name = "dendron.lens.tight_loop.v1";
+        tight_loop.exec_limits.vm_limits.max_loop_iterations = 2;
+        ASSERT_TRUE(reg.register_profile(tight_loop).ok());
+
+        const std::string loop_lens_json = R"({
+            "roots": [{
+                "op": "core.control.for_each",
+                "attrs": {"var": "item"},
+                "children": {
+                    "iterable": {"op": "core.literal.list", "attrs": {"value": [1, 2, 3, 4, 5]}},
+                    "body": {
+                        "op": "lite3.lens.set",
+                        "attrs": {"key": "last"},
+                        "children": {"value": {"op": "core.control.var", "attrs": {"name": "item"}}}
+                    }
+                }
+            }]
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.tight_loop.v1";
+        req.payload_json = loop_lens_json;
+        req.author_id = "agent-1";
+        req.test_vectors = {
+            TestVector{"loop_trap", "{}", "", "", "", "", std::nullopt, true},
+        };
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.dry_run_results.size(), 1u);
+        ASSERT_FALSE(res.dry_run_results[0].ok);
+        ASSERT_TRUE(res.dry_run_results[0].error.find("ExecLoopLimitExceeded") != std::string::npos);
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::DryRun);
     }
 }

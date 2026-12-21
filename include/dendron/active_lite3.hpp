@@ -145,6 +145,8 @@ public:
     const std::shared_ptr<const Schema>& schema() const noexcept { return schema_; }
     const ExecLimits& limits() const noexcept { return limits_; }
     const std::vector<FieldSpec>& fields() const noexcept { return flattened_def_.fields; }
+    [[nodiscard]] size_t max_program_bytecode_ops() const noexcept;
+    [[nodiscard]] size_t total_bytecode_ops() const noexcept;
 
     ActiveValidationResult create_object(lite3cpp::Buffer& out,
                                          EvalFrame& frame,
