@@ -176,6 +176,21 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_dendron_is_top_level ON)
 endif()
 option(DENDRON_BUILD_TESTS "Build project_dendron tests, demos, and benchmarks" ${_dendron_is_top_level})
+option(DENDRON_BUILD_CLI "Build dendron-synth CLI/MCP tool" ${_dendron_is_top_level})
+
+if(DENDRON_BUILD_CLI)
+    add_executable(dendron-synth src/synth/cli_main.cpp)
+    target_link_libraries(dendron-synth PRIVATE dendron_synth)
+    if(TARGET dendron_synth_z3)
+        target_link_libraries(dendron-synth PRIVATE dendron_synth_z3)
+        target_compile_definitions(dendron-synth PRIVATE DENDRON_SYNTH_HAS_Z3=1)
+    endif()
+    target_compile_options(dendron-synth PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+endif()
 
 if(DENDRON_BUILD_TESTS)
     enable_testing()
@@ -287,6 +302,19 @@ if(DENDRON_BUILD_TESTS)
             -Wextra
         )
         add_test(NAME test_synth_z3 COMMAND test_synth_z3)
+    endif()
+
+    if(TARGET dendron-synth)
+        add_executable(test_synth_cli tests/test_synth_cli.cpp)
+        target_link_libraries(test_synth_cli PRIVATE dendron_synth)
+        target_include_directories(test_synth_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_definitions(test_synth_cli PRIVATE DENDRON_SYNTH_BIN="$<TARGET_FILE:dendron-synth>")
+        target_compile_options(test_synth_cli PRIVATE
+            -fno-rtti
+            -Wall
+            -Wextra
+        )
+        add_test(NAME test_synth_cli COMMAND test_synth_cli)
     endif()
 
     add_executable(pep_policy_demo examples/pep_policy_demo.cpp)
