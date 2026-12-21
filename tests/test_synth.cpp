@@ -1,5 +1,6 @@
 #include "dendron/synth.hpp"
 #include "dendron/active_lite3.hpp"
+#include "dendron/dialects.hpp"
 #include "dendron/lens_lite3.hpp"
 #include "json.hpp"
 #include "test_main.hpp"
@@ -1225,5 +1226,470 @@ TEST(json_schema_empty_bucket_fallback_and_error_paths) {
         p.artifact_kind = ArtifactKind::CustomEnvelope;
         p.schema = schema;
         ASSERT_FALSE(export_json_schema(p).ok());
+    }
+}
+
+TEST(repair_rank_candidates_edit_distance_and_edge_cases) {
+    // 1. "core.cmp.equals" ranks "core.cmp.eq" #1
+    {
+        const std::vector<std::string_view> vocab = {
+            "core.cmp.neq",
+            "core.cmp.lt",
+            "core.cmp.lte",
+            "core.cmp.gt",
+            "core.cmp.gte",
+            "core.cmp.eq",
+            "core.cmp.in",
+            "core.cmp.prefix",
+            "core.cmp.between",
+            "core.logic.all_of",
+            "lite3.lens.get",
+        };
+        const auto ranked = rank_candidates("core.cmp.equals", vocab, 5);
+        ASSERT_EQ(ranked.size(), 5u);
+        ASSERT_EQ(ranked[0], "core.cmp.eq");
+    }
+
+    // 2. "core.logc.and" ranks "core.logic.and" #1
+    {
+        const std::vector<std::string_view> vocab = {
+            "core.logic.all_of",
+            "core.logic.any_of",
+            "core.logic.not",
+            "core.logic.ite",
+            "core.logic.and",
+            "core.logic.or",
+            "core.cmp.eq",
+        };
+        const auto ranked = rank_candidates("core.logc.and", vocab, 5);
+        ASSERT_EQ(ranked.size(), 5u);
+        ASSERT_EQ(ranked[0], "core.logic.and");
+    }
+
+    // 3. Case-insensitive matching & deterministic lexicographic tie-breaking
+    {
+        const std::vector<std::string_view> vocab = {
+            "core.cmp.neq",
+            "core.cmp.eq",
+            "core.cmp.lt",
+        };
+        const auto ranked = rank_candidates("CORE.CMP.EQ", vocab, 3);
+        ASSERT_EQ(ranked.size(), 3u);
+        ASSERT_EQ(ranked[0], "core.cmp.eq");
+    }
+
+    // 4. Deduplicates identical entries, skips empty strings, caps at max_k
+    {
+        const std::vector<std::string_view> vocab = {
+            "",
+            "alpha",
+            "alpha",
+            "",
+            "alpb",
+            "gamma",
+            "delta",
+            "alpha",
+        };
+        const auto ranked = rank_candidates("alph", vocab, 2);
+        ASSERT_EQ(ranked.size(), 2u);
+        ASSERT_EQ(ranked[0], "alpha");
+        ASSERT_EQ(ranked[1], "alpb");
+
+        const auto all_unique = rank_candidates("alph", vocab, 10);
+        ASSERT_EQ(all_unique.size(), 4u);
+    }
+
+    // 5. Empty vocabulary and max_k == 0 return empty cleanly
+    {
+        const std::vector<std::string_view> empty_vocab;
+        ASSERT_TRUE(rank_candidates("anything", empty_vocab, 5).empty());
+
+        const std::vector<std::string_view> non_empty = {"core.cmp.eq", "core.cmp.lt"};
+        ASSERT_TRUE(rank_candidates("core.cmp.eq", non_empty, 0).empty());
+
+        const std::vector<std::string_view> only_empty = {"", ""};
+        ASSERT_TRUE(rank_candidates("core.cmp.eq", only_empty, 5).empty());
+    }
+
+    // 6. Long strings handled cleanly without quadratic blowup
+    {
+        const std::string long_prefix(4000, 'a');
+        const std::string long_query = long_prefix + "tail_x";
+        const std::string long_exact = long_prefix + "tail_x";
+        const std::string long_near = long_prefix + "tail_y";
+        const std::string long_far(4000, 'z');
+        const std::vector<std::string_view> vocab = {long_far, long_near, long_exact};
+        const auto ranked = rank_candidates(long_query, vocab, 3);
+        ASSERT_EQ(ranked.size(), 3u);
+        ASSERT_EQ(ranked[0], long_exact);
+        ASSERT_EQ(ranked[1], long_near);
+        ASSERT_EQ(ranked[2], long_far);
+    }
+}
+
+TEST(repair_enrich_diagnostics_unknown_op_and_path_normalization) {
+    auto schema = default_active_schema();
+    SynthesisProfile pred = make_predicate_profile(schema);
+
+    // UnknownOp with JSON Pointer path "/roots/0" -> normalized to "$.roots[0]"
+    {
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::UnknownOp, "Unknown op 'core.cmp.equals'",
+                       kInvalidNode, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::WireDecodeError, "Unknown op 'lite3.lens.set'",
+                       kInvalidNode, SourceSpan{0, 0, "roots[0]"}},
+            Diagnostic{Severity::Error, ErrorCode::UnknownOp, "Unknown op 'core.cmp.equals'",
+                       kInvalidNode, SourceSpan{0, 0, ""}},
+            Diagnostic{Severity::Error, ErrorCode::UnknownOp, "Unknown op 'core.cmp.equals'",
+                       kInvalidNode, SourceSpan{0, 0, "$.roots[0]"}},
+            Diagnostic{Severity::Error, ErrorCode::UnknownOp, "Unknown op 'core.cmp.equals'",
+                       kInvalidNode, SourceSpan{0, 0, "[0].op"}},
+        };
+
+        const auto repaired = enrich_diagnostics(SynthStage::Decode, diags, pred);
+        ASSERT_EQ(repaired.size(), 5u);
+
+        // First diagnostic: UnknownOp
+        ASSERT_EQ(repaired[0].stage, SynthStage::Decode);
+        ASSERT_EQ(repaired[0].error_code, ErrorCode::UnknownOp);
+        ASSERT_EQ(repaired[0].code, "UnknownOp");
+        ASSERT_EQ(repaired[0].json_path, "$.roots[0]");
+        ASSERT_EQ(repaired[0].actual, "core.cmp.equals");
+        ASSERT_FALSE(repaired[0].candidates.empty());
+        ASSERT_TRUE(repaired[0].candidates.size() <= 5u);
+        ASSERT_EQ(repaired[0].candidates[0], "core.cmp.eq");
+        ASSERT_FALSE(contains_str(repaired[0].candidates, "lite3.lens.set"));
+        ASSERT_FALSE(contains_str(repaired[0].candidates, "core.control.for_each"));
+
+        // Second diagnostic: WireDecodeError with "Unknown op 'lite3.lens.set'" (a DENIED op!)
+        // Must NEVER suggest denied ops even when exact match is denied.
+        ASSERT_EQ(repaired[1].error_code, ErrorCode::WireDecodeError);
+        ASSERT_EQ(repaired[1].code, "WireDecodeError");
+        ASSERT_EQ(repaired[1].json_path, "$.roots[0]");
+        ASSERT_EQ(repaired[1].actual, "lite3.lens.set");
+        ASSERT_FALSE(repaired[1].candidates.empty());
+        ASSERT_FALSE(contains_str(repaired[1].candidates, "lite3.lens.set"));
+        ASSERT_FALSE(contains_str(repaired[1].candidates, "core.control.for_each"));
+        ASSERT_FALSE(contains_str(repaired[1].candidates, "lite3.active.prop"));
+        ASSERT_EQ(repaired[1].candidates[0], "lite3.lens.get");
+
+        // Path normalization edge cases
+        ASSERT_EQ(repaired[2].json_path, "$");
+        ASSERT_EQ(repaired[3].json_path, "$.roots[0]");
+        ASSERT_EQ(repaired[4].json_path, "$[0].op");
+    }
+}
+
+TEST(repair_enrich_diagnostics_attrs_enums_slots_types_and_domain) {
+    // Build a custom schema with an op that has multiple attrs and allowed_values
+    SchemaRegistry sreg;
+    register_all_core_dialects(sreg);
+    register_lite3_lens_dialect(sreg);
+    register_lite3_active_dialect(sreg);
+    {
+        auto d = sreg.dialect("demo", 1);
+        d.op("demo.choose", NodeCategory::Expr)
+            .attr("mode", kTypeString, true, std::nullopt,
+                  {Value::from_string("fast"), Value::from_string("safe"), Value::from_string("strict")})
+            .attr("level", kTypeInt64, false, std::nullopt,
+                  {Value::from_i64(1), Value::from_i64(2), Value::from_i64(3)})
+            .returns(kTypeBool);
+    }
+    auto sres = sreg.freeze();
+    ASSERT_TRUE(sres.ok());
+    const auto schema = sres.value();
+
+    SynthesisProfile pred = make_predicate_profile(schema);
+    pred.allowed_ops.push_back("demo.choose");
+
+    // 1. UnknownAttr & MissingRequiredAttr & AttrTypeMismatch
+    {
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::UnknownAttr,
+                       "Unknown attribute 'mod' on op 'demo.choose'",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::MissingRequiredAttr,
+                       "Missing required attribute 'mode' on op 'demo.choose'",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::AttrTypeMismatch,
+                       "Attribute 'level' on op 'demo.choose' has incompatible type",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+        };
+        const auto repaired = enrich_diagnostics(SynthStage::Validate, diags, pred);
+        ASSERT_EQ(repaired.size(), 3u);
+
+        // UnknownAttr
+        ASSERT_EQ(repaired[0].code, "UnknownAttr");
+        ASSERT_EQ(repaired[0].actual, "mod");
+        ASSERT_EQ(repaired[0].candidates.size(), 2u);
+        ASSERT_EQ(repaired[0].candidates[0], "mode");
+        ASSERT_EQ(repaired[0].candidates[1], "level");
+
+        // MissingRequiredAttr
+        ASSERT_EQ(repaired[1].code, "MissingRequiredAttr");
+        ASSERT_EQ(repaired[1].expected, "mode");
+        ASSERT_EQ(repaired[1].candidates.size(), 2u);
+        ASSERT_TRUE(contains_str(repaired[1].candidates, "mode"));
+        ASSERT_TRUE(contains_str(repaired[1].candidates, "level"));
+
+        // AttrTypeMismatch
+        ASSERT_EQ(repaired[2].code, "AttrTypeMismatch");
+        ASSERT_EQ(repaired[2].expected, "int64");
+    }
+
+    // 2. EnumConstraintViolation -> populates allowed_values in candidates
+    {
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::EnumConstraintViolation,
+                       "Attribute 'mode' on op 'demo.choose' violates allowed enum values",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::EnumConstraintViolation,
+                       "Attribute 'level' on op 'demo.choose' violates allowed enum values",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+        };
+        const auto repaired = enrich_diagnostics(SynthStage::Validate, diags, pred);
+        ASSERT_EQ(repaired.size(), 2u);
+
+        ASSERT_EQ(repaired[0].code, "EnumConstraintViolation");
+        ASSERT_EQ(repaired[0].candidates.size(), 3u);
+        ASSERT_EQ(repaired[0].candidates[0], "fast");
+        ASSERT_EQ(repaired[0].candidates[1], "safe");
+        ASSERT_EQ(repaired[0].candidates[2], "strict");
+
+        ASSERT_EQ(repaired[1].candidates.size(), 3u);
+        ASSERT_EQ(repaired[1].candidates[0], "1");
+        ASSERT_EQ(repaired[1].candidates[1], "2");
+        ASSERT_EQ(repaired[1].candidates[2], "3");
+    }
+
+    // 3. WireDecodeError "Unknown child slot 'left' on op 'core.cmp.eq'" -> ["lhs", "rhs"]
+    {
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::WireDecodeError,
+                       "Unknown child slot 'left' on op 'core.cmp.eq'",
+                       kInvalidNode, SourceSpan{0, 0, "/roots/0/children/left"}},
+        };
+        const auto repaired = enrich_diagnostics(SynthStage::Decode, diags, pred);
+        ASSERT_EQ(repaired.size(), 1u);
+        ASSERT_EQ(repaired[0].code, "WireDecodeError");
+        ASSERT_EQ(repaired[0].json_path, "$.roots[0].children.left");
+        ASSERT_EQ(repaired[0].actual, "left");
+        ASSERT_EQ(repaired[0].candidates.size(), 2u);
+        ASSERT_EQ(repaired[0].candidates[0], "lhs");
+        ASSERT_EQ(repaired[0].candidates[1], "rhs");
+    }
+
+    // 4. TypeMismatch -> extracts expected/actual & suggests profile-allowed ops matching expected type (never denied!)
+    {
+        // Restrict allowed ops so we can also verify denied ops are never suggested
+        SynthesisProfile tight = pred;
+        tight.denied_ops.push_back("core.literal.bool");
+        tight.denied_ops.push_back("lite3.lens.set");
+
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::TypeMismatch,
+                       "Type mismatch for child 0 of op 'core.logic.not': expected bool, got int64",
+                       1, SourceSpan{0, 0, "/roots/0/children/operand"}},
+        };
+        const auto repaired = enrich_diagnostics(SynthStage::Validate, diags, tight);
+        ASSERT_EQ(repaired.size(), 1u);
+        ASSERT_EQ(repaired[0].code, "TypeMismatch");
+        ASSERT_EQ(repaired[0].json_path, "$.roots[0].children.operand");
+        ASSERT_EQ(repaired[0].expected, "bool");
+        ASSERT_EQ(repaired[0].actual, "int64");
+        ASSERT_FALSE(repaired[0].candidates.empty());
+        ASSERT_TRUE(repaired[0].candidates.size() <= 5u);
+        ASSERT_FALSE(contains_str(repaired[0].candidates, "core.literal.bool"));
+        ASSERT_FALSE(contains_str(repaired[0].candidates, "lite3.lens.set"));
+        for (const std::string& cand : repaired[0].candidates) {
+            const auto oid = schema->find_op(cand);
+            ASSERT_TRUE(oid.has_value());
+            const OpDef& odef = schema->op_def(*oid);
+            ASSERT_EQ(odef.category, NodeCategory::Expr);
+            ASSERT_TRUE(odef.return_type == kTypeBool || odef.return_type == kTypeAny);
+        }
+    }
+
+    // 5. CategoryMismatch -> extracts expected category from parent op slot & suggests matching allowed ops
+    {
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::CategoryMismatch,
+                       "Child 0 of op 'core.logic.not' has mismatched category",
+                       1, SourceSpan{0, 0, "/roots/0/children/operand"}},
+        };
+        const auto repaired = enrich_diagnostics(SynthStage::Validate, diags, pred);
+        ASSERT_EQ(repaired.size(), 1u);
+        ASSERT_EQ(repaired[0].code, "CategoryMismatch");
+        ASSERT_EQ(repaired[0].expected, "expr");
+        ASSERT_EQ(repaired[0].actual, "stmt");
+        ASSERT_FALSE(repaired[0].candidates.empty());
+        ASSERT_TRUE(repaired[0].candidates.size() <= 5u);
+        for (const std::string& cand : repaired[0].candidates) {
+            const auto oid = schema->find_op(cand);
+            ASSERT_TRUE(oid.has_value());
+            ASSERT_EQ(schema->op_def(*oid).category, NodeCategory::Expr);
+        }
+    }
+
+    // 6. DomainValidationFailed with target_active_type ranks properties and fields
+    {
+        auto active_schema = default_active_schema();
+        auto active_type = make_sample_active_type(active_schema, true);
+        SynthesisProfile at_pred = make_predicate_profile(active_schema);
+
+        std::vector<Diagnostic> diags = {
+            Diagnostic{Severity::Error, ErrorCode::DomainValidationFailed,
+                       "Unknown or empty active property 'is_hgh'",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+            Diagnostic{Severity::Error, ErrorCode::DomainValidationFailed,
+                       "Op 'lite3.lens.get' references unknown field 'amnt'",
+                       0, SourceSpan{0, 0, "/roots/0"}},
+        };
+        const auto repaired =
+            enrich_diagnostics(SynthStage::Validate, diags, at_pred, active_type.get());
+        ASSERT_EQ(repaired.size(), 2u);
+        ASSERT_EQ(repaired[0].code, "DomainValidationFailed");
+        ASSERT_EQ(repaired[0].actual, "is_hgh");
+        ASSERT_FALSE(repaired[0].candidates.empty());
+        ASSERT_EQ(repaired[0].candidates[0], "is_high");
+
+        ASSERT_EQ(repaired[1].actual, "amnt");
+        ASSERT_FALSE(repaired[1].candidates.empty());
+        ASSERT_EQ(repaired[1].candidates[0], "amount");
+    }
+}
+
+TEST(repair_diagnostics_to_json_escaping_and_roundtrip) {
+    // Empty vector produces valid empty JSON array
+    {
+        const std::string empty_json = repair_diagnostics_to_json({});
+        ASSERT_EQ(empty_json, "[]");
+        const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(empty_json);
+        ASSERT_EQ(parsed.view().arr_size(0), 0u);
+    }
+
+    // Special characters: quotes, backslashes, newlines, tabs, control chars
+    RepairDiagnostic d1;
+    d1.stage = SynthStage::Validate;
+    d1.error_code = ErrorCode::UnknownOp;
+    d1.code = "UnknownOp";
+    d1.json_path = "$.roots[0]";
+    d1.message = "Bad \"op\" \\ path\nline2\r\tctrl:\x01\x1f";
+    d1.expected = "allowed op";
+    d1.actual = "core.cmp.\"eq\"";
+    d1.candidates = {"core.cmp.eq", "core.cmp.neq"};
+    d1.witness_json = "";
+
+    RepairDiagnostic d2;
+    d2.stage = SynthStage::FormalProof;
+    d2.error_code = ErrorCode::DomainValidationFailed;
+    d2.code = "DomainValidationFailed";
+    d2.json_path = "$";
+    d2.message = "Counterexample found";
+    d2.witness_json = R"({"amount":-5,"status":"draft"})";
+
+    const std::string json = repair_diagnostics_to_json({d1, d2});
+    const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(json);
+    ASSERT_EQ(parsed.view().arr_size(0), 2u);
+
+    const auto obj0 = parsed.arr_try_get_obj(0, 0);
+    ASSERT_TRUE(obj0.has_value());
+    ASSERT_EQ(*parsed.try_get_str(*obj0, lite3cpp::HashedKey("stage")), "Validate");
+    ASSERT_EQ(*parsed.try_get_str(*obj0, lite3cpp::HashedKey("code")), "UnknownOp");
+    ASSERT_EQ(*parsed.try_get_str(*obj0, lite3cpp::HashedKey("json_path")), "$.roots[0]");
+    ASSERT_EQ(*parsed.try_get_str(*obj0, lite3cpp::HashedKey("message")), d1.message);
+    ASSERT_EQ(*parsed.try_get_str(*obj0, lite3cpp::HashedKey("expected")), "allowed op");
+    ASSERT_EQ(*parsed.try_get_str(*obj0, lite3cpp::HashedKey("actual")), d1.actual);
+    ASSERT_EQ(*parsed.try_get_str(*obj0, lite3cpp::HashedKey("witness_json")), "");
+
+    const auto cand_arr = parsed.try_get_arr(*obj0, lite3cpp::HashedKey("candidates"));
+    ASSERT_TRUE(cand_arr.has_value());
+    const auto cands = read_str_array(parsed, *cand_arr);
+    ASSERT_EQ(cands.size(), 2u);
+    ASSERT_EQ(cands[0], "core.cmp.eq");
+    ASSERT_EQ(cands[1], "core.cmp.neq");
+
+    const auto obj1 = parsed.arr_try_get_obj(0, 1);
+    ASSERT_TRUE(obj1.has_value());
+    ASSERT_EQ(*parsed.try_get_str(*obj1, lite3cpp::HashedKey("stage")), "FormalProof");
+    ASSERT_EQ(*parsed.try_get_str(*obj1, lite3cpp::HashedKey("code")), "DomainValidationFailed");
+    ASSERT_EQ(*parsed.try_get_str(*obj1, lite3cpp::HashedKey("witness_json")), d2.witness_json);
+}
+
+TEST(repair_end_to_end_codec_and_validator_diagnostics) {
+    auto schema = default_active_schema();
+    SynthesisProfile pred = make_predicate_profile(schema);
+    DecodeOptions dopts;
+    dopts.verify_fingerprint = false;
+    dopts.validate_on_decode = true;
+
+    // 1. Real decode_json UnknownOp
+    {
+        const std::string bad_op_json = R"({
+            "version": 1,
+            "roots": [{"op": "core.cmp.equals"}]
+        })";
+        auto r = decode_json(bad_op_json, *schema, dopts);
+        ASSERT_FALSE(r.ok());
+        const auto repaired = enrich_diagnostics(SynthStage::Decode, r.diagnostics(), pred);
+        ASSERT_EQ(repaired.size(), 1u);
+        ASSERT_EQ(repaired[0].code, "UnknownOp");
+        ASSERT_EQ(repaired[0].json_path, "$.roots[0]");
+        ASSERT_EQ(repaired[0].actual, "core.cmp.equals");
+        ASSERT_FALSE(repaired[0].candidates.empty());
+        ASSERT_EQ(repaired[0].candidates[0], "core.cmp.eq");
+        ASSERT_FALSE(contains_str(repaired[0].candidates, "lite3.lens.set"));
+    }
+
+    // 2. Real decode_json unknown child slot on core.cmp.eq
+    {
+        const std::string bad_slot_json = R"({
+            "version": 1,
+            "roots": [{
+                "op": "core.cmp.eq",
+                "children": {
+                    "left": {"op": "core.literal.i64", "attrs": {"value": 1}},
+                    "rhs": {"op": "core.literal.i64", "attrs": {"value": 2}}
+                }
+            }]
+        })";
+        auto r = decode_json(bad_slot_json, *schema, dopts);
+        ASSERT_FALSE(r.ok());
+        const auto repaired = enrich_diagnostics(SynthStage::Decode, r.diagnostics(), pred);
+        ASSERT_FALSE(repaired.empty());
+        ASSERT_EQ(repaired[0].code, "WireDecodeError");
+        ASSERT_EQ(repaired[0].json_path, "$.roots[0].children.left");
+        ASSERT_EQ(repaired[0].actual, "left");
+        ASSERT_EQ(repaired[0].candidates.size(), 2u);
+        ASSERT_EQ(repaired[0].candidates[0], "lhs");
+        ASSERT_EQ(repaired[0].candidates[1], "rhs");
+    }
+
+    // 3. Real Validator TypeMismatch (core.logic.not given core.literal.i64)
+    {
+        const std::string bad_type_json = R"({
+            "version": 1,
+            "roots": [{
+                "op": "core.logic.not",
+                "children": {
+                    "operand": {"op": "core.literal.i64", "attrs": {"value": 42}}
+                }
+            }]
+        })";
+        auto r = decode_json(bad_type_json, *schema, dopts);
+        ASSERT_FALSE(r.ok());
+        const auto repaired = enrich_diagnostics(SynthStage::Validate, r.diagnostics(), pred);
+        ASSERT_EQ(repaired.size(), 1u);
+        ASSERT_EQ(repaired[0].code, "TypeMismatch");
+        ASSERT_EQ(repaired[0].json_path, "$.roots[0].children.operand");
+        ASSERT_EQ(repaired[0].expected, "bool");
+        ASSERT_EQ(repaired[0].actual, "int64");
+        ASSERT_FALSE(repaired[0].candidates.empty());
+        ASSERT_FALSE(contains_str(repaired[0].candidates, "lite3.lens.set"));
+
+        // Verify repair_diagnostics_to_json serializes cleanly
+        const std::string json = repair_diagnostics_to_json(repaired);
+        const lite3cpp::Buffer parsed = lite3cpp::lite3_json::from_json_string(json);
+        ASSERT_EQ(parsed.view().arr_size(0), 1u);
     }
 }
