@@ -2374,8 +2374,57 @@ TEST(bundle_tamper_and_replay_resistance) {
     ASSERT_TRUE(base_res.ok());
     const lite3cpp::Buffer& base_buf = base_res.value();
 
-    // Baseline unpack succeeds
-    ASSERT_TRUE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, sealer).ok());
+    // Baseline unpack succeeds + exact Spec §5.1 bundle_id formula match
+    auto base_unpacked = unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, sealer);
+    ASSERT_TRUE(base_unpacked.ok());
+    {
+        const std::string fp_hex = format_fp_hex(schema->fingerprint());
+        const std::string pay_sha = sha256_hex(spec.payload_lite3);
+        std::string id_preimage("dendron.synth.id.v1", 19);
+        id_preimage.push_back('\0');
+        id_preimage.append("dendron.predicate.v1");
+        id_preimage.push_back('\0');
+        id_preimage.append(fp_hex);
+        id_preimage.push_back('\0');
+        id_preimage.append(pay_sha);
+        ASSERT_EQ(base_unpacked.value().bundle_id, sha256_hex(std::string_view(id_preimage)));
+    }
+
+    // 0. PROPOSED bundle rejected by both unpack_verified_bundle (even with allow_verified_only) and dry_run_bundle
+    {
+        SynthesisRegistry tmp_reg;
+        register_builtin_profiles(tmp_reg);
+        SynthesisPipeline tmp_pipe(tmp_reg);
+
+        ExecutableBundleBuildSpec prop_spec = spec;
+        prop_spec.lifecycle.status = BundleStatus::Proposed;
+        prop_spec.lifecycle.approver_id.clear();
+        auto prop_buf = encode_executable_bundle(prop_spec, sealer);
+        ASSERT_TRUE(prop_buf.ok());
+
+        ASSERT_FALSE(
+            unpack_verified_bundle(prop_buf.value().view(), "dendron.predicate.v1", *schema, sealer).ok());
+        UnpackOptions allow_ver;
+        allow_ver.allow_verified_only = true;
+        ASSERT_FALSE(unpack_verified_bundle(
+                         prop_buf.value().view(), "dendron.predicate.v1", *schema, sealer, allow_ver)
+                         .ok());
+        const TestVector tv{"prop_run", "{}", "", "", "", "", std::nullopt, std::nullopt};
+        ASSERT_FALSE(tmp_pipe.dry_run_bundle(prop_buf.value().view(), tv, sealer).ok());
+
+        // Tampered bundle also rejected by dry_run_bundle
+        lite3cpp::Buffer tampered = base_buf;
+        const size_t lim_ofs = *tampered.try_get_obj(0, lite3cpp::HashedKey("exec_limits"));
+        tampered.set_i64(lim_ofs, lite3cpp::HashedKey("max_steps"), 999999);
+        ASSERT_FALSE(tmp_pipe.dry_run_bundle(tampered.view(), tv, sealer).ok());
+
+        // ArtifactKind mismatch rejected fail-closed by dry_run_bundle
+        ExecutableBundleBuildSpec wrong_kind_spec = spec;
+        wrong_kind_spec.artifact_kind = ArtifactKind::ActiveTypeSpec;
+        auto wrong_kind_buf = encode_executable_bundle(wrong_kind_spec, sealer);
+        ASSERT_TRUE(wrong_kind_buf.ok());
+        ASSERT_FALSE(tmp_pipe.dry_run_bundle(wrong_kind_buf.value().view(), tv, sealer).ok());
+    }
 
     // 1. Tampering lifecycle.status breaks seal
     {
@@ -2721,5 +2770,146 @@ TEST(pipeline_custom_envelope_and_formal_proof_gate) {
         ASSERT_TRUE(dr.ok());
         ASSERT_TRUE(dr.value().ok);
         ASSERT_EQ(dr.value().actual_json, R"("deny")");
+    }
+
+    // 5. Formal proof gate: Unknown SUCCEEDS when require_exact_proof == false
+    {
+        SynthesisProfile soft_prof = *reg.find("gov.ruleset.v1");
+        soft_prof.require_exact_proof = false;
+        soft_prof.formal_verifier = [](const SynthesisProfile&,
+                                       const CompiledArtifact&,
+                                       const std::vector<SafetyInvariantSpec>&,
+                                       uint32_t,
+                                       const ActiveTypeRegistry*,
+                                       const ActiveType*) {
+            return std::vector<ProofCheckResult>{
+                ProofCheckResult{"nonlinear_check", ProofCheckStatus::Unknown, 250, "solver unknown", ""},
+            };
+        };
+        ASSERT_TRUE(reg.replace_profile(soft_prof).ok());
+
+        SynthesisRequest req;
+        req.profile_name = "gov.ruleset.v1";
+        req.payload_json = R"({"rules":[{"id":"r1","action":"deny"}]})";
+        req.author_id = "policy-agent";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000011000LL);
+        ASSERT_TRUE(res.ok);
+        ASSERT_EQ(res.status, BundleStatus::Verified);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        ASSERT_EQ(res.certificate.checks.size(), 1u);
+        ASSERT_EQ(res.certificate.checks[0].status, ProofCheckStatus::Unknown);
+    }
+}
+
+TEST(pipeline_stage_limits_root_arity_and_dedup_diagnostics) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    SynthesisPipeline pipeline(reg);
+    HmacSha256Sealer sealer("key-lim-1", "limits-secret-key-material-12345");
+
+    // 1. Root count ArityMismatch produces exact expected range ("1") and actual ("2")
+    {
+        const std::string two_roots = R"({
+            "roots": [
+                {"op": "core.literal.bool", "attrs": {"value": true}},
+                {"op": "core.literal.bool", "attrs": {"value": false}}
+            ]
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.v1";
+        req.payload_json = two_roots;
+        req.author_id = "agent-1";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.diagnostics.size(), 1u);
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::ProfilePolicy);
+        ASSERT_EQ(res.diagnostics[0].code, "ArityMismatch");
+        ASSERT_EQ(res.diagnostics[0].expected, "1");
+        ASSERT_EQ(res.diagnostics[0].actual, "2");
+    }
+
+    // 2. Stage 3 max_bytecode_ops ceiling
+    {
+        SynthesisProfile tiny_bc = *reg.find("dendron.predicate.v1");
+        tiny_bc.name = "dendron.predicate.tiny_bc.v1";
+        tiny_bc.exec_limits.max_bytecode_ops = 1;
+        ASSERT_TRUE(reg.register_profile(tiny_bc).ok());
+
+        const std::string pred_json = R"({
+            "roots": [{
+                "op": "core.cmp.eq",
+                "children": {
+                    "lhs": {"op": "lite3.lens.get", "attrs": {"path": "x"}},
+                    "rhs": {"op": "core.literal.i64", "attrs": {"value": 10}}
+                }
+            }]
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.tiny_bc.v1";
+        req.payload_json = pred_json;
+        req.author_id = "agent-1";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::Compile);
+        ASSERT_EQ(res.diagnostics[0].error_code, ErrorCode::NodeLimitExceeded);
+    }
+
+    // 3. Stage 4 require_dry_run_vectors -> MissingTestVectors
+    {
+        SynthesisProfile req_vecs = *reg.find("dendron.predicate.v1");
+        req_vecs.name = "dendron.predicate.req_vecs.v1";
+        req_vecs.require_dry_run_vectors = true;
+        ASSERT_TRUE(reg.register_profile(req_vecs).ok());
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.req_vecs.v1";
+        req.payload_json = R"({"roots":[{"op":"core.literal.bool","attrs":{"value":true}}]})";
+        req.author_id = "agent-1";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.diagnostics.size(), 1u);
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::DryRun);
+        ASSERT_EQ(res.diagnostics[0].code, "MissingTestVectors");
+    }
+
+    // 4. ActiveTypeSpec embedded ASTs are deduplicated across def() and flattened_def()
+    {
+        SynthesisProfile strict_at = *reg.find("dendron.active_type.v1");
+        strict_at.name = "dendron.active_type.no_gt.v1";
+        strict_at.denied_ops.push_back("core.cmp.gt");
+        ASSERT_TRUE(reg.register_profile(strict_at).ok());
+
+        const std::string at_json = R"({
+            "name": "test.Dedup",
+            "version": "1",
+            "fields": [{"name": "x", "type": "i64", "required": true}],
+            "invariants": {
+                "pos": {
+                    "version": 1,
+                    "roots": [{
+                        "op": "core.cmp.gt",
+                        "children": {
+                            "lhs": {"op": "lite3.lens.get", "attrs": {"path": "x"}},
+                            "rhs": {"op": "core.literal.i64", "attrs": {"value": 0}}
+                        }
+                    }]
+                }
+            }
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.active_type.no_gt.v1";
+        req.payload_json = at_json;
+        req.author_id = "agent-1";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.diagnostics.size(), 1u);  // Deduplicated: exactly 1 diagnostic, not 2
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::ProfilePolicy);
+        ASSERT_EQ(res.diagnostics[0].actual, "core.cmp.gt");
     }
 }

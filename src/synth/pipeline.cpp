@@ -487,26 +487,32 @@ Result<std::shared_ptr<const BytecodeProgram>> compile_ast_to_owned_program(
 }
 
 void collect_active_type_asts(const ActiveTypeDef& def,
+                              std::unordered_set<const AstModule*>& seen,
                               std::vector<const AstModule*>& out) {
+    auto add = [&](const std::shared_ptr<const AstModule>& mod) {
+        if (mod && seen.insert(mod.get()).second) {
+            out.push_back(mod.get());
+        }
+    };
     for (const auto& [_, mod] : def.invariants) {
-        if (mod) out.push_back(mod.get());
+        add(mod);
     }
     for (const auto& [_, mod] : def.properties) {
-        if (mod) out.push_back(mod.get());
+        add(mod);
     }
     for (const auto& [_, mod] : def.transition_guards) {
-        if (mod) out.push_back(mod.get());
+        add(mod);
     }
     if (def.constructor.has_value()) {
-        if (def.constructor->precondition) out.push_back(def.constructor->precondition.get());
-        if (def.constructor->body) out.push_back(def.constructor->body.get());
+        add(def.constructor->precondition);
+        add(def.constructor->body);
     }
     for (const ActiveMethodDef& m : def.methods) {
-        if (m.precondition) out.push_back(m.precondition.get());
-        if (m.body) out.push_back(m.body.get());
+        add(m.precondition);
+        add(m.body);
     }
     for (const auto& [_, mod] : def.migrations) {
-        if (mod) out.push_back(mod.get());
+        add(mod);
     }
 }
 
@@ -668,7 +674,7 @@ SynthesisResult SynthesisPipeline::verify_and_package(const SynthesisRequest& re
         if (mod.roots.size() < profile->min_roots || mod.roots.size() > profile->max_roots) {
             policy_diags.push_back(make_error(
                 ErrorCode::ArityMismatch,
-                "Module roots count violates profile bounds: expected between " +
+                "Module roots count violates profile bounds: expects between " +
                     std::to_string(profile->min_roots) + " and " +
                     std::to_string(profile->max_roots) + " children, got " +
                     std::to_string(mod.roots.size()),
@@ -785,9 +791,10 @@ SynthesisResult SynthesisPipeline::verify_and_package(const SynthesisRequest& re
         std::shared_ptr<const ActiveType> at = std::move(at_res.value());
 
         // Enforce profile policy & validation_limits across every embedded AST (original + flattened)
+        std::unordered_set<const AstModule*> seen_asts;
         std::vector<const AstModule*> embedded_asts;
-        collect_active_type_asts(at->def(), embedded_asts);
-        collect_active_type_asts(at->flattened_def(), embedded_asts);
+        collect_active_type_asts(at->def(), seen_asts, embedded_asts);
+        collect_active_type_asts(at->flattened_def(), seen_asts, embedded_asts);
 
         std::vector<Diagnostic> policy_diags;
         std::vector<Diagnostic> val_diags;
@@ -1106,6 +1113,14 @@ Result<DryRunResult> SynthesisPipeline::dry_run_bundle(
         return Result<DryRunResult>::failure(unpacked.diagnostics());
     }
     const VerifiedBundleView& view = unpacked.value();
+
+    if (view.artifact_kind != profile->artifact_kind) {
+        return Result<DryRunResult>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "Bundle artifact_kind mismatch (bundle='" +
+                std::string(artifact_kind_name(view.artifact_kind)) + "', profile='" +
+                std::string(artifact_kind_name(profile->artifact_kind)) + "')"));
+    }
 
     if (!profile->dry_run_evaluator) {
         return Result<DryRunResult>::failure(make_error(

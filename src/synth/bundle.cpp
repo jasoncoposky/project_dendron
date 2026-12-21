@@ -202,13 +202,16 @@ void append_len_str(std::vector<uint8_t>& out, std::string_view sv) {
 std::string compute_bundle_id(std::string_view profile,
                               std::string_view schema_fp_hex,
                               std::string_view payload_sha256) {
+    // Spec §5.1: SHA-256("dendron.synth.id.v1\0" || profile || "\0" || schema_fp || "\0" || payload_sha256)
     std::vector<uint8_t> buf;
-    buf.reserve(sizeof(kBundleIdDomain) + 12 + profile.size() + schema_fp_hex.size() +
+    buf.reserve(sizeof(kBundleIdDomain) + profile.size() + 1 + schema_fp_hex.size() + 1 +
                 payload_sha256.size());
     append_raw(buf, kBundleIdDomain, sizeof(kBundleIdDomain));  // includes '\0'
-    append_len_str(buf, profile);
-    append_len_str(buf, schema_fp_hex);
-    append_len_str(buf, payload_sha256);
+    append_raw(buf, profile.data(), profile.size());
+    buf.push_back(uint8_t{0});
+    append_raw(buf, schema_fp_hex.data(), schema_fp_hex.size());
+    buf.push_back(uint8_t{0});
+    append_raw(buf, payload_sha256.data(), payload_sha256.size());
     return sha256_hex(std::span<const uint8_t>(buf));
 }
 
