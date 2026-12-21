@@ -156,6 +156,21 @@ if(TARGET dendron_smt_z3)
     )
 endif()
 
+if(TARGET dendron_active_z3)
+    add_library(dendron_synth_z3 STATIC
+        src/synth/synth_z3.cpp
+    )
+    target_link_libraries(dendron_synth_z3 PUBLIC
+        dendron_synth
+        dendron_active_z3
+    )
+    target_compile_options(dendron_synth_z3 PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+endif()
+
 set(_dendron_is_top_level OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_dendron_is_top_level ON)
@@ -260,6 +275,18 @@ if(DENDRON_BUILD_TESTS)
             -Wextra
         )
         add_test(NAME test_active_z3 COMMAND test_active_z3)
+    endif()
+
+    if(TARGET dendron_synth_z3)
+        add_executable(test_synth_z3 tests/test_synth_z3.cpp)
+        target_link_libraries(test_synth_z3 PRIVATE dendron_synth_z3)
+        target_include_directories(test_synth_z3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test_synth_z3 PRIVATE
+            -fno-rtti
+            -Wall
+            -Wextra
+        )
+        add_test(NAME test_synth_z3 COMMAND test_synth_z3)
     endif()
 
     add_executable(pep_policy_demo examples/pep_policy_demo.cpp)
