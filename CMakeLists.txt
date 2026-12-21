@@ -105,6 +105,9 @@ add_library(dendron_synth STATIC
     src/synth/registry.cpp
     src/synth/json_schema.cpp
     src/synth/repair.cpp
+    src/synth/bundle.cpp
+    src/synth/pipeline.cpp
+    src/synth/builtin_profiles.cpp
 )
 
 target_link_libraries(dendron_synth PUBLIC dendron_active_lite3)

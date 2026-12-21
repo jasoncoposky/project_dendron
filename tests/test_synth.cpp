@@ -1768,3 +1768,958 @@ TEST(repair_end_to_end_codec_and_validator_diagnostics) {
         ASSERT_EQ(parsed.view().arr_size(0), 1u);
     }
 }
+
+// ============================================================================
+// Task 4 Tests: ExecutableBundle v1, Trust Lifecycle, Pipeline & Built-In Profiles
+// ============================================================================
+
+TEST(pipeline_builtin_predicate_end_to_end) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    ASSERT_TRUE(reg.find("dendron.predicate.v1") != nullptr);
+    ASSERT_TRUE(reg.find("dendron.lens.v1") != nullptr);
+    ASSERT_TRUE(reg.find("dendron.active_type.v1") != nullptr);
+
+    // Idempotent second call
+    register_builtin_profiles(reg);
+    ASSERT_EQ(reg.size(), 3u);
+
+    SynthesisPipeline pipeline(reg);
+    HmacSha256Sealer sealer("key-pred-1", "predicate-secret-key-0123456789");
+    auto schema = default_active_schema();
+    auto invoice_type = make_sample_active_type(schema, true);
+
+    // 1. Omitting version/schema_fingerprint/dialects + ctx_get + lite3.active.prop
+    {
+        const std::string pred_json = R"({
+            "roots": [{
+                "op": "core.logic.all_of",
+                "children": [
+                    {"op": "lite3.active.prop", "attrs": {"name": "is_high"}},
+                    {
+                        "op": "core.cmp.eq",
+                        "children": {
+                            "lhs": {"op": "lite3.lens.get", "attrs": {"path": "status"}},
+                            "rhs": {"op": "lite3.lens.ctx_get", "attrs": {"path": "want_status"}}
+                        }
+                    }
+                ]
+            }]
+        })";
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.v1";
+        req.payload_json = pred_json;
+        req.author_id = "llm-agent-1";
+        req.target_active_type = invoice_type.get();
+        req.test_vectors = {
+            TestVector{"high_paid", R"({"amount":250,"status":"paid"})", "",
+                       R"({"want_status":"paid"})", "", "", "true", true},
+            TestVector{"low_paid", R"({"amount":50,"status":"paid"})", "",
+                       R"({"want_status":"paid"})", "", "", "false", true},
+            TestVector{"high_draft", R"({"amount":250,"status":"draft"})", "",
+                       R"({"want_status":"paid"})", "", "", "false", true},
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000001000LL);
+        ASSERT_TRUE(res.ok);
+        ASSERT_EQ(res.status, BundleStatus::Approved);
+        ASSERT_TRUE(res.keyed_seal);
+        ASSERT_EQ(res.candidate_sha256, sha256_hex(std::string_view(pred_json)));
+        ASSERT_EQ(res.bundle_id.size(), 64u);
+        ASSERT_TRUE(res.certificate.validated);
+        ASSERT_TRUE(res.certificate.dry_run_passed);
+        ASSERT_EQ(res.certificate.dry_run_count, 3u);
+        ASSERT_EQ(res.dry_run_results.size(), 3u);
+        ASSERT_TRUE(res.diagnostics.empty());
+
+        // Unpack verified bundle & verify zero-copy payload_bytes pointer inside bundle_lite3
+        const lite3cpp::BufferView bview(res.bundle_lite3.data(), res.bundle_lite3.size());
+        auto unpacked = unpack_verified_bundle(bview, "dendron.predicate.v1", *schema, sealer);
+        ASSERT_TRUE(unpacked.ok());
+        const VerifiedBundleView& view = unpacked.value();
+        ASSERT_EQ(view.version, 1);
+        ASSERT_EQ(view.bundle_id, res.bundle_id);
+        ASSERT_EQ(view.profile, "dendron.predicate.v1");
+        ASSERT_EQ(view.artifact_kind, ArtifactKind::AstModule);
+        ASSERT_EQ(view.schema_fingerprint, schema->fingerprint());
+        ASSERT_EQ(view.provenance.author_id, "llm-agent-1");
+        ASSERT_EQ(view.provenance.created_at_ms, 1700000001000LL);
+        ASSERT_EQ(view.provenance.trust_tier, TrustTier::PureReadOnly);
+        ASSERT_EQ(view.lifecycle.status, BundleStatus::Approved);
+        ASSERT_EQ(view.lifecycle.approver_id, "auto:verified");
+        ASSERT_EQ(view.seal.algorithm, "hmac-sha256");
+        ASSERT_EQ(view.seal.key_id, "key-pred-1");
+
+        // Zero-copy check: payload_bytes points directly inside res.bundle_lite3
+        ASSERT_FALSE(view.payload_bytes.empty());
+        const auto buf_lo = reinterpret_cast<std::uintptr_t>(res.bundle_lite3.data());
+        const auto buf_hi = buf_lo + res.bundle_lite3.size();
+        const auto pay_lo = reinterpret_cast<std::uintptr_t>(view.payload_bytes.data());
+        const auto pay_hi = pay_lo + view.payload_bytes.size();
+        ASSERT_TRUE(pay_lo >= buf_lo && pay_hi <= buf_hi);
+
+        // Verify canonical payload_lite3 preserves lite3.active.prop for downstream consumers
+        const lite3cpp::Buffer payload_buf =
+            lite3cpp::Buffer::from_view(view.payload_bytes.data(), view.payload_bytes.size());
+        auto dec = decode_lite3(payload_buf, *schema, DecodeOptions{.verify_fingerprint = true});
+        ASSERT_TRUE(dec.ok());
+        const OpId prop_op = *schema->find_op("lite3.active.prop");
+        bool has_prop_node = false;
+        for (const Node& n : dec.value().nodes) {
+            if (n.op == prop_op) {
+                has_prop_node = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(has_prop_node);
+
+        // dry_run_bundle executes cleanly with target_active_type
+        const TestVector tv{"bundle_run", R"({"amount":500,"status":"paid"})", "",
+                            R"({"want_status":"paid"})", "", "", std::nullopt, std::nullopt};
+        auto dr = pipeline.dry_run_bundle(bview, tv, sealer, true, nullptr, invoice_type.get());
+        ASSERT_TRUE(dr.ok());
+        ASSERT_TRUE(dr.value().ok);
+        ASSERT_EQ(dr.value().actual_json, "true");
+        ASSERT_GT(dr.value().steps_used, 0u);
+    }
+
+    // 2. Typo in lite3.active.prop name -> ProfilePolicy diagnostic with ranked candidate hint
+    {
+        const std::string bad_prop_json = R"({
+            "roots": [{"op": "lite3.active.prop", "attrs": {"name": "is_hgh"}}]
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.v1";
+        req.payload_json = bad_prop_json;
+        req.author_id = "llm-agent-1";
+        req.target_active_type = invoice_type.get();
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.candidate_sha256, sha256_hex(std::string_view(bad_prop_json)));
+        ASSERT_TRUE(res.keyed_seal);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::ProfilePolicy);
+        ASSERT_EQ(res.diagnostics[0].actual, "is_hgh");
+        ASSERT_FALSE(res.diagnostics[0].candidates.empty());
+        ASSERT_EQ(res.diagnostics[0].candidates[0], "is_high");
+    }
+
+    // 3. Disallowed op (lite3.lens.set) -> ProfilePolicy rejection with allowed op suggestion
+    {
+        const std::string disallowed_json = R"({
+            "roots": [{
+                "op": "lite3.lens.set",
+                "attrs": {"key": "hacked"},
+                "children": {"value": {"op": "core.literal.bool", "attrs": {"value": true}}}
+            }]
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.v1";
+        req.payload_json = disallowed_json;
+        req.author_id = "llm-agent-1";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.candidate_sha256, sha256_hex(std::string_view(disallowed_json)));
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::ProfilePolicy);
+        ASSERT_EQ(res.diagnostics[0].actual, "lite3.lens.set");
+        ASSERT_FALSE(res.diagnostics[0].candidates.empty());
+        ASSERT_EQ(res.diagnostics[0].candidates[0], "lite3.lens.get");
+        ASSERT_FALSE(contains_str(res.diagnostics[0].candidates, "lite3.lens.set"));
+    }
+
+    // 4. Wrong schema_fingerprint explicitly provided -> Decode SchemaFingerprintMismatch
+    {
+        const std::string wrong_fp_json = R"({
+            "version": 1,
+            "schema_fingerprint": "0xdeadbeefcafebabe",
+            "roots": [{"op": "core.literal.bool", "attrs": {"value": true}}]
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.v1";
+        req.payload_json = wrong_fp_json;
+        req.author_id = "llm-agent-1";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::Decode);
+        ASSERT_EQ(res.diagnostics[0].error_code, ErrorCode::SchemaFingerprintMismatch);
+    }
+
+    // 5. Non-bool root return type -> Validate TypeMismatch
+    {
+        const std::string int_root_json = R"({
+            "roots": [{"op": "core.literal.i64", "attrs": {"value": 42}}]
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.v1";
+        req.payload_json = int_root_json;
+        req.author_id = "llm-agent-1";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::Validate);
+        ASSERT_EQ(res.diagnostics[0].error_code, ErrorCode::TypeMismatch);
+    }
+
+    // 6. StepLimitExceeded dry-run trap + deterministic candidate_sha256 on failure
+    {
+        SynthesisProfile tight = *reg.find("dendron.predicate.v1");
+        tight.name = "dendron.predicate.tight.v1";
+        tight.exec_limits.vm_limits.max_steps = 2;
+        ASSERT_TRUE(reg.register_profile(tight).ok());
+
+        const std::string multi_step_json = R"({
+            "roots": [{
+                "op": "core.logic.all_of",
+                "children": [
+                    {
+                        "op": "core.cmp.gt",
+                        "children": {
+                            "lhs": {"op": "lite3.lens.get", "attrs": {"path": "a"}},
+                            "rhs": {"op": "core.literal.i64", "attrs": {"value": 1}}
+                        }
+                    },
+                    {
+                        "op": "core.cmp.gt",
+                        "children": {
+                            "lhs": {"op": "lite3.lens.get", "attrs": {"path": "b"}},
+                            "rhs": {"op": "core.literal.i64", "attrs": {"value": 2}}
+                        }
+                    }
+                ]
+            }]
+        })";
+        SynthesisRequest req;
+        req.profile_name = "dendron.predicate.tight.v1";
+        req.payload_json = multi_step_json;
+        req.author_id = "llm-agent-1";
+        req.test_vectors = {
+            TestVector{"trap_vec", R"({"a":10,"b":20})", "", "", "", "", "true", true},
+        };
+
+        const SynthesisResult res1 = pipeline.verify_and_package(req, sealer);
+        const SynthesisResult res2 = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res1.ok);
+        ASSERT_EQ(res1.candidate_sha256, sha256_hex(std::string_view(multi_step_json)));
+        ASSERT_EQ(res1.candidate_sha256, res2.candidate_sha256);
+        ASSERT_EQ(res1.dry_run_results.size(), 1u);
+        ASSERT_FALSE(res1.dry_run_results[0].ok);
+        ASSERT_TRUE(res1.dry_run_results[0].error.find("StepLimitExceeded") != std::string::npos);
+        ASSERT_FALSE(res1.diagnostics.empty());
+        ASSERT_EQ(res1.diagnostics[0].stage, SynthStage::DryRun);
+    }
+}
+
+TEST(pipeline_builtin_lens_redaction_and_output_ceiling) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    SynthesisPipeline pipeline(reg);
+    HmacSha256Sealer sealer("key-lens-1", "lens-secret-key-material-987654");
+    auto schema = default_lens_schema();
+
+    const std::string redact_lens_json = R"({
+        "roots": [{
+            "op": "core.control.seq",
+            "children": [
+                {"op": "lite3.lens.copy_all"},
+                {"op": "lite3.lens.drop", "attrs": {"key": "ssn"}}
+            ]
+        }]
+    })";
+
+    // 1. Passing redaction lens with key-order-insensitive canonical expected_json
+    {
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.v1";
+        req.payload_json = redact_lens_json;
+        req.author_id = "lens-agent";
+        req.test_vectors = {
+            TestVector{
+                "drop_ssn",
+                R"({"name":"Alice","ssn":"123-45-6789","age":34})",
+                "",
+                "",
+                "",
+                "",
+                R"({"age": 34, "name": "Alice"})",
+                true,
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000002000LL);
+        ASSERT_TRUE(res.ok);
+        ASSERT_EQ(res.status, BundleStatus::Approved);
+        ASSERT_EQ(res.dry_run_results.size(), 1u);
+        ASSERT_TRUE(res.dry_run_results[0].ok);
+
+        const lite3cpp::BufferView bview(res.bundle_lite3.data(), res.bundle_lite3.size());
+        auto unpacked = unpack_verified_bundle(bview, "dendron.lens.v1", *schema, sealer);
+        ASSERT_TRUE(unpacked.ok());
+        ASSERT_EQ(unpacked.value().lifecycle.approver_id, "auto:verified");
+
+        const TestVector tv{"dry_run_bundle_lens",
+                            R"({"name":"Bob","ssn":"999-99-9999","role":"admin"})",
+                            "", "", "", "", std::nullopt, std::nullopt};
+        auto dr = pipeline.dry_run_bundle(bview, tv, sealer);
+        ASSERT_TRUE(dr.ok());
+        ASSERT_TRUE(dr.value().ok);
+        const lite3cpp::Buffer out_parsed = lite3cpp::lite3_json::from_json_string(dr.value().actual_json);
+        ASSERT_EQ(*out_parsed.try_get_str(0, lite3cpp::HashedKey("name")), "Bob");
+        ASSERT_EQ(*out_parsed.try_get_str(0, lite3cpp::HashedKey("role")), "admin");
+        ASSERT_EQ(out_parsed.get_type_noexcept(0, lite3cpp::HashedKey("ssn")), lite3cpp::Type::Invalid);
+    }
+
+    // 2. Mismatching expected_json fails at DryRun with structured expected/actual/witness_json
+    {
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.v1";
+        req.payload_json = redact_lens_json;
+        req.author_id = "lens-agent";
+        req.test_vectors = {
+            TestVector{
+                "mismatch_vec",
+                R"({"name":"Alice","ssn":"123-45-6789"})",
+                "",
+                "",
+                "",
+                "",
+                R"({"name":"WrongName"})",
+                true,
+            },
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_FALSE(res.certificate.dry_run_passed);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::DryRun);
+        ASSERT_EQ(res.diagnostics[0].code, "DryRunOutputMismatch");
+        ASSERT_EQ(res.diagnostics[0].expected, R"({"name":"WrongName"})");
+        ASSERT_FALSE(res.diagnostics[0].actual.empty());
+        ASSERT_EQ(res.diagnostics[0].witness_json, R"({"name":"Alice","ssn":"123-45-6789"})");
+    }
+
+    // 3. max_output_bytes ceiling triggers OutputLimitExceeded
+    {
+        SynthesisProfile small_out = *reg.find("dendron.lens.v1");
+        small_out.name = "dendron.lens.small_out.v1";
+        small_out.exec_limits.max_output_bytes = 64;  // Smaller than any populated Lite3 node (96+ bytes)
+        ASSERT_TRUE(reg.register_profile(small_out).ok());
+
+        SynthesisRequest req;
+        req.profile_name = "dendron.lens.small_out.v1";
+        req.payload_json = redact_lens_json;
+        req.author_id = "lens-agent";
+        req.test_vectors = {
+            TestVector{"oversized", R"({"name":"Alice","bio":"a very long biography string exceeding ceiling"})",
+                       "", "", "", "", std::nullopt, true},
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.dry_run_results.size(), 1u);
+        ASSERT_FALSE(res.dry_run_results[0].ok);
+        ASSERT_TRUE(res.dry_run_results[0].error.find("OutputLimitExceeded") != std::string::npos);
+    }
+}
+
+TEST(pipeline_builtin_active_type_lifecycle_and_governance) {
+    SynthesisRegistry reg;
+    register_builtin_profiles(reg);
+    SynthesisPipeline pipeline(reg);
+    HmacSha256Sealer sealer("key-at-1", "active-type-hmac-secret-abcdef");
+    auto schema = default_active_schema();
+
+    // Register base mixin type in ActiveTypeRegistry
+    ActiveTypeRegistry at_reg;
+    {
+        const std::string mixin_json = R"({
+            "name": "audit.Timestamped",
+            "version": "1",
+            "fields": [
+                {"name": "version_num", "type": "i64", "required": true, "min_i64": 1}
+            ]
+        })";
+        auto mres = ActiveType::compile_json(mixin_json, nullptr, schema);
+        ASSERT_TRUE(mres.ok());
+        ASSERT_TRUE(at_reg.register_type(mres.value()));
+    }
+
+    // Child ActiveType inheriting audit.Timestamped@1 with invariant, property, transition guard, and method
+    const std::string order_json = R"({
+        "name": "billing.Order",
+        "version": "1",
+        "mixins": ["audit.Timestamped@1"],
+        "fields": [
+            {"name": "total", "type": "i64", "required": true, "min_i64": 0},
+            {"name": "status", "type": "str", "required": true, "enum": ["open", "paid"]}
+        ],
+        "invariants": {
+            "non_negative_total": {
+                "version": 1,
+                "roots": [{
+                    "op": "core.cmp.gte",
+                    "children": {
+                        "lhs": {"op": "lite3.lens.get", "attrs": {"path": "total"}},
+                        "rhs": {"op": "core.literal.i64", "attrs": {"value": 0}}
+                    }
+                }]
+            }
+        },
+        "properties": {
+            "is_large": {
+                "version": 1,
+                "roots": [{
+                    "op": "core.cmp.gte",
+                    "children": {
+                        "lhs": {"op": "lite3.lens.get", "attrs": {"path": "total"}},
+                        "rhs": {"op": "core.literal.i64", "attrs": {"value": 1000}}
+                    }
+                }]
+            }
+        },
+        "transition_guards": {
+            "monotonic_version": {
+                "version": 1,
+                "roots": [{
+                    "op": "core.cmp.gte",
+                    "children": {
+                        "lhs": {"op": "lite3.active.new_get", "attrs": {"path": "version_num"}},
+                        "rhs": {"op": "lite3.active.old_get", "attrs": {"path": "version_num"}}
+                    }
+                }]
+            }
+        },
+        "methods": [{
+            "name": "mark_paid",
+            "precondition": {
+                "version": 1,
+                "roots": [{
+                    "op": "core.cmp.eq",
+                    "children": {
+                        "lhs": {"op": "lite3.lens.get", "attrs": {"path": "status"}},
+                        "rhs": {"op": "core.literal.str", "attrs": {"value": "open"}}
+                    }
+                }]
+            },
+            "body": {
+                "version": 1,
+                "roots": [{
+                    "op": "core.control.seq",
+                    "children": [
+                        {"op": "lite3.lens.copy_all"},
+                        {
+                            "op": "lite3.lens.set",
+                            "attrs": {"key": "status"},
+                            "children": {"value": {"op": "core.literal.str", "attrs": {"value": "paid"}}}
+                        },
+                        {
+                            "op": "lite3.lens.set",
+                            "attrs": {"key": "version_num"},
+                            "children": {
+                                "value": {
+                                    "op": "core.arith.add",
+                                    "children": {
+                                        "lhs": {"op": "lite3.lens.get", "attrs": {"path": "version_num"}},
+                                        "rhs": {"op": "core.literal.i64", "attrs": {"value": 1}}
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }
+        }]
+    })";
+
+    SynthesisRequest req;
+    req.profile_name = "dendron.active_type.v1";
+    req.payload_json = order_json;
+    req.author_id = "synth-author-1";
+    req.active_type_registry = &at_reg;
+    req.test_vectors = {
+        TestVector{"val_ok", R"({"version_num":1,"total":1200,"status":"open"})", "", "",
+                   "validate", "", "true", true},
+        TestVector{"val_missing_mixin_field", R"({"total":1200,"status":"open"})", "", "",
+                   "validate", "", std::nullopt, false},
+        TestVector{"prop_large", R"({"version_num":1,"total":1200,"status":"open"})", "", "",
+                   "property", "is_large", "true", true},
+        TestVector{"trans_ok", R"({"version_num":1,"total":1200,"status":"open"})",
+                   R"({"version_num":2,"total":1200,"status":"paid"})", "",
+                   "transition", "", "true", true},
+        TestVector{"trans_regress", R"({"version_num":2,"total":1200,"status":"open"})",
+                   R"({"version_num":1,"total":1200,"status":"paid"})", "",
+                   "transition", "", std::nullopt, false},
+        TestVector{"method_pay", R"({"version_num":1,"total":1200,"status":"open"})", "", "",
+                   "method", "mark_paid",
+                   R"({"status":"paid","total":1200,"version_num":2})", true},
+    };
+
+    const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000003000LL);
+    ASSERT_TRUE(res.ok);
+    // StateMutating profile MUST stop at VERIFIED (never auto-approved)
+    ASSERT_EQ(res.status, BundleStatus::Verified);
+    ASSERT_EQ(res.dry_run_results.size(), 6u);
+
+    const lite3cpp::BufferView verified_view(res.bundle_lite3.data(), res.bundle_lite3.size());
+
+    // unpack_verified_bundle rejects VERIFIED by default (allow_verified_only = false)
+    ASSERT_FALSE(unpack_verified_bundle(verified_view, "dendron.active_type.v1", *schema, sealer).ok());
+
+    // Pre-approval dry_run_bundle SUCCEEDS on VERIFIED bundle!
+    {
+        const TestVector pre_tv{"pre_approval_method",
+                                R"({"version_num":5,"total":50,"status":"open"})",
+                                "", "", "method", "mark_paid", std::nullopt, std::nullopt};
+        auto dr = pipeline.dry_run_bundle(verified_view, pre_tv, sealer, true, &at_reg, nullptr);
+        ASSERT_TRUE(dr.ok());
+        ASSERT_TRUE(dr.value().ok);
+        const lite3cpp::Buffer out = lite3cpp::lite3_json::from_json_string(dr.value().actual_json);
+        ASSERT_EQ(*out.try_get_str(0, lite3cpp::HashedKey("status")), "paid");
+        ASSERT_EQ(*out.try_get_i64(0, lite3cpp::HashedKey("version_num")), 6);
+    }
+
+    // Separation of duties: self-approval & empty approver_id MUST fail closed
+    ASSERT_FALSE(approve_bundle(verified_view, "synth-author-1", sealer, 1700000004000LL).ok());
+    ASSERT_FALSE(approve_bundle(verified_view, "", sealer, 1700000004000LL).ok());
+
+    // Independent approval succeeds
+    auto approved_res = approve_bundle(verified_view, "reviewer-alice", sealer, 1700000004000LL);
+    ASSERT_TRUE(approved_res.ok());
+    const lite3cpp::BufferView approved_view = approved_res.value().view();
+
+    // Re-approving an already-APPROVED bundle fails closed
+    ASSERT_FALSE(approve_bundle(approved_view, "reviewer-bob", sealer, 1700000005000LL).ok());
+
+    // unpack_verified_bundle accepts APPROVED bundle
+    auto unpacked = unpack_verified_bundle(approved_view, "dendron.active_type.v1", *schema, sealer);
+    ASSERT_TRUE(unpacked.ok());
+    ASSERT_EQ(unpacked.value().lifecycle.status, BundleStatus::Approved);
+    ASSERT_EQ(unpacked.value().lifecycle.approver_id, "reviewer-alice");
+    ASSERT_EQ(unpacked.value().lifecycle.approved_at_ms, 1700000004000LL);
+
+    // Revocation rejects empty revoker_id
+    ASSERT_FALSE(revoke_bundle(approved_view, "", "reason", sealer).ok());
+
+    // Valid revocation blocks BOTH unpack_verified_bundle AND dry_run_bundle
+    auto revoked_res = revoke_bundle(approved_view, "sec-ops", "critical CVE", sealer);
+    ASSERT_TRUE(revoked_res.ok());
+    const lite3cpp::BufferView revoked_view = revoked_res.value().view();
+
+    ASSERT_FALSE(unpack_verified_bundle(revoked_view, "dendron.active_type.v1", *schema, sealer).ok());
+    UnpackOptions allow_ver_opts;
+    allow_ver_opts.allow_verified_only = true;
+    ASSERT_FALSE(unpack_verified_bundle(
+                     revoked_view, "dendron.active_type.v1", *schema, sealer, allow_ver_opts)
+                     .ok());
+
+    const TestVector rev_tv{"revoked_run", R"({"version_num":1,"total":10,"status":"open"})",
+                            "", "", "validate", "", std::nullopt, std::nullopt};
+    ASSERT_FALSE(pipeline.dry_run_bundle(revoked_view, rev_tv, sealer, true, &at_reg, nullptr).ok());
+
+    // Double-revocation fails closed
+    ASSERT_FALSE(revoke_bundle(revoked_view, "sec-ops-2", "again", sealer).ok());
+
+    // inspect_bundle succeeds on REVOKED bundle so auditors can inspect revocation metadata
+    auto inspected = inspect_bundle(revoked_view, sealer, true);
+    ASSERT_TRUE(inspected.ok());
+    ASSERT_EQ(inspected.value().lifecycle.status, BundleStatus::Revoked);
+    ASSERT_EQ(inspected.value().lifecycle.revoked_by, "sec-ops");
+    ASSERT_EQ(inspected.value().lifecycle.revoke_reason, "critical CVE");
+    ASSERT_EQ(inspected.value().lifecycle.approver_id, "reviewer-alice");
+}
+
+TEST(bundle_tamper_and_replay_resistance) {
+    HmacSha256Sealer sealer("key-sec-1", "strong-hmac-secret-key-material");
+    HmacSha256Sealer wrong_secret("key-sec-1", "wrong-hmac-secret-key-material");
+    HmacSha256Sealer wrong_kid("key-sec-2", "strong-hmac-secret-key-material");
+    Sha256IntegritySealer unkeyed_sealer;
+
+    auto schema = default_active_schema();
+    lite3cpp::Buffer sample_payload;
+    sample_payload.init_object();
+    sample_payload.set_i64(0, lite3cpp::HashedKey("x"), 42);
+
+    ExecutableBundleBuildSpec spec;
+    spec.profile = "dendron.predicate.v1";
+    spec.artifact_kind = ArtifactKind::AstModule;
+    spec.schema_fingerprint = schema->fingerprint();
+    spec.payload_lite3 = std::span<const uint8_t>(sample_payload.data(), sample_payload.size());
+    spec.exec_limits.vm_limits.max_steps = 5000;
+    spec.exec_limits.vm_limits.max_depth = 32;
+    spec.exec_limits.vm_limits.max_loop_iterations = 500;
+    spec.exec_limits.max_output_bytes = 8192;
+    spec.exec_limits.max_bytecode_ops = 1024;
+    spec.provenance.author_id = "author-1";
+    spec.provenance.parent_bundle_id = "parent-0";
+    spec.provenance.created_at_ms = 123456;
+    spec.provenance.trust_tier = TrustTier::PureReadOnly;
+    spec.certificate.validated = true;
+    spec.certificate.dry_run_passed = true;
+    spec.certificate.dry_run_count = 1;
+    spec.certificate.z3_status = ProofCheckStatus::Proven;
+    spec.certificate.checks.push_back(
+        ProofCheckResult{"inv1", ProofCheckStatus::Proven, 7, "ok", ""});
+    spec.lifecycle.status = BundleStatus::Approved;
+    spec.lifecycle.approver_id = "reviewer-1";
+    spec.lifecycle.approved_at_ms = 123500;
+
+    auto base_res = encode_executable_bundle(spec, sealer);
+    ASSERT_TRUE(base_res.ok());
+    const lite3cpp::Buffer& base_buf = base_res.value();
+
+    // Baseline unpack succeeds
+    ASSERT_TRUE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, sealer).ok());
+
+    // 1. Tampering lifecycle.status breaks seal
+    {
+        ExecutableBundleBuildSpec ver_spec = spec;
+        ver_spec.lifecycle.status = BundleStatus::Verified;
+        ver_spec.lifecycle.approver_id.clear();
+        auto ver_buf = encode_executable_bundle(ver_spec, sealer);
+        ASSERT_TRUE(ver_buf.ok());
+
+        lite3cpp::Buffer tampered = ver_buf.value();
+        const size_t life_ofs = *tampered.try_get_obj(0, lite3cpp::HashedKey("lifecycle"));
+        tampered.set_str(life_ofs, lite3cpp::HashedKey("status"), "APPROVED");
+        ASSERT_FALSE(unpack_verified_bundle(tampered.view(), "dendron.predicate.v1", *schema, sealer).ok());
+        ASSERT_FALSE(inspect_bundle(tampered.view(), sealer, true).ok());
+    }
+
+    // 2. Raising exec_limits.max_steps breaks seal
+    {
+        lite3cpp::Buffer tampered = base_buf;
+        const size_t lim_ofs = *tampered.try_get_obj(0, lite3cpp::HashedKey("exec_limits"));
+        tampered.set_i64(lim_ofs, lite3cpp::HashedKey("max_steps"), 999999);
+        ASSERT_FALSE(unpack_verified_bundle(tampered.view(), "dendron.predicate.v1", *schema, sealer).ok());
+    }
+
+    // 3. Mutating a single byte of payload_lite3 breaks verification
+    {
+        lite3cpp::Buffer tampered = base_buf;
+        auto pay_mut = tampered.try_get_bytes_mut(0, lite3cpp::HashedKey("payload_lite3"));
+        ASSERT_FALSE(pay_mut.empty());
+        pay_mut[0] ^= std::byte{0x01};
+        ASSERT_FALSE(unpack_verified_bundle(tampered.view(), "dendron.predicate.v1", *schema, sealer).ok());
+    }
+
+    // 4. Mutating provenance, verification checks, bundle_id, profile, schema_fingerprint all break seal
+    {
+        lite3cpp::Buffer t_prov = base_buf;
+        const size_t p_ofs = *t_prov.try_get_obj(0, lite3cpp::HashedKey("provenance"));
+        t_prov.set_str(p_ofs, lite3cpp::HashedKey("author_id"), "evil-author");
+        ASSERT_FALSE(inspect_bundle(t_prov.view(), sealer, true).ok());
+
+        lite3cpp::Buffer t_chk = base_buf;
+        const size_t v_ofs = *t_chk.try_get_obj(0, lite3cpp::HashedKey("verification"));
+        const size_t c_arr = *t_chk.try_get_arr(v_ofs, lite3cpp::HashedKey("checks"));
+        const size_t c0 = *t_chk.arr_try_get_obj(c_arr, 0);
+        t_chk.set_str(c0, lite3cpp::HashedKey("detail"), "tampered");
+        ASSERT_FALSE(inspect_bundle(t_chk.view(), sealer, true).ok());
+
+        lite3cpp::Buffer t_bid = base_buf;
+        t_bid.set_str(0, lite3cpp::HashedKey("bundle_id"),
+                      "0000000000000000000000000000000000000000000000000000000000000000");
+        ASSERT_FALSE(inspect_bundle(t_bid.view(), sealer, true).ok());
+
+        lite3cpp::Buffer t_prof = base_buf;
+        t_prof.set_str(0, lite3cpp::HashedKey("profile"), "other.profile");
+        ASSERT_FALSE(inspect_bundle(t_prof.view(), sealer, true).ok());
+
+        lite3cpp::Buffer t_fp = base_buf;
+        t_fp.set_str(0, lite3cpp::HashedKey("schema_fingerprint"), "0x0000000000000001");
+        ASSERT_FALSE(inspect_bundle(t_fp.view(), sealer, true).ok());
+    }
+
+    // 5. Wrong HMAC secret or wrong key_id rejected
+    ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, wrong_secret).ok());
+    ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", *schema, wrong_kid).ok());
+
+    // 6. Unkeyed bundle rejected when require_keyed_seal = true (default), accepted when false
+    {
+        auto unkeyed_buf = encode_executable_bundle(spec, unkeyed_sealer);
+        ASSERT_TRUE(unkeyed_buf.ok());
+        ASSERT_FALSE(
+            unpack_verified_bundle(unkeyed_buf.value().view(), "dendron.predicate.v1", *schema, unkeyed_sealer)
+                .ok());
+        ASSERT_FALSE(
+            unpack_verified_bundle(unkeyed_buf.value().view(), "dendron.predicate.v1", *schema, sealer)
+                .ok());
+        UnpackOptions uopts;
+        uopts.require_keyed_seal = false;
+        ASSERT_TRUE(unpack_verified_bundle(
+                        unkeyed_buf.value().view(), "dendron.predicate.v1", *schema, unkeyed_sealer, uopts)
+                        .ok());
+    }
+
+    // 7. Wrong expected_profile, wrong expected_schema_fp, over-budget exec_limits all rejected
+    ASSERT_FALSE(unpack_verified_bundle(base_buf.view(), "wrong.profile.v1", *schema, sealer).ok());
+    ASSERT_FALSE(
+        unpack_verified_bundle(base_buf.view(), "dendron.predicate.v1", schema->fingerprint() ^ 1ULL, sealer)
+            .ok());
+    {
+        UnpackOptions tight_opts;
+        tight_opts.max_allowed_limits.vm_limits.max_steps = 1000;  // bundle requires 5000
+        ASSERT_FALSE(unpack_verified_bundle(
+                         base_buf.view(), "dendron.predicate.v1", *schema, sealer, tight_opts)
+                         .ok());
+    }
+
+    // 8. Invalid & moved-from HmacSha256Sealer rejected on encode_executable_bundle
+    {
+        HmacSha256Sealer invalid_sealer("k", "");
+        ASSERT_FALSE(invalid_sealer.valid());
+        ASSERT_FALSE(encode_executable_bundle(spec, invalid_sealer).ok());
+
+        HmacSha256Sealer transient("k-move", "secret-move");
+        HmacSha256Sealer moved_target(std::move(transient));
+        ASSERT_FALSE(transient.valid());
+        ASSERT_TRUE(moved_target.valid());
+        ASSERT_FALSE(encode_executable_bundle(spec, transient).ok());
+        ASSERT_TRUE(encode_executable_bundle(spec, moved_target).ok());
+    }
+}
+
+TEST(pipeline_custom_envelope_and_formal_proof_gate) {
+    struct CompiledRuleset {
+        std::vector<std::pair<std::string, std::string>> rules;  // (id, action)
+    };
+
+    SynthesisRegistry reg;
+    auto schema = default_lens_schema();
+
+    SynthesisProfile custom;
+    custom.name = "gov.ruleset.v1";
+    custom.description = "Custom multi-rule governance envelope";
+    custom.artifact_kind = ArtifactKind::CustomEnvelope;
+    custom.schema = schema;
+    custom.trust_tier = TrustTier::Governance;
+    custom.auto_approve_verified = false;
+    custom.custom_schema_builder = [](const SynthesisProfile&,
+                                      const JsonSchemaOptions&,
+                                      std::string_view defs_json) {
+        return Result<std::string>::success(
+            R"({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$defs":)" +
+            std::string(defs_json) + "}");
+    };
+    custom.custom_envelope_codec = [](const SynthesisProfile&,
+                                      std::string_view input_json,
+                                      std::span<const uint8_t> input_lite3,
+                                      const ActiveTypeRegistry*) -> CustomEnvelopeDecodeResult {
+        CustomEnvelopeDecodeResult out;
+        lite3cpp::Buffer buf;
+        try {
+            if (!input_json.empty()) {
+                lite3cpp::lite3_json::from_json_into(input_json, buf);
+            } else {
+                buf = lite3cpp::Buffer(input_lite3.data(), input_lite3.size());
+            }
+        } catch (const std::exception& e) {
+            RepairDiagnostic rd;
+            rd.stage = SynthStage::Decode;
+            rd.error_code = ErrorCode::WireDecodeError;
+            rd.code = "RulesetParseError";
+            rd.json_path = "$";
+            rd.message = e.what();
+            out.diagnostics.push_back(std::move(rd));
+            return out;
+        }
+
+        const auto rules_ofs = buf.try_get_arr(0, lite3cpp::HashedKey("rules"));
+        if (!rules_ofs.has_value()) {
+            RepairDiagnostic rd;
+            rd.stage = SynthStage::Decode;
+            rd.error_code = ErrorCode::WireDecodeError;
+            rd.code = "MissingRulesArray";
+            rd.json_path = "$.rules";
+            rd.message = "Custom envelope missing 'rules' array";
+            out.diagnostics.push_back(std::move(rd));
+            return out;
+        }
+
+        auto compiled = std::make_shared<CompiledRuleset>();
+        const uint32_t n = buf.view().arr_size(*rules_ofs);
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto r_ofs = buf.arr_try_get_obj(*rules_ofs, i);
+            const auto id = r_ofs ? buf.try_get_str(*r_ofs, lite3cpp::HashedKey("id")) : std::nullopt;
+            const auto action =
+                r_ofs ? buf.try_get_str(*r_ofs, lite3cpp::HashedKey("action")) : std::nullopt;
+            if (!id || !action || (*action != "allow" && *action != "deny")) {
+                RepairDiagnostic rd;
+                rd.stage = SynthStage::Validate;
+                rd.error_code = ErrorCode::EnumConstraintViolation;
+                rd.code = "InvalidRuleAction";
+                rd.json_path = "$.rules[" + std::to_string(i) + "].action";
+                rd.message = "Rule action must be 'allow' or 'deny'";
+                rd.expected = "allow|deny";
+                rd.actual = action ? std::string(*action) : std::string("<missing>");
+                rd.candidates = {"allow", "deny"};
+                out.diagnostics.push_back(std::move(rd));
+                return out;
+            }
+            compiled->rules.emplace_back(std::string(*id), std::string(*action));
+        }
+
+        out.ok = true;
+        out.custom_compiled = std::move(compiled);
+        out.canonical_payload_lite3 = buf.release();
+        return out;
+    };
+    custom.dry_run_evaluator = [](const SynthesisProfile&,
+                                  const CompiledArtifact& art,
+                                  const TestVector& vec,
+                                  const BundleExecLimits&,
+                                  const ActiveType*) -> DryRunResult {
+        DryRunResult dr;
+        dr.name = vec.name;
+        const auto* rs = static_cast<const CompiledRuleset*>(art.custom_compiled.get());
+        if (!rs) {
+            dr.error = "Missing compiled ruleset";
+            return dr;
+        }
+        for (const auto& [rid, action] : rs->rules) {
+            if (rid == vec.target_name) {
+                dr.ok = true;
+                dr.actual_json = "\"" + action + "\"";
+                return dr;
+            }
+        }
+        dr.error = "Rule not found";
+        return dr;
+    };
+    ASSERT_TRUE(reg.register_profile(custom).ok());
+
+    SynthesisPipeline pipeline(reg);
+    HmacSha256Sealer sealer("key-gov-1", "governance-secret-key-material");
+
+    // 1. Invalid custom envelope returns structured RepairDiagnostics
+    {
+        SynthesisRequest req;
+        req.profile_name = "gov.ruleset.v1";
+        req.payload_json = R"({"rules":[{"id":"r1","action":"permit"}]})";
+        req.author_id = "policy-agent";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.diagnostics.size(), 1u);
+        ASSERT_EQ(res.diagnostics[0].code, "InvalidRuleAction");
+        ASSERT_EQ(res.diagnostics[0].json_path, "$.rules[0].action");
+        ASSERT_EQ(res.diagnostics[0].actual, "permit");
+        ASSERT_EQ(res.diagnostics[0].candidates.size(), 2u);
+    }
+
+    // 2. Formal proof gate: Counterexample fails closed with witness_json
+    {
+        ASSERT_TRUE(reg.set_formal_verifier(
+            "gov.ruleset.v1",
+            [](const SynthesisProfile&,
+               const CompiledArtifact&,
+               const std::vector<SafetyInvariantSpec>&,
+               uint32_t,
+               const ActiveTypeRegistry*,
+               const ActiveType*) {
+                return std::vector<ProofCheckResult>{
+                    ProofCheckResult{"no_open_default", ProofCheckStatus::Counterexample, 12,
+                                     "Default allow violated", R"({"rule":"r2"})"},
+                };
+            }).ok());
+
+        SynthesisRequest req;
+        req.profile_name = "gov.ruleset.v1";
+        req.payload_json = R"({"rules":[{"id":"r1","action":"allow"},{"id":"r2","action":"deny"}]})";
+        req.author_id = "policy-agent";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Counterexample);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::FormalProof);
+        ASSERT_EQ(res.diagnostics[0].code, "Z3Counterexample");
+        ASSERT_EQ(res.diagnostics[0].witness_json, R"({"rule":"r2"})");
+    }
+
+    // 3. Formal proof gate: Unknown fails when require_exact_proof == true
+    {
+        SynthesisProfile exact_prof = *reg.find("gov.ruleset.v1");
+        exact_prof.require_exact_proof = true;
+        exact_prof.formal_verifier = [](const SynthesisProfile&,
+                                        const CompiledArtifact&,
+                                        const std::vector<SafetyInvariantSpec>&,
+                                        uint32_t,
+                                        const ActiveTypeRegistry*,
+                                        const ActiveType*) {
+            return std::vector<ProofCheckResult>{
+                ProofCheckResult{"timeout_check", ProofCheckStatus::Unknown, 5000, "Z3 timeout", ""},
+            };
+        };
+        ASSERT_TRUE(reg.replace_profile(exact_prof).ok());
+
+        SynthesisRequest req;
+        req.profile_name = "gov.ruleset.v1";
+        req.payload_json = R"({"rules":[{"id":"r1","action":"deny"}]})";
+        req.author_id = "policy-agent";
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+        ASSERT_FALSE(res.ok);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+        ASSERT_FALSE(res.diagnostics.empty());
+        ASSERT_EQ(res.diagnostics[0].stage, SynthStage::FormalProof);
+        ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+    }
+
+    // 4. Valid CustomEnvelope with Proven formal check -> VERIFIED -> approve -> unpack -> dry_run_bundle
+    {
+        SynthesisProfile proven_prof = *reg.find("gov.ruleset.v1");
+        proven_prof.require_exact_proof = true;
+        proven_prof.formal_verifier = [](const SynthesisProfile&,
+                                         const CompiledArtifact&,
+                                         const std::vector<SafetyInvariantSpec>&,
+                                         uint32_t,
+                                         const ActiveTypeRegistry*,
+                                         const ActiveType*) {
+            return std::vector<ProofCheckResult>{
+                ProofCheckResult{"policy_safety", ProofCheckStatus::Proven, 4, "UNSAT", ""},
+            };
+        };
+        ASSERT_TRUE(reg.replace_profile(proven_prof).ok());
+
+        SynthesisRequest req;
+        req.profile_name = "gov.ruleset.v1";
+        req.payload_json = R"({"rules":[{"id":"r1","action":"allow"},{"id":"r2","action":"deny"}]})";
+        req.author_id = "policy-agent";
+        req.test_vectors = {
+            TestVector{"check_r1", "", "", "", "", "r1", R"("allow")", true},
+            TestVector{"check_r2", "", "", "", "", "r2", R"("deny")", true},
+        };
+
+        const SynthesisResult res = pipeline.verify_and_package(req, sealer, 1700000009000LL);
+        ASSERT_TRUE(res.ok);
+        ASSERT_EQ(res.status, BundleStatus::Verified);
+        ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Proven);
+        ASSERT_EQ(res.certificate.checks.size(), 1u);
+
+        const lite3cpp::BufferView vview(res.bundle_lite3.data(), res.bundle_lite3.size());
+        auto approved = approve_bundle(vview, "security-board", sealer, 1700000010000LL);
+        ASSERT_TRUE(approved.ok());
+
+        auto unpacked =
+            unpack_verified_bundle(approved.value().view(), "gov.ruleset.v1", *schema, sealer);
+        ASSERT_TRUE(unpacked.ok());
+        ASSERT_EQ(unpacked.value().artifact_kind, ArtifactKind::CustomEnvelope);
+        ASSERT_EQ(unpacked.value().certificate.z3_status, ProofCheckStatus::Proven);
+        ASSERT_EQ(unpacked.value().certificate.checks.size(), 1u);
+        ASSERT_EQ(unpacked.value().certificate.checks[0].name, "policy_safety");
+
+        const TestVector tv{"bundle_rule_r2", "", "", "", "", "r2", std::nullopt, std::nullopt};
+        auto dr = pipeline.dry_run_bundle(approved.value().view(), tv, sealer);
+        ASSERT_TRUE(dr.ok());
+        ASSERT_TRUE(dr.value().ok);
+        ASSERT_EQ(dr.value().actual_json, R"("deny")");
+    }
+}
