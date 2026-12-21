@@ -819,10 +819,38 @@ TEST(json_schema_active_type_spec_envelope) {
         const auto items = parsed.try_get_obj(*roots, lite3cpp::HashedKey("items"));
         ASSERT_TRUE(items.has_value());
         ASSERT_EQ(*parsed.try_get_str(*items, lite3cpp::HashedKey("$ref")), expected_ref);
+
+        // Embedded AstModule wrappers must always require "version" and "roots" for ActiveType::compile_json
+        const auto req = parsed.try_get_arr(*w, lite3cpp::HashedKey("required"));
+        ASSERT_TRUE(req.has_value());
+        const auto req_fields = read_str_array(parsed, *req);
+        ASSERT_EQ(req_fields.size(), 2u);
+        ASSERT_TRUE(contains_str(req_fields, "version"));
+        ASSERT_TRUE(contains_str(req_fields, "roots"));
     };
     assert_ast_wrapper_ref("AstModule_Expr_Bool", "#/$defs/Expr_Bool");
     assert_ast_wrapper_ref("AstModule_Expr_Any", "#/$defs/Expr_Any");
     assert_ast_wrapper_ref("AstModule_Stmt_Any", "#/$defs/Stmt_Any");
+
+    // When allow_omit_fingerprint == false, embedded wrappers require all 4 envelope fields
+    {
+        JsonSchemaOptions full_opts;
+        full_opts.allow_omit_fingerprint = false;
+        auto full_res = export_json_schema(prof, full_opts);
+        ASSERT_TRUE(full_res.ok());
+        const lite3cpp::Buffer full_buf = lite3cpp::lite3_json::from_json_string(full_res.value());
+        const auto full_defs = full_buf.try_get_obj(0, lite3cpp::HashedKey("$defs"));
+        ASSERT_TRUE(full_defs.has_value());
+        const auto w = full_buf.try_get_obj(*full_defs, lite3cpp::HashedKey("AstModule_Expr_Bool"));
+        ASSERT_TRUE(w.has_value());
+        const auto req_fields =
+            read_str_array(full_buf, *full_buf.try_get_arr(*w, lite3cpp::HashedKey("required")));
+        ASSERT_EQ(req_fields.size(), 4u);
+        ASSERT_TRUE(contains_str(req_fields, "version"));
+        ASSERT_TRUE(contains_str(req_fields, "schema_fingerprint"));
+        ASSERT_TRUE(contains_str(req_fields, "dialects"));
+        ASSERT_TRUE(contains_str(req_fields, "roots"));
+    }
 
     const auto inv_obj = parsed.try_get_obj(*props, lite3cpp::HashedKey("invariants"));
     ASSERT_TRUE(inv_obj.has_value());
@@ -943,6 +971,16 @@ TEST(json_schema_custom_envelope_and_registry_cache) {
 
     ASSERT_TRUE(reg.set_formal_verifier("test.custom.env", nullptr).ok());
     ASSERT_EQ(reg.schema_cache_size(), 0u);
+
+    // Bounded cache eviction past kMaxSchemaCacheEntries (128)
+    for (size_t i = 0; i < SynthesisRegistry::kMaxSchemaCacheEntries + 12; ++i) {
+        SynthesisProfile p = custom;
+        p.name = "evict.profile." + std::to_string(i);
+        ASSERT_TRUE(reg.register_profile(p).ok());
+        ASSERT_TRUE(reg.export_json_schema(p.name, opts1).ok());
+        ASSERT_TRUE(reg.schema_cache_size() <= SynthesisRegistry::kMaxSchemaCacheEntries);
+    }
+    ASSERT_EQ(reg.schema_cache_size(), SynthesisRegistry::kMaxSchemaCacheEntries);
 }
 
 TEST(json_schema_children_modes_allowed_values_and_custom_types) {

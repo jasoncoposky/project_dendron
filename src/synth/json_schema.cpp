@@ -750,7 +750,8 @@ void write_ast_module_envelope_body(JsonWriter& w,
                                     const JsonSchemaOptions& opts,
                                     uint32_t min_roots,
                                     uint32_t max_roots,
-                                    const std::vector<std::string>& root_bucket_refs) {
+                                    const std::vector<std::string>& root_bucket_refs,
+                                    bool require_version = false) {
     w.key("type");
     w.str("object");
 
@@ -814,10 +815,12 @@ void write_ast_module_envelope_body(JsonWriter& w,
 
     w.ch(',');
     w.key("required");
-    if (opts.allow_omit_fingerprint) {
-        w.raw(R"(["roots"])");
-    } else {
+    if (!opts.allow_omit_fingerprint) {
         w.raw(R"(["version","schema_fingerprint","dialects","roots"])");
+    } else if (require_version) {
+        w.raw(R"(["version","roots"])");
+    } else {
+        w.raw(R"(["roots"])");
     }
 
     if (opts.strict_mode) {
@@ -884,7 +887,7 @@ void write_active_type_extra_defs(JsonWriter& w,
         add_def(def_name);
         w.ch('{');
         std::vector<std::string> refs{std::string(bucket_ref)};
-        write_ast_module_envelope_body(w, schema, opts, 1, 1, refs);
+        write_ast_module_envelope_body(w, schema, opts, 1, 1, refs, /*require_version=*/true);
         w.ch('}');
     };
     emit_ast_wrapper("AstModule_Expr_Bool", "#/$defs/Expr_Bool");
