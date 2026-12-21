@@ -459,6 +459,73 @@ TEST(synth_z3_active_type_migration_soundness) {
         ASSERT_TRUE(old_dollars.has_value());
         ASSERT_EQ(*old_dollars, 0);
     }
+
+    // Unverified declared migration: null active_type_registry or missing source version
+    // -> records ProofCheckStatus::Unknown (succeeds with z3_status == Unknown when
+    // require_exact_proof == false; fails closed with ProofUnknown when require_exact_proof == true)
+    {
+        SynthesisProfile strict_at = *reg.find("dendron.active_type.v1");
+        strict_at.name = "dendron.active_type.strict_mig.v1";
+        strict_at.require_exact_proof = true;
+        ASSERT_TRUE(reg.register_profile(strict_at).ok());
+
+        ActiveTypeRegistry empty_at_reg;
+
+        // 4a. Null registry, require_exact_proof == false -> succeeds with z3_status == Unknown
+        {
+            SynthesisRequest req;
+            req.profile_name = "dendron.active_type.v1";
+            req.payload_json = v2_sound_json;
+            req.author_id = "synth-agent";
+            req.active_type_registry = nullptr;
+
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_TRUE(res.ok);
+            ASSERT_EQ(res.status, BundleStatus::Verified);
+            ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+            const ProofCheckResult* mig = find_check(res.certificate, "migration_soundness:1");
+            ASSERT_TRUE(mig != nullptr);
+            ASSERT_EQ(mig->status, ProofCheckStatus::Unknown);
+        }
+
+        // 4b. Null registry, require_exact_proof == true -> fails closed with ProofUnknown
+        {
+            SynthesisRequest req;
+            req.profile_name = "dendron.active_type.strict_mig.v1";
+            req.payload_json = v2_sound_json;
+            req.author_id = "synth-agent";
+            req.active_type_registry = nullptr;
+
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+            const ProofCheckResult* mig = find_check(res.certificate, "migration_soundness:1");
+            ASSERT_TRUE(mig != nullptr);
+            ASSERT_EQ(mig->status, ProofCheckStatus::Unknown);
+            ASSERT_FALSE(res.diagnostics.empty());
+            ASSERT_EQ(res.diagnostics[0].stage, SynthStage::FormalProof);
+            ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+        }
+
+        // 4c. Empty registry (missing v1), require_exact_proof == true -> fails closed with ProofUnknown
+        {
+            SynthesisRequest req;
+            req.profile_name = "dendron.active_type.strict_mig.v1";
+            req.payload_json = v2_sound_json;
+            req.author_id = "synth-agent";
+            req.active_type_registry = &empty_at_reg;
+
+            const SynthesisResult res = pipeline.verify_and_package(req, sealer);
+            ASSERT_FALSE(res.ok);
+            ASSERT_EQ(res.certificate.z3_status, ProofCheckStatus::Unknown);
+            const ProofCheckResult* mig = find_check(res.certificate, "migration_soundness:1");
+            ASSERT_TRUE(mig != nullptr);
+            ASSERT_EQ(mig->status, ProofCheckStatus::Unknown);
+            ASSERT_FALSE(res.diagnostics.empty());
+            ASSERT_EQ(res.diagnostics[0].stage, SynthStage::FormalProof);
+            ASSERT_EQ(res.diagnostics[0].code, "ProofUnknown");
+        }
+    }
 }
 
 // ============================================================================

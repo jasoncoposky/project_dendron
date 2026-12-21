@@ -2156,23 +2156,42 @@ FormalVerifierHook make_active_type_z3_hook() {
                     "method_preservation:" + method.name, apr, elapsed_ms_since(t0), at));
             }
 
-            // 3. Migration soundness for every declared migration present in active_type_registry
-            if (active_type_registry != nullptr) {
-                for (const auto& [from_ver, _] : at.flattened_def().migrations) {
-                    const std::shared_ptr<const ActiveType> v1 =
-                        active_type_registry->find_by_name_version(at.name(), from_ver);
-                    if (!v1) {
-                        continue;
-                    }
-                    const auto t0 = std::chrono::steady_clock::now();
-                    const ActiveProofResult apr = verifier.prove_migration_soundness(*v1, at);
-                    checks.push_back(convert_active_proof_result(
-                        "migration_soundness:" + from_ver,
-                        apr,
-                        elapsed_ms_since(t0),
-                        at,
-                        v1.get()));
+            // 3. Migration soundness for every declared migration (fail-closed Unknown if source version unavailable)
+            for (const auto& [from_ver, _] : at.flattened_def().migrations) {
+                const std::string check_name = "migration_soundness:" + from_ver;
+                if (active_type_registry == nullptr) {
+                    checks.push_back(ProofCheckResult{
+                        check_name,
+                        ProofCheckStatus::Unknown,
+                        0,
+                        "Migration soundness from version '" + from_ver +
+                            "' cannot be verified: active_type_registry is null",
+                        "",
+                    });
+                    continue;
                 }
+                const std::shared_ptr<const ActiveType> v1 =
+                    active_type_registry->find_by_name_version(at.name(), from_ver);
+                if (!v1) {
+                    checks.push_back(ProofCheckResult{
+                        check_name,
+                        ProofCheckStatus::Unknown,
+                        0,
+                        "Migration soundness from version '" + from_ver +
+                            "' cannot be verified: source ActiveType '" + at.name() + "@" +
+                            from_ver + "' not found in active_type_registry",
+                        "",
+                    });
+                    continue;
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                const ActiveProofResult apr = verifier.prove_migration_soundness(*v1, at);
+                checks.push_back(convert_active_proof_result(
+                    check_name,
+                    apr,
+                    elapsed_ms_since(t0),
+                    at,
+                    v1.get()));
             }
 
             // 4. Caller-supplied SafetyInvariantSpec checks

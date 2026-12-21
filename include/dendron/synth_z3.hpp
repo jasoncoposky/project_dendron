@@ -10,8 +10,9 @@ namespace dendron::synth {
 /// 1. `"satisfiable"`: checks that ActiveType shape axioms and invariants are satisfiable.
 /// 2. `"method_preservation:<method_name>"`: proves each declared method preserves shape,
 ///    invariants, and transition guards.
-/// 3. `"migration_soundness:<from_ver>"`: for each declared migration whose source version exists
-///    in `active_type_registry`, proves `v1` shape ∧ invariants imply `v2` shape ∧ invariants.
+/// 3. `"migration_soundness:<from_ver>"`: for every declared migration, proves `v1` shape ∧
+///    invariants imply `v2` shape ∧ invariants when `active_type_registry` contains `name@from_ver`;
+///    otherwise fails closed with `ProofCheckStatus::Unknown` (never silently skipped).
 /// 4. Caller-supplied `SafetyInvariantSpec` checks: decodes `precondition_ast_json` (optional,
 ///    default `true`) and `property_ast_json` (required) against `default_active_schema()` and
 ///    proves `precondition => property` via `ActiveTypeVerifier::prove_invariant_implies` (or
