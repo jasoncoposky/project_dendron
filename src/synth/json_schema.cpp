@@ -983,6 +983,10 @@ std::vector<const OpDef*> effective_ops(const SynthesisProfile& profile,
         }
     }
 
+    const bool has_bound_active_props =
+        target_active_type != nullptr &&
+        !target_active_type->flattened_def().properties.empty();
+
     const auto& all_ops = profile.schema->ops();
     out.reserve(has_allowlist ? std::min(all_ops.size(), allowed.size()) : all_ops.size());
 
@@ -993,9 +997,9 @@ std::vector<const OpDef*> effective_ops(const SynthesisProfile& profile,
         if (has_allowlist && !allowed.count(op.name)) {
             continue;
         }
-        if (op.name == "lite3.active.prop" &&
+        if (is_active_prop_narrowing_op(op.name) &&
             profile.artifact_kind != ArtifactKind::ActiveTypeSpec &&
-            target_active_type == nullptr) {
+            !has_bound_active_props) {
             continue;
         }
         out.push_back(&op);
