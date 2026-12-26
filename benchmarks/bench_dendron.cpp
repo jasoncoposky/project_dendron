@@ -4,6 +4,9 @@
 #include "dendron/dialects.hpp"
 #include "dendron/engine.hpp"
 #include "dendron/lens_lite3.hpp"
+#ifdef DENDRON_HAS_NATIVE
+#include "dendron/native.hpp"
+#endif
 #include "dendron/synth.hpp"
 #include "dendron/pass.hpp"
 #include "dendron/schema.hpp"
@@ -271,6 +274,37 @@ void bench_pep_policy() {
     std::printf("[bench_pep_policy_vm]    %7.1f ns/eval  (%6.2f M evals/s)  allocs=%llu  ok=%llu\n",
                 vm_ns, 1000.0 / vm_ns, static_cast<unsigned long long>(vm_allocs),
                 static_cast<unsigned long long>(vm_allowed_cnt));
+
+#ifdef DENDRON_HAS_NATIVE
+    NativeCompiler nat_comp;
+    auto nat_res = nat_comp.compile(mod, mod->roots[0], *schema, engine);
+    if (nat_res.ok() && nat_res.value()->backend() == NativeBackend::NativeSo) {
+        const auto& np = *nat_res.value();
+        for (int i = 0; i < 1000; ++i) {
+            frame.reset();
+            pep_host.allowed = false;
+            auto r = np.run(frame, host);
+            do_not_optimize(r);
+        }
+        g_alloc_count.store(0, std::memory_order_relaxed);
+        g_count_allocs.store(true, std::memory_order_relaxed);
+        t0 = Clock::now();
+        uint64_t nat_allowed_cnt = 0;
+        for (int i = 0; i < kIters; ++i) {
+            frame.reset();
+            pep_host.allowed = false;
+            auto res = np.run(frame, host);
+            nat_allowed_cnt += (res.ok() && pep_host.allowed) ? 1u : 0u;
+        }
+        t1 = Clock::now();
+        g_count_allocs.store(false, std::memory_order_relaxed);
+        const uint64_t nat_allocs = g_alloc_count.load(std::memory_order_relaxed);
+        const double nat_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+        std::printf("[bench_pep_policy_nat]   %7.1f ns/eval  (%6.2f M evals/s)  allocs=%llu  ok=%llu\n",
+                    nat_ns, 1000.0 / nat_ns, static_cast<unsigned long long>(nat_allocs),
+                    static_cast<unsigned long long>(nat_allowed_cnt));
+    }
+#endif
 }
 
 void bench_genquery_rows() {
@@ -365,6 +399,27 @@ void bench_genquery_rows() {
     const double vm_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(total_rows);
     std::printf("[bench_genquery_rows_vm] %7.1f ns/row   (%6.2f M rows/s)   matched=%llu\n",
                 vm_ns, 1000.0 / vm_ns, static_cast<unsigned long long>(vm_matched));
+
+#ifdef DENDRON_HAS_NATIVE
+    NativeCompiler nat_comp;
+    auto nat_res = nat_comp.compile(mod, mod->roots[0], *schema, engine);
+    if (nat_res.ok() && nat_res.value()->backend() == NativeBackend::NativeSo) {
+        const auto& np = *nat_res.value();
+        t0 = Clock::now();
+        uint64_t nat_matched = 0;
+        for (int r = 0; r < kRounds; ++r) {
+            for (const auto& row : rows) {
+                host.set(kHostSlot, &row);
+                auto res = np.run(frame, host);
+                nat_matched += (res.ok() && res.value.as_bool()) ? 1u : 0u;
+            }
+        }
+        t1 = Clock::now();
+        const double nat_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(total_rows);
+        std::printf("[bench_genquery_nat]     %7.1f ns/row   (%6.2f M rows/s)   matched=%llu\n",
+                    nat_ns, 1000.0 / nat_ns, static_cast<unsigned long long>(nat_matched));
+    }
+#endif
 }
 
 void bench_arith_loop() {
@@ -431,6 +486,26 @@ void bench_arith_loop() {
     const double vm_ns_per_elem = vm_ns_per_loop / 64.0;
     std::printf("[bench_arith_loop_64_vm] %7.1f ns/loop  (%5.1f ns/elem)     acc=%lld\n",
                 vm_ns_per_loop, vm_ns_per_elem, static_cast<long long>(vm_acc));
+
+#ifdef DENDRON_HAS_NATIVE
+    NativeCompiler nat_comp;
+    auto nat_res = nat_comp.compile(mod, mod->roots[0], *schema, engine);
+    if (nat_res.ok() && nat_res.value()->backend() == NativeBackend::NativeSo) {
+        const auto& np = *nat_res.value();
+        t0 = Clock::now();
+        int64_t nat_acc = 0;
+        for (int i = 0; i < kIters; ++i) {
+            frame.reset();
+            auto res = np.run(frame, host);
+            nat_acc += res.value.as_i64();
+        }
+        t1 = Clock::now();
+        const double nat_ns_per_loop = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+        const double nat_ns_per_elem = nat_ns_per_loop / 64.0;
+        std::printf("[bench_arith_loop_nat]   %7.1f ns/loop  (%5.1f ns/elem)     acc=%lld\n",
+                    nat_ns_per_loop, nat_ns_per_elem, static_cast<long long>(nat_acc));
+    }
+#endif
 }
 
 void bench_codec_and_validate() {

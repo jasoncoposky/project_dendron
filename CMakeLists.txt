@@ -146,6 +146,27 @@ target_compile_options(dendron_dialects PRIVATE
     -Wextra
 )
 
+option(DENDRON_BUILD_NATIVE "Build dendron_native (Telos/LLVM .so AST lowering + dlopen runtime)" ${UNIX})
+if(DENDRON_BUILD_NATIVE)
+    find_package(Threads REQUIRED)
+    add_library(dendron_native STATIC
+        src/native/telos_lowerer.cpp
+        src/native/native_runtime.cpp
+        src/native/native_compiler.cpp
+    )
+    target_link_libraries(dendron_native PUBLIC dendron_dialects PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    if(DEFINED TELOS_ROOT AND NOT "${TELOS_ROOT}" STREQUAL "")
+        target_compile_definitions(dendron_native PRIVATE
+            DENDRON_DEFAULT_TELOS_BIN="${TELOS_ROOT}/build/telos"
+        )
+    endif()
+    target_compile_options(dendron_native PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphe/CMakeLists.txt")
     set(_dendron_default_lite3cpp_dir "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphe")
 else()
@@ -323,6 +344,18 @@ if(DENDRON_BUILD_TESTS)
     dendron_add_dialect_test(test_zero_alloc tests/test_zero_alloc.cpp)
     dendron_add_dialect_test(test_bytecode tests/test_bytecode.cpp)
 
+    if(TARGET dendron_native)
+        add_executable(test_native_lowering tests/test_native_lowering.cpp)
+        target_link_libraries(test_native_lowering PRIVATE dendron_native)
+        target_include_directories(test_native_lowering PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_options(test_native_lowering PRIVATE
+            -fno-rtti
+            -Wall
+            -Wextra
+        )
+        add_test(NAME test_native_lowering COMMAND test_native_lowering)
+    endif()
+
     add_executable(test_codec_lite3 tests/test_codec_lite3.cpp)
     target_link_libraries(test_codec_lite3 PRIVATE dendron_codec_lite3 dendron_dialects)
     target_include_directories(test_codec_lite3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -483,6 +516,10 @@ if(DENDRON_BUILD_TESTS)
 
     add_executable(bench_dendron benchmarks/bench_dendron.cpp)
     target_link_libraries(bench_dendron PRIVATE dendron_dialects dendron_codec_lite3 dendron_lens_lite3 dendron_synth)
+    if(TARGET dendron_native)
+        target_link_libraries(bench_dendron PRIVATE dendron_native)
+        target_compile_definitions(bench_dendron PRIVATE DENDRON_HAS_NATIVE=1)
+    endif()
     target_compile_options(bench_dendron PRIVATE
         -fno-rtti
         -Wall

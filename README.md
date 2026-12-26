@@ -84,6 +84,7 @@ flowchart TB
 |---|---|---|---|
 | `dendron_core` | None (C++20 Standard Template Library (STL)) | `-fno-rtti -fno-exceptions` | Flat-arena IR (`AstModule`, `AstBuilder`, `NodeView`), `Value`/`Type`, `SchemaRegistry`/`Schema`, 3-tier `Validator`, `PassManager`, `ExecutionEngine` |
 | `dendron_dialects` | `dendron_core` | `-fno-rtti -fno-exceptions` | Standard composable dialects (`core.literal`, `core.logic`, `core.cmp`, `core.arith`, `core.control`), handlers, and computed-goto `BytecodeVM` |
+| `dendron_native` *(optional)* | `dendron_dialects`, `libdl`, `Threads` | `-fno-rtti` | Built when `DENDRON_BUILD_NATIVE=ON`; lowers validated Dendron ASTs (`core.*` + host-call `fn_ptr` bridge + `DialectTelosLowerer` hook) into Z3-verified Telos IR v7 compiled via `telos build --emit-shared` (`-O3`) into content-addressed `.so` binaries loaded via `dlopen`, plus lock-free `AsyncNativeHandle` with `BytecodeVM` fallback |
 | `dendron_codec_lite3` | `dendron_core`, `lite3-cpp` | `-fno-rtti` | Direct binary `lite3cpp::Buffer` & JSON (`lite3_json`) AST/schema codecs with exception-free `Result<T>` boundary |
 | `dendron_lens_lite3` | `dendron_dialects`, `dendron_codec_lite3` | `-fno-rtti` | Zero-copy `lite3.lens@1` dialect & `CompiledLens` (`BufferView` → `Buffer` redaction, projection, and schema migration) |
 | `dendron_active_lite3` | `dendron_lens_lite3` | `-fno-rtti` | Zero-copy Active Objects (`lite3.active@1` dialect, compile-time mixins & property inlining, `ActiveType`, `create_object`, `validate`, `eval_property`, `can_transition`, `invoke_method`, `migrate`, `ActiveTypeRegistry`, `ActiveEnvelope`) |
@@ -409,6 +410,26 @@ Reference downstream integrations in the ecosystem:
 | `bench_base64_1kb_rt` | 5.52 us | 4.24 us | **1.30x** |
 | **Geomean (17 benchmarks)** | | | **1.039x** |
 
+#### Native AST-to-Binary Lowering (`dendron_native` — `.so` LLVM `-O3` via Telos)
+
+In addition to `ExecutionEngine` and `BytecodeVM`, `dendron_native` ([include/dendron/native.hpp](include/dendron/native.hpp)) lowers validated Dendron ASTs directly into Z3-verified Telos IR v7 modules compiled to native LLVM `-O3` shared libraries (`.so`) with a SHA-256 content-addressed disk cache (`< 1 ms` warm `dlopen`) and lock-free `AsyncNativeHandle` (`BytecodeVM` immediate cold start → atomic swap to native):
+
+```cpp
+#include "dendron/native.hpp"
+
+dendron::NativeCompiler compiler; // auto-discovers telos CLI + 0700 SHA-256 .so cache
+auto handle = compiler.compile_async(opt_ast, opt_ast->roots[0], *schema, engine).value();
+auto res = handle->run(frame, host_ctx); // instant BytecodeVM on cold start -> native .so once ready
+```
+
+5-trial warm-cache Release (`-O3`, portable `"cpu": "generic"`) comparison:
+
+| Workload | `ExecutionEngine` | `BytecodeVM` | `NativeProgram (.so)` | vs `BytecodeVM` | vs `ExecutionEngine` |
+|---|---:|---:|---:|---:|---:|
+| `bench_arith_loop_64` (pure unboxed loop) | 2,299.4 ns | 1,283.9 ns | **33.8 ns** | **38.0x** | **68.0x** |
+| `bench_pep_policy` (generic host callbacks, `0` allocs) | 264.8 ns | 240.8 ns | 248.4 ns | 0.97x | **1.07x** |
+| `bench_genquery_rows` (generic host callbacks) | 101.5 ns | 105.2 ns | 107.1 ns | 0.98x | 0.95x |
+
 ### Building
 
 ```bash
@@ -428,12 +449,13 @@ ctest --test-dir build_notelos --output-on-failure
 ### Key CMake Options
 - `-DLITE3CPP_DIR=/path/to/project_morphe` — override sibling Lite3 / Morphe substrate path (auto-resolves `../project_morphe`, falling back to `../lib/lite3-cpp`).
 - `-DDENDRON_USE_TELOS=AUTO|ON|OFF` — enable/disable the 14-module Z3-verified `dendron_telos` kernel library (default `AUTO`; automatically resolves to `OFF` whenever `LITE3CPP_USE_TELOS=OFF` is forced by bootstrap-embedding parents like `project_telos` or `project_insight`).
+- `-DDENDRON_BUILD_NATIVE=ON|OFF` — build `dendron_native` (AST → Telos IR v7 → `.so` `dlopen` native lowering library; default `ON` on POSIX systems, zero LLVM/Z3/Lite3 linkage).
 - `-DDENDRON_ENABLE_Z3=ON|OFF` — enable/disable optional Z3 libraries (`dendron_smt_z3`, `dendron_active_z3`, `dendron_synth_z3`; default `ON`, auto-detected via `z3++.h` / `libz3`).
 - `-DDENDRON_BUILD_CLI=ON|OFF` — build standalone `dendron-synth` CLI/MCP server (default `ON` for top-level builds, `OFF` when embedded via `add_subdirectory`).
 - `-DDENDRON_BUILD_TESTS=ON|OFF` — build test suites, demos, and benchmarks (default `ON` for top-level builds).
 
-### Test Coverage (22/22 CTest Suites Passing in Both `ON` and `OFF` Modes)
-- Core & VM: `test_value_and_ir`, `test_schema`, `test_validator`, `test_passes`, `test_engine`, `test_zero_alloc`, `test_bytecode`
+### Test Coverage (23/23 CTest Suites Passing in Both `ON` and `OFF` Modes)
+- Core, VM & Native Lowering: `test_value_and_ir`, `test_schema`, `test_validator`, `test_passes`, `test_engine`, `test_zero_alloc`, `test_bytecode`, `test_native_lowering`
 - Lite3 Codecs, Lenses & Active Objects: `test_codec_lite3`, `test_lens_lite3`, `test_active_lite3`
 - Synthesis & CLI/MCP: `test_synth` (23 tests), `test_synth_cli` (8 subprocess & `--stdio` MCP tests)
 - Telos Differential Parity: `test_telos_wave1_parity`, `test_telos_wave2_parity`, `test_telos_wave3_parity`, `test_telos_wave4_parity`
@@ -444,6 +466,8 @@ ctest --test-dir build_notelos --output-on-failure
 
 ## Documentation
 
+- **Native AST-to-Binary Lowering Design Spec**: [docs/superpowers/specs/2026-12-26-dendron-native-lowering-design.md](docs/superpowers/specs/2026-12-26-dendron-native-lowering-design.md)
+- **Native AST-to-Binary Lowering Implementation Plan**: [docs/superpowers/plans/2026-12-26-dendron-native-lowering.md](docs/superpowers/plans/2026-12-26-dendron-native-lowering.md)
 - **Telos Port & Morphe Substrate Design Spec**: [docs/superpowers/specs/2026-12-26-dendron-telos-port-design.md](docs/superpowers/specs/2026-12-26-dendron-telos-port-design.md)
 - **Telos Port 4-Wave Implementation Plan**: [docs/superpowers/plans/2026-12-26-dendron-telos-port.md](docs/superpowers/plans/2026-12-26-dendron-telos-port.md)
 
