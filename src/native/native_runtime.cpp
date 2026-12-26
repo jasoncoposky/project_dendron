@@ -568,6 +568,96 @@ int64_t dendron_native_value_op_cb(
             }
             return v.ref().as_bool() ? 1 : 0;
         }
+
+        case NativeValueOp::HostExprBool: {
+            if (!rt->exec_ctx || a_arg < 0 ||
+                static_cast<size_t>(a_arg) >= rt->prog->host_expr_calls.size()) [[unlikely]] {
+                rt->error = ErrorCode::InvalidNodeId;
+                return -1;
+            }
+            const HostExprCall& hc = rt->prog->host_expr_calls[static_cast<size_t>(a_arg)];
+            const Value val = hc.fn(*rt->exec_ctx, NodeView(rt->prog->module.get(), hc.node_id));
+            if (rt->exec_ctx->has_error()) [[unlikely]] {
+                rt->error = rt->exec_ctx->error_code();
+                rt->error_node = rt->exec_ctx->error_node();
+                return -1;
+            }
+            if (val.tag() != ValueTag::Bool) [[unlikely]] {
+                rt->error = ErrorCode::TypeMismatch;
+                rt->error_node = hc.node_id;
+                return -1;
+            }
+            return val.as_bool() ? 1 : 0;
+        }
+
+        case NativeValueOp::HostCmpEqConst:
+        case NativeValueOp::HostCmpNeqConst:
+        case NativeValueOp::HostCmpLtConst:
+        case NativeValueOp::HostCmpLteConst:
+        case NativeValueOp::HostCmpGtConst:
+        case NativeValueOp::HostCmpGteConst: {
+            if (!rt->exec_ctx || a_arg < 0 || b_arg < 0 ||
+                static_cast<size_t>(a_arg) >= rt->prog->host_expr_calls.size() ||
+                static_cast<size_t>(b_arg) >= rt->prog->constants.size()) [[unlikely]] {
+                rt->error = ErrorCode::InvalidNodeId;
+                return -1;
+            }
+            const HostExprCall& hc = rt->prog->host_expr_calls[static_cast<size_t>(a_arg)];
+            const Value val = hc.fn(*rt->exec_ctx, NodeView(rt->prog->module.get(), hc.node_id));
+            if (rt->exec_ctx->has_error()) [[unlikely]] {
+                rt->error = rt->exec_ctx->error_code();
+                rt->error_node = rt->exec_ctx->error_node();
+                return -1;
+            }
+            const Value& rhs = rt->prog->constants[static_cast<size_t>(b_arg)];
+            bool r = false;
+            if (op == NativeValueOp::HostCmpEqConst) r = compare_values_fast<CmpKind::Eq>(val, rhs);
+            else if (op == NativeValueOp::HostCmpNeqConst) r = compare_values_fast<CmpKind::Neq>(val, rhs);
+            else if (op == NativeValueOp::HostCmpLtConst) r = compare_values_fast<CmpKind::Lt>(val, rhs);
+            else if (op == NativeValueOp::HostCmpLteConst) r = compare_values_fast<CmpKind::Lte>(val, rhs);
+            else if (op == NativeValueOp::HostCmpGtConst) r = compare_values_fast<CmpKind::Gt>(val, rhs);
+            else r = compare_values_fast<CmpKind::Gte>(val, rhs);
+            return r ? 1 : 0;
+        }
+
+        case NativeValueOp::HostPrefixConst: {
+            if (!rt->exec_ctx || a_arg < 0 || b_arg < 0 ||
+                static_cast<size_t>(a_arg) >= rt->prog->host_expr_calls.size() ||
+                static_cast<size_t>(b_arg) >= rt->prog->constants.size()) [[unlikely]] {
+                rt->error = ErrorCode::InvalidNodeId;
+                return -1;
+            }
+            const HostExprCall& hc = rt->prog->host_expr_calls[static_cast<size_t>(a_arg)];
+            const Value val = hc.fn(*rt->exec_ctx, NodeView(rt->prog->module.get(), hc.node_id));
+            if (rt->exec_ctx->has_error()) [[unlikely]] {
+                rt->error = rt->exec_ctx->error_code();
+                rt->error_node = rt->exec_ctx->error_node();
+                return -1;
+            }
+            const Value& p = rt->prog->constants[static_cast<size_t>(b_arg)];
+            if (val.type_id() != kTypeString || p.type_id() != kTypeString) [[unlikely]] {
+                rt->error = ErrorCode::TypeMismatch;
+                return -1;
+            }
+            return val.as_string_view().starts_with(p.as_string_view()) ? 1 : 0;
+        }
+
+        case NativeValueOp::HostInConstSet: {
+            if (!rt->exec_ctx || a_arg < 0 || b_arg < 0 ||
+                static_cast<size_t>(a_arg) >= rt->prog->host_expr_calls.size() ||
+                static_cast<size_t>(b_arg) >= rt->prog->constants.size()) [[unlikely]] {
+                rt->error = ErrorCode::InvalidNodeId;
+                return -1;
+            }
+            const HostExprCall& hc = rt->prog->host_expr_calls[static_cast<size_t>(a_arg)];
+            const Value val = hc.fn(*rt->exec_ctx, NodeView(rt->prog->module.get(), hc.node_id));
+            if (rt->exec_ctx->has_error()) [[unlikely]] {
+                rt->error = rt->exec_ctx->error_code();
+                rt->error_node = rt->exec_ctx->error_node();
+                return -1;
+            }
+            return probe_const_set(val, rt->prog->constants[static_cast<size_t>(b_arg)]) ? 1 : 0;
+        }
     }
 
     rt->error = ErrorCode::DomainValidationFailed;
@@ -623,13 +713,21 @@ ExecResult NativeProgram::run(EvalFrame& frame,
         return BytecodeVM::run(*impl_->fallback_prog, frame, host, limits, scheduler);
     }
 
-    ExecContext exec_ctx(
-        *impl_->engine, *impl_->module, &impl_->module, frame, host, limits, scheduler);
+    const bool has_host_calls =
+        !impl_->host_expr_calls.empty() || !impl_->host_stmt_calls.empty();
 
-    alignas(Value) uint8_t out_buf[sizeof(Value)]{};
+    alignas(ExecContext) uint8_t exec_ctx_storage[sizeof(ExecContext)];
+    ExecContext* exec_ctx_ptr = nullptr;
+    if (has_host_calls) {
+        exec_ctx_ptr = new (exec_ctx_storage) ExecContext(
+            *impl_->engine, *impl_->module, &impl_->module, frame, host, limits, scheduler);
+    }
+
+    alignas(Value) uint8_t out_buf[sizeof(Value)];
+    out_buf[16] = 0; // ValueTag::Null
     native_detail::NativeRuntimeCtx rt;
     rt.prog = impl_.get();
-    rt.exec_ctx = &exec_ctx;
+    rt.exec_ctx = exec_ctx_ptr;
     rt.frame = &frame;
     rt.out_val_ptr = out_buf;
 
@@ -643,7 +741,10 @@ ExecResult NativeProgram::run(EvalFrame& frame,
         &native_detail::dendron_native_value_op_cb);
 
     ExecResult res;
-    res.steps_executed = rt.steps_executed + exec_ctx.steps_executed();
+    res.steps_executed = rt.steps_executed + (exec_ctx_ptr ? exec_ctx_ptr->steps_executed() : 0u);
+    if (exec_ctx_ptr) {
+        exec_ctx_ptr->~ExecContext();
+    }
 
     const auto sig = (raw_sig >= 0 && raw_sig <= 4)
                          ? static_cast<ExecSignal>(raw_sig)

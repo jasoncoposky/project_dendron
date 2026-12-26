@@ -593,6 +593,66 @@ private:
         return out;
     }
 
+    bool is_core_expr_op(OpId op) const noexcept {
+        return op == ops_.lit_null || op == ops_.lit_bool || op == ops_.lit_i64 || op == ops_.lit_f64 ||
+               op == ops_.lit_str || op == ops_.lit_bytes || op == ops_.lit_list || op == ops_.lit_map ||
+               op == ops_.ctrl_var || op == ops_.logic_all_of || op == ops_.logic_any_of ||
+               op == ops_.logic_not || op == ops_.logic_ite || op == ops_.cmp_eq || op == ops_.cmp_neq ||
+               op == ops_.cmp_lt || op == ops_.cmp_lte || op == ops_.cmp_gt || op == ops_.cmp_gte ||
+               op == ops_.cmp_in || op == ops_.cmp_prefix || op == ops_.cmp_between ||
+               op == ops_.arith_add || op == ops_.arith_sub || op == ops_.arith_mul ||
+               op == ops_.arith_div || op == ops_.arith_neg;
+    }
+
+    // Returns host_expr_calls index if `id` is a plain host expression (not core.*, not dialect-lowered).
+    std::optional<int32_t> try_bind_direct_host_expr(NodeId id) {
+        if (id >= mod_.nodes.size()) return std::nullopt;
+        if (dialect_lowerer_ && dialect_lowerer_->lower_expr) return std::nullopt;
+        const NodeView nv(&mod_, id);
+        const OpId op = nv.op();
+        if (is_core_expr_op(op)) return std::nullopt;
+        const ExprHandler fn = engine_.expr_handler(op);
+        if (!fn) return std::nullopt;
+        if (!nv.children().empty()) {
+            sync_live_locals_to_frame();
+        }
+        const int32_t call_idx = static_cast<int32_t>(data_.host_expr_calls.size());
+        data_.host_expr_calls.push_back(HostExprCall{fn, id});
+        return call_idx;
+    }
+
+    // Extracts a constant literal Value if `id` is a scalar/string/null literal node.
+    std::optional<Value> try_extract_const_literal(NodeId id) const {
+        if (id >= mod_.nodes.size()) return std::nullopt;
+        const NodeView nv(&mod_, id);
+        const OpId op = nv.op();
+        if (op == ops_.lit_null) return Value::null();
+        if (op == ops_.lit_bool || op == ops_.lit_i64 || op == ops_.lit_f64 ||
+            op == ops_.lit_str || op == ops_.lit_bytes) {
+            if (const AttrEntry* a = nv.find_attr_hashed(kHashValue, "value")) {
+                return a->value;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Lower a node expected to evaluate to Bool, using fused HostExprBool if it's a direct host expr.
+    Result<std::string> lower_bool_expr(NodeId id, uint32_t depth) {
+        if (auto hidx = try_bind_direct_host_expr(id)) {
+            const std::string cb = fresh_var("hb");
+            const std::string out = fresh_var("b");
+            emit_line("(let " + cb + " i64 (call_indirect (var value_op_cb) (var rt_ctx) (i32 " +
+                      op_str(NativeValueOp::HostExprBool) + ") (i64 " + std::to_string(*hidx) +
+                      ") (i64 0) (i64 0) (buf_as_mut_slice scratch)))");
+            emit_line("(if (lt (var " + cb + ") (i64 0)) (then (ret (i32 4))))");
+            emit_line("(let " + out + " bool (neq (var " + cb + ") (i64 0)))");
+            return Result<std::string>::success(out);
+        }
+        auto r = lower_expr_impl(id, depth);
+        if (!r.ok()) return Result<std::string>::failure(r.diagnostics());
+        return Result<std::string>::success(coerce_to_bool(r.value(), id));
+    }
+
     Result<LoweredValue> lower_expr_impl(NodeId id, uint32_t depth) {
         if (depth > kMaxLowerDepth) {
             return Result<LoweredValue>::failure(
@@ -679,11 +739,10 @@ private:
         if (op == ops_.logic_not) {
             const auto ch = nv.children();
             if (ch.size() != 1) return Result<LoweredValue>::failure(make_diag(ErrorCode::ArityMismatch, "not requires 1 child", id));
-            auto c = lower_expr_impl(ch[0], depth + 1);
-            if (!c.ok()) return c;
-            const std::string b = coerce_to_bool(c.value(), id);
+            auto b = lower_bool_expr(ch[0], depth + 1);
+            if (!b.ok()) return Result<LoweredValue>::failure(b.diagnostics());
             const std::string out = fresh_var("not");
-            emit_line("(let " + out + " bool (not (var " + b + ")))");
+            emit_line("(let " + out + " bool (not (var " + b.value() + ")))");
             return Result<LoweredValue>::success(LoweredValue{NativeKind::Bool, out, 0});
         }
         if (op == ops_.logic_all_of || op == ops_.logic_any_of) {
@@ -694,16 +753,14 @@ private:
                 emit_line("(let " + acc + " bool (bool " + std::string(is_all ? "true" : "false") + "))");
                 return Result<LoweredValue>::success(LoweredValue{NativeKind::Bool, acc, 0});
             }
-            auto c0 = lower_expr_impl(ch[0], depth + 1);
-            if (!c0.ok()) return c0;
-            const std::string b0 = coerce_to_bool(c0.value(), ch[0]);
-            emit_line("(let " + acc + " bool (var " + b0 + "))");
+            auto b0 = lower_bool_expr(ch[0], depth + 1);
+            if (!b0.ok()) return Result<LoweredValue>::failure(b0.diagnostics());
+            emit_line("(let " + acc + " bool (var " + b0.value() + "))");
             for (size_t i = 1; i < ch.size(); ++i) {
                 emit_line(is_all ? ("(if (var " + acc + ") (then") : ("(if (not (var " + acc + ")) (then"));
-                auto ci = lower_expr_impl(ch[i], depth + 1);
-                if (!ci.ok()) return ci;
-                const std::string bi = coerce_to_bool(ci.value(), ch[i]);
-                emit_line("(set " + acc + " (var " + bi + "))");
+                auto bi = lower_bool_expr(ch[i], depth + 1);
+                if (!bi.ok()) return Result<LoweredValue>::failure(bi.diagnostics());
+                emit_line("(set " + acc + " (var " + bi.value() + "))");
                 emit_line("))");
             }
             return Result<LoweredValue>::success(LoweredValue{NativeKind::Bool, acc, 0});
@@ -711,9 +768,9 @@ private:
         if (op == ops_.logic_ite) {
             const auto ch = nv.children();
             if (ch.size() != 3) return Result<LoweredValue>::failure(make_diag(ErrorCode::ArityMismatch, "ite requires 3 children", id));
-            auto cc = lower_expr_impl(ch[0], depth + 1);
-            if (!cc.ok()) return cc;
-            const std::string cond_b = coerce_to_bool(cc.value(), ch[0]);
+            auto cb = lower_bool_expr(ch[0], depth + 1);
+            if (!cb.ok()) return Result<LoweredValue>::failure(cb.diagnostics());
+            const std::string& cond_b = cb.value();
             const NativeKind res_k = infer_expr_kind(id, depth);
             if (res_k == NativeKind::I64 || res_k == NativeKind::F64 || res_k == NativeKind::Bool) {
                 const std::string out = fresh_var("ite");
@@ -878,6 +935,26 @@ private:
                                             (op == ops_.cmp_lt) ? NativeValueOp::CmpLtConst :
                                             (op == ops_.cmp_lte) ? NativeValueOp::CmpLteConst :
                                             (op == ops_.cmp_gt) ? NativeValueOp::CmpGtConst : NativeValueOp::CmpGteConst;
+            const NativeValueOp vop_host_const = (op == ops_.cmp_eq) ? NativeValueOp::HostCmpEqConst :
+                                                 (op == ops_.cmp_neq) ? NativeValueOp::HostCmpNeqConst :
+                                                 (op == ops_.cmp_lt) ? NativeValueOp::HostCmpLtConst :
+                                                 (op == ops_.cmp_lte) ? NativeValueOp::HostCmpLteConst :
+                                                 (op == ops_.cmp_gt) ? NativeValueOp::HostCmpGtConst : NativeValueOp::HostCmpGteConst;
+
+            // Fused single-callback fast path: cmp(host_expr, const_literal) -> 0 scratch touches!
+            if (auto cval = try_extract_const_literal(ch[1])) {
+                if (auto hidx = try_bind_direct_host_expr(ch[0])) {
+                    const int64_t cidx = add_constant(std::move(*cval));
+                    const std::string cb = fresh_var("hc");
+                    const std::string out = fresh_var("cmp");
+                    emit_line("(let " + cb + " i64 (call_indirect (var value_op_cb) (var rt_ctx) (i32 " +
+                              op_str(vop_host_const) + ") (i64 " + std::to_string(*hidx) + ") (i64 " +
+                              std::to_string(cidx) + ") (i64 0) (buf_as_mut_slice scratch)))");
+                    emit_line("(if (lt (var " + cb + ") (i64 0)) (then (ret (i32 4))))");
+                    emit_line("(let " + out + " bool (neq (var " + cb + ") (i64 0)))");
+                    return Result<LoweredValue>::success(LoweredValue{NativeKind::Bool, out, 0});
+                }
+            }
 
             // Fast path: BoxedVal compared against constant literal (avoids loading constant into scratch!).
             const Node& rnode = mod_.nodes[ch[1]];
@@ -990,9 +1067,6 @@ private:
         if (op == ops_.cmp_prefix) {
             const auto ch = nv.children();
             if (ch.size() != 2) return Result<LoweredValue>::failure(make_diag(ErrorCode::ArityMismatch, "prefix requires 2 children", id));
-            auto cs = lower_expr_impl(ch[0], depth + 1);
-            if (!cs.ok()) return cs;
-            const int64_t so = ensure_boxed(cs.value());
             const Node& pnode = mod_.nodes[ch[1]];
             const std::string cb = fresh_var("pfx");
             const std::string out = fresh_var("pb");
@@ -1000,11 +1074,24 @@ private:
                 const NodeView pnv(&mod_, ch[1]);
                 const AttrEntry* a = pnv.find_attr_hashed(kHashValue, "value");
                 if (!a) return Result<LoweredValue>::failure(make_diag(ErrorCode::MissingRequiredAttr, "Missing value", ch[1]));
-                const int64_t cidx = add_constant(a->value);
-                emit_line("(let " + cb + " i64 (call_indirect (var value_op_cb) (var rt_ctx) (i32 " +
-                          op_str(NativeValueOp::PrefixConst) + ") (i64 " + std::to_string(so) + ") (i64 " +
-                          std::to_string(cidx) + ") (i64 0) (buf_as_mut_slice scratch)))");
+                if (auto hidx = try_bind_direct_host_expr(ch[0])) {
+                    const int64_t cidx = add_constant(a->value);
+                    emit_line("(let " + cb + " i64 (call_indirect (var value_op_cb) (var rt_ctx) (i32 " +
+                              op_str(NativeValueOp::HostPrefixConst) + ") (i64 " + std::to_string(*hidx) + ") (i64 " +
+                              std::to_string(cidx) + ") (i64 0) (buf_as_mut_slice scratch)))");
+                } else {
+                    auto cs = lower_expr_impl(ch[0], depth + 1);
+                    if (!cs.ok()) return cs;
+                    const int64_t so = ensure_boxed(cs.value());
+                    const int64_t cidx = add_constant(a->value);
+                    emit_line("(let " + cb + " i64 (call_indirect (var value_op_cb) (var rt_ctx) (i32 " +
+                              op_str(NativeValueOp::PrefixConst) + ") (i64 " + std::to_string(so) + ") (i64 " +
+                              std::to_string(cidx) + ") (i64 0) (buf_as_mut_slice scratch)))");
+                }
             } else {
+                auto cs = lower_expr_impl(ch[0], depth + 1);
+                if (!cs.ok()) return cs;
+                const int64_t so = ensure_boxed(cs.value());
                 auto cp = lower_expr_impl(ch[1], depth + 1);
                 if (!cp.ok()) return cp;
                 const int64_t po = ensure_boxed(cp.value());
@@ -1020,20 +1107,31 @@ private:
         if (op == ops_.cmp_in) {
             const auto ch = nv.children();
             if (ch.empty()) return Result<LoweredValue>::failure(make_diag(ErrorCode::ArityMismatch, "in requires lhs child", id));
-            auto cl = lower_expr_impl(ch[0], depth + 1);
-            if (!cl.ok()) return cl;
-            const int64_t lo = ensure_boxed(cl.value());
             const std::string cb = fresh_var("inc");
             const std::string out = fresh_var("inb");
             if (const AttrEntry* sa = nv.find_attr_hashed(kHashSet, "set")) {
                 if (sa->value.type_id() != kTypeList) {
                     return Result<LoweredValue>::failure(make_diag(ErrorCode::TypeMismatch, "in 'set' must be list", id));
                 }
-                const int64_t cidx = add_constant(sa->value);
-                emit_line("(let " + cb + " i64 (call_indirect (var value_op_cb) (var rt_ctx) (i32 " +
-                          op_str(NativeValueOp::InConstSet) + ") (i64 " + std::to_string(lo) + ") (i64 " +
-                          std::to_string(cidx) + ") (i64 0) (buf_as_mut_slice scratch)))");
+                if (auto hidx = try_bind_direct_host_expr(ch[0])) {
+                    const int64_t cidx = add_constant(sa->value);
+                    emit_line("(let " + cb + " i64 (call_indirect (var value_op_cb) (var rt_ctx) (i32 " +
+                              op_str(NativeValueOp::HostInConstSet) + ") (i64 " + std::to_string(*hidx) + ") (i64 " +
+                              std::to_string(cidx) + ") (i64 0) (buf_as_mut_slice scratch)))");
+                    emit_line("(if (lt (var " + cb + ") (i64 0)) (then (ret (i32 4))))");
+                } else {
+                    auto cl = lower_expr_impl(ch[0], depth + 1);
+                    if (!cl.ok()) return cl;
+                    const int64_t lo = ensure_boxed(cl.value());
+                    const int64_t cidx = add_constant(sa->value);
+                    emit_line("(let " + cb + " i64 (call_indirect (var value_op_cb) (var rt_ctx) (i32 " +
+                              op_str(NativeValueOp::InConstSet) + ") (i64 " + std::to_string(lo) + ") (i64 " +
+                              std::to_string(cidx) + ") (i64 0) (buf_as_mut_slice scratch)))");
+                }
             } else if (ch.size() >= 2) {
+                auto cl = lower_expr_impl(ch[0], depth + 1);
+                if (!cl.ok()) return cl;
+                const int64_t lo = ensure_boxed(cl.value());
                 auto cr = lower_expr_impl(ch[1], depth + 1);
                 if (!cr.ok()) return cr;
                 const int64_t ro = ensure_boxed(cr.value());
@@ -1119,9 +1217,9 @@ private:
             if (ch.size() < 2) {
                 return Result<void>::failure(make_diag(ErrorCode::ArityMismatch, "if requires at least 2 children", id));
             }
-            auto cc = lower_expr_impl(ch[0], depth + 1);
-            if (!cc.ok()) return Result<void>::failure(cc.diagnostics());
-            const std::string cond_b = coerce_to_bool(cc.value(), ch[0]);
+            auto cb = lower_bool_expr(ch[0], depth + 1);
+            if (!cb.ok()) return Result<void>::failure(cb.diagnostics());
+            const std::string& cond_b = cb.value();
             emit_line("(if (var " + cond_b + ") (then");
             auto rt = lower_stmt_impl(ch[1], depth + 1);
             if (!rt.ok()) return rt;

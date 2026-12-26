@@ -426,9 +426,9 @@ auto res = handle->run(frame, host_ctx); // instant BytecodeVM on cold start -> 
 
 | Workload | `ExecutionEngine` | `BytecodeVM` | `NativeProgram (.so)` | vs `BytecodeVM` | vs `ExecutionEngine` |
 |---|---:|---:|---:|---:|---:|
-| `bench_arith_loop_64` (pure unboxed loop) | 2,299.4 ns | 1,283.9 ns | **33.8 ns** | **38.0x** | **68.0x** |
-| `bench_pep_policy` (generic host callbacks, `0` allocs) | 264.8 ns | 240.8 ns | 248.4 ns | 0.97x | **1.07x** |
-| `bench_genquery_rows` (generic host callbacks) | 101.5 ns | 105.2 ns | 107.1 ns | 0.98x | 0.95x |
+| `bench_arith_loop_64` (pure unboxed loop) | 2,267.0 ns | 1,272.9 ns | **27.5 ns** | **46.3x** | **82.4x** |
+| `bench_pep_policy` (fused host callbacks, `0` allocs) | 269.5 ns | 246.1 ns | **226.9 ns** | **1.08x** | **1.19x** |
+| `bench_genquery_rows` (fused host callbacks) | 104.5 ns | 104.8 ns | **90.6 ns** | **1.16x** | **1.15x** |
 
 ### Building
 

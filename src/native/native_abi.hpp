@@ -16,7 +16,7 @@
 
 namespace dendron::native_detail {
 
-inline constexpr uint32_t kDendronNativeAbiVersion = 1u;
+inline constexpr uint32_t kDendronNativeAbiVersion = 2u;
 
 // Matches Telos's C ABI struct telos_mut_slice_u8 exactly.
 struct TelosMutSliceU8 {
@@ -63,6 +63,15 @@ enum class NativeValueOp : int32_t {
     LoadFrameBoxed = 34,// a=slot_idx, out_ofs=dst -> 0 ok / 4 err
     SetError = 35,      // a=ErrorCode, b=NodeId -> 4 (Error)
     BoolFromBoxed = 36, // a=src_ofs -> 0 false / 1 true / -1 err (TypeMismatch)
+    HostExprBool = 37,  // a=host_expr_idx -> eval host expr & require Bool -> 0 / 1 / -1 err
+    HostCmpEqConst = 38,// a=host_expr_idx, b=const_idx -> eval & cmp -> 0 / 1 / -1 err
+    HostCmpNeqConst = 39,
+    HostCmpLtConst = 40,
+    HostCmpLteConst = 41,
+    HostCmpGtConst = 42,
+    HostCmpGteConst = 43,
+    HostPrefixConst = 44,// a=host_expr_idx, b=const_idx -> eval & starts_with -> 0 / 1 / -1 err
+    HostInConstSet = 45, // a=host_expr_idx, b=const_idx -> eval & probe_const_set -> 0 / 1 / -1 err
 };
 
 extern "C" {
