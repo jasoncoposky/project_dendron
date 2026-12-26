@@ -1,0 +1,29 @@
+{
+  "build": {
+    "artifact_kind": "lib",
+    "cpu": "generic",
+    "lto": true,
+    "opt_level": "O3"
+  },
+  "default_format": "sexpr",
+  "modules": [
+    {
+      "name": "dendron_hash",
+      "path": "modules/dendron_hash.telos"
+    },
+    {
+      "name": "dendron_match",
+      "path": "modules/dendron_match.telos"
+    },
+    {
+      "name": "dendron_crypto",
+      "path": "modules/dendron_crypto.telos"
+    },
+    {
+      "name": "dendron_bundle_verify",
+      "path": "modules/dendron_bundle_verify.telos"
+    }
+  ],
+  "schema_version": 1,
+  "workspace_name": "dendron_telos"
+}

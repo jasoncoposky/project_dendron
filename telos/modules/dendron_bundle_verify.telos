@@ -1,0 +1,142 @@
+(module "dendron_bundle_verify"
+  (ir_version 7)
+
+  (import "dendron_crypto" (as "c"))
+
+  ; Cryptographic bundle seal verifier.
+  ; alg_id: 0 = sha256 (unkeyed), 1 = hmac-sha256 (keyed).
+  (fn "fn:dendron_bundle_verify_seal"
+    (name "dendron_bundle_verify_seal")
+    (export_c true)
+    (vis public)
+    (params (alg_id i32) (preimage (slice u8)) (key (slice u8)) (expected_sig_hex (slice u8)))
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (if (neq (slice_len (var expected_sig_hex)) (i64 64))
+        (then (ret (i32 0))))
+      (let computed (stack_buf u8 64) (stack_buf_zero u8 64))
+      (if (eq (var alg_id) (i32 0))
+        (then
+          (let _1 i32 (call "c::fn:dendron_sha256_hex" (var preimage) (buf_as_mut_slice computed)))
+          (ret (call "c::fn:dendron_constant_time_equal" (buf_as_slice computed) (var expected_sig_hex)))))
+      (if (eq (var alg_id) (i32 1))
+        (then
+          (if (eq (slice_len (var key)) (i64 0))
+            (then (ret (i32 0))))
+          (let _2 i32 (call "c::fn:dendron_hmac_sha256_hex" (var key) (var preimage) (buf_as_mut_slice computed)))
+          (ret (call "c::fn:dendron_constant_time_equal" (buf_as_slice computed) (var expected_sig_hex)))))
+      (ret (i32 0))))
+
+  ; Monotonic BundleStatus lifecycle state machine:
+  ;   0 = Proposed, 1 = Verified, 2 = Approved, 3 = Revoked.
+  ; Z3-proven invariants:
+  ;   - Revoked(3) is strictly absorbing.
+  ;   - Only Verified(1) can transition to Approved(2).
+  (fn "fn:dendron_bundle_status_transition_valid"
+    (name "dendron_bundle_status_transition_valid")
+    (export_c true)
+    (vis public)
+    (params (from_status i32) (to_status i32))
+    (ret i32)
+    (effects pure)
+    (ensures
+      (and (or (neq (var from_status) (i32 3)) (eq (var result) (i32 0)))
+           (or (neq (var to_status) (i32 2)) (or (eq (var from_status) (i32 1)) (eq (var result) (i32 0))))))
+    (body
+      (if (eq (var from_status) (i32 3))
+        (then (ret (i32 0))))
+      (if (and (eq (var from_status) (i32 0)) (eq (var to_status) (i32 1)))
+        (then (ret (i32 1))))
+      (if (and (eq (var from_status) (i32 1)) (eq (var to_status) (i32 2)))
+        (then (ret (i32 1))))
+      (if (and (and (gte (var from_status) (i32 0)) (lte (var from_status) (i32 2)))
+               (eq (var to_status) (i32 3)))
+        (then (ret (i32 1))))
+      (ret (i32 0))))
+
+  ; Returns 1 if bundle status is executable under unpack policy.
+  (fn "fn:dendron_bundle_is_executable"
+    (name "dendron_bundle_is_executable")
+    (export_c true)
+    (vis public)
+    (params (status i32) (allow_verified_only i32))
+    (ret i32)
+    (effects pure)
+    (ensures (or (neq (var status) (i32 3)) (eq (var result) (i32 0))))
+    (body
+      (if (eq (var status) (i32 2))
+        (then (ret (i32 1))))
+      (if (and (neq (var allow_verified_only) (i32 0)) (eq (var status) (i32 1)))
+        (then (ret (i32 1))))
+      (ret (i32 0))))
+
+  ; Checks all 5 BundleExecLimits ceilings against host caps.
+  (fn "fn:dendron_bundle_limits_within_cap"
+    (name "dendron_bundle_limits_within_cap")
+    (export_c true)
+    (vis public)
+    (params
+      (steps u32) (depth u32) (loops u32) (out_bytes u64) (bc_ops u64)
+      (cap_steps u32) (cap_depth u32) (cap_loops u32) (cap_out_bytes u64) (cap_bc_ops u64))
+    (ret i32)
+    (effects pure)
+    (body
+      (if (gt (var steps) (var cap_steps)) (then (ret (i32 0))))
+      (if (gt (var depth) (var cap_depth)) (then (ret (i32 0))))
+      (if (gt (var loops) (var cap_loops)) (then (ret (i32 0))))
+      (if (gt (var out_bytes) (var cap_out_bytes)) (then (ret (i32 0))))
+      (if (gt (var bc_ops) (var cap_bc_ops)) (then (ret (i32 0))))
+      (ret (i32 1))))
+
+  ; Strict canonical fingerprint parser ("0x" + 16 lowercase hex chars).
+  (fn "fn:dendron_parse_fingerprint_hex"
+    (name "dendron_parse_fingerprint_hex")
+    (export_c true)
+    (vis public)
+    (params (sv (slice u8)) (out (mut_slice u64)))
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (if (lt (slice_len (var out)) (i64 1))
+        (then (ret (i32 0))))
+      (if (neq (slice_len (var sv)) (i64 18))
+        (then (ret (i32 0))))
+      (if (or (neq (cast u32 (slice_index (var sv) (i64 0))) (u32 48))
+              (neq (cast u32 (slice_index (var sv) (i64 1))) (u32 120)))
+        (then (ret (i32 0))))
+      (let val u64 (u64 0))
+      (let i i64 (i64 2))
+      (while (lt (var i) (i64 18))
+        (invariant (and (gte (var i) (i64 2)) (lte (var i) (i64 18))))
+        (decreases (sub (i64 18) (var i)))
+        (body
+          (let ch u32 (cast u32 (slice_index (var sv) (var i))))
+          (let dig u64 (u64 0))
+          (if (and (gte (var ch) (u32 48)) (lte (var ch) (u32 57)))
+            (then (set dig (cast u64 (sub (var ch) (u32 48)))))
+            (else
+              (if (and (gte (var ch) (u32 97)) (lte (var ch) (u32 102)))
+                (then (set dig (add (u64 10) (cast u64 (sub (var ch) (u32 97))))))
+                (else (ret (i32 0))))))
+          (set val (| (<< (var val) (u64 4)) (var dig)))
+          (set i (add (var i) (i64 1)))))
+      (slice_set out (i64 0) (var val))
+      (ret (i32 1))))
+
+  (test "test:revoked_absorbing"
+    (target "fn:dendron_bundle_status_transition_valid")
+    (args (i32 3) (i32 2))
+    (expect (i32 0)))
+  (test "test:verified_to_approved"
+    (target "fn:dendron_bundle_status_transition_valid")
+    (args (i32 1) (i32 2))
+    (expect (i32 1)))
+  (test "test:proposed_to_approved_rejected"
+    (target "fn:dendron_bundle_status_transition_valid")
+    (args (i32 0) (i32 2))
+    (expect (i32 0)))
+  (test "test:revoked_not_executable"
+    (target "fn:dendron_bundle_is_executable")
+    (args (i32 3) (i32 1))
+    (expect (i32 0))))

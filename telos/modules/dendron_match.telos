@@ -1,0 +1,294 @@
+(module "dendron_match"
+  (ir_version 7)
+
+  ; ASCII lowercase helper matching src/synth/repair.cpp:33.
+  (fn "fn:to_lower_ascii"
+    (name "to_lower_ascii")
+    (export_c false)
+    (vis private)
+    (params (c u32))
+    (ret u32)
+    (effects pure)
+    (requires (lte (var c) (u32 255)))
+    (ensures (lte (var result) (u32 255)))
+    (body
+      (if (and (gte (var c) (u32 65)) (lte (var c) (u32 90)))
+        (then (ret (add (var c) (u32 32)))))
+      (ret (var c))))
+
+  ; Bounded iterative glob matcher ('*' = 42, '?' = 63).
+  ; Zero recursion; linear Z3-proven termination, slice bounds, and DoS step cap.
+  (fn "fn:dendron_glob_match"
+    (name "dendron_glob_match")
+    (export_c true)
+    (vis public)
+    (params (pattern (slice u8)) (text (slice u8)))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (let n_pat i64 (slice_len (var pattern)))
+      (let n_txt i64 (slice_len (var text)))
+      (let pi i64 (i64 0))
+      (let ti i64 (i64 0))
+      (let has_star i32 (i32 0))
+      (let star_pi i64 (i64 0))
+      (let star_ti i64 (i64 0))
+      (let steps i64 (i64 0))
+      (let max_steps i64 (i64 10000000))
+      (while (and (lt (var ti) (var n_txt)) (lt (var steps) (var max_steps)))
+        (invariant
+          (and
+            (and
+              (and (and (gte (var pi) (i64 0)) (lte (var pi) (var n_pat)))
+                   (and (gte (var ti) (i64 0)) (lte (var ti) (var n_txt))))
+              (and (and (gte (var star_pi) (i64 0)) (lte (var star_pi) (var n_pat)))
+                   (and (gte (var star_ti) (i64 0)) (lte (var star_ti) (var ti)))))
+            (and
+              (and (gte (var steps) (i64 0)) (lte (var steps) (var max_steps)))
+              (and (or (eq (var has_star) (i32 0)) (eq (var has_star) (i32 1)))
+                   (or (neq (var has_star) (i32 1)) (lt (var star_pi) (var n_pat)))))))
+        (decreases (sub (var max_steps) (var steps)))
+        (body
+          (set steps (add (var steps) (i64 1)))
+          (if (and (lt (var pi) (var n_pat)) (eq (cast u32 (slice_index (var pattern) (var pi))) (u32 42)))
+            (then
+              (set has_star (i32 1))
+              (set star_pi (var pi))
+              (set star_ti (var ti))
+              (set pi (add (var pi) (i64 1))))
+            (else
+              (if (and (lt (var pi) (var n_pat))
+                       (or (eq (cast u32 (slice_index (var pattern) (var pi))) (u32 63))
+                           (eq (cast u32 (slice_index (var pattern) (var pi))) (cast u32 (slice_index (var text) (var ti))))))
+                (then
+                  (set pi (add (var pi) (i64 1)))
+                  (set ti (add (var ti) (i64 1))))
+                (else
+                  (if (eq (var has_star) (i32 1))
+                    (then
+                      (set star_ti (add (var star_ti) (i64 1)))
+                      (set ti (var star_ti))
+                      (set pi (add (var star_pi) (i64 1))))
+                    (else
+                      (ret (i32 0))))))))))
+      (if (lt (var ti) (var n_txt))
+        (then (ret (i32 0))))
+      (while (and (lt (var pi) (var n_pat)) (eq (cast u32 (slice_index (var pattern) (var pi))) (u32 42)))
+        (invariant (and (gte (var pi) (i64 0)) (lte (var pi) (var n_pat))))
+        (decreases (sub (var n_pat) (var pi)))
+        (body
+          (set pi (add (var pi) (i64 1)))))
+      (if (eq (var pi) (var n_pat))
+        (then (ret (i32 1))))
+      (ret (i32 0))))
+
+  ; Bounded iterative SQL LIKE matcher ('%' = 37, '_' = 95, escape_ch = 0 disables escape).
+  (fn "fn:dendron_sql_like_match"
+    (name "dendron_sql_like_match")
+    (export_c true)
+    (vis public)
+    (params (pattern (slice u8)) (text (slice u8)) (escape_ch u32))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (let n_pat i64 (slice_len (var pattern)))
+      (let n_txt i64 (slice_len (var text)))
+      (let esc u32 (& (var escape_ch) (u32 255)))
+      (let pi i64 (i64 0))
+      (let ti i64 (i64 0))
+      (let has_star i32 (i32 0))
+      (let star_pi i64 (i64 0))
+      (let star_ti i64 (i64 0))
+      (let steps i64 (i64 0))
+      (let max_steps i64 (i64 10000000))
+      (while (and (lt (var ti) (var n_txt)) (lt (var steps) (var max_steps)))
+        (invariant
+          (and
+            (and
+              (and (and (gte (var pi) (i64 0)) (lte (var pi) (var n_pat)))
+                   (and (gte (var ti) (i64 0)) (lte (var ti) (var n_txt))))
+              (and (and (gte (var star_pi) (i64 0)) (lte (var star_pi) (var n_pat)))
+                   (and (gte (var star_ti) (i64 0)) (lte (var star_ti) (var ti)))))
+            (and
+              (and (gte (var steps) (i64 0)) (lte (var steps) (var max_steps)))
+              (and (or (eq (var has_star) (i32 0)) (eq (var has_star) (i32 1)))
+                   (or (neq (var has_star) (i32 1)) (lt (var star_pi) (var n_pat)))))))
+        (decreases (sub (var max_steps) (var steps)))
+        (body
+          (set steps (add (var steps) (i64 1)))
+          (let matched i32 (i32 0))
+          (if (lt (var pi) (var n_pat))
+            (then
+              (let pc u32 (cast u32 (slice_index (var pattern) (var pi))))
+              (if (and (neq (var esc) (u32 0)) (eq (var pc) (var esc)))
+                (then
+                  (if (lt (add (var pi) (i64 1)) (var n_pat))
+                    (then
+                      (if (eq (cast u32 (slice_index (var pattern) (add (var pi) (i64 1))))
+                              (cast u32 (slice_index (var text) (var ti))))
+                        (then
+                          (set pi (add (var pi) (i64 2)))
+                          (set ti (add (var ti) (i64 1)))
+                          (set matched (i32 1)))))))
+                (else
+                  (if (eq (var pc) (u32 37))
+                    (then
+                      (set has_star (i32 1))
+                      (set star_pi (var pi))
+                      (set star_ti (var ti))
+                      (set pi (add (var pi) (i64 1)))
+                      (set matched (i32 1)))
+                    (else
+                      (if (or (eq (var pc) (u32 95))
+                              (eq (var pc) (cast u32 (slice_index (var text) (var ti)))))
+                        (then
+                          (set pi (add (var pi) (i64 1)))
+                          (set ti (add (var ti) (i64 1)))
+                          (set matched (i32 1))))))))))
+          (if (eq (var matched) (i32 0))
+            (then
+              (if (eq (var has_star) (i32 1))
+                (then
+                  (set star_ti (add (var star_ti) (i64 1)))
+                  (set ti (var star_ti))
+                  (set pi (add (var star_pi) (i64 1))))
+                (else
+                  (ret (i32 0))))))))
+      (if (lt (var ti) (var n_txt))
+        (then (ret (i32 0))))
+      (while (and (lt (var pi) (var n_pat)) (eq (cast u32 (slice_index (var pattern) (var pi))) (u32 37)))
+        (invariant (and (gte (var pi) (i64 0)) (lte (var pi) (var n_pat))))
+        (decreases (sub (var n_pat) (var pi)))
+        (body
+          (set pi (add (var pi) (i64 1)))))
+      (if (eq (var pi) (var n_pat))
+        (then (ret (i32 1))))
+      (ret (i32 0))))
+
+  ; Copies up to 128 bytes (96-byte prefix + 32-byte suffix if longer) into dst[0..128],
+  ; optionally lowercasing ASCII. Exact parity with src/synth/repair.cpp:prepare_edit_window.
+  (fn "fn:prepare_edit_window"
+    (name "prepare_edit_window")
+    (export_c false)
+    (vis private)
+    (params (s (slice u8)) (dst (mut_slice u8)) (case_insensitive i32))
+    (ret i64)
+    (effects read_mem write_mem)
+    (requires (gte (slice_len (var dst)) (i64 128)))
+    (ensures (and (gte (var result) (i64 0)) (lte (var result) (i64 128))))
+    (body
+      (let n i64 (slice_len (var s)))
+      (if (lte (var n) (i64 128))
+        (then
+          (let i i64 (i64 0))
+          (while (lt (var i) (var n))
+            (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+            (decreases (sub (var n) (var i)))
+            (body
+              (let c u32 (cast u32 (slice_index (var s) (var i))))
+              (if (neq (var case_insensitive) (i32 0))
+                (then (set c (call "fn:to_lower_ascii" (var c)))))
+              (slice_set dst (var i) (cast u8 (var c)))
+              (set i (add (var i) (i64 1)))))
+          (ret (var n))))
+      (let p i64 (i64 0))
+      (while (lt (var p) (i64 96))
+        (invariant (and (gte (var p) (i64 0)) (lte (var p) (i64 96))))
+        (decreases (sub (i64 96) (var p)))
+        (body
+          (let c u32 (cast u32 (slice_index (var s) (var p))))
+          (if (neq (var case_insensitive) (i32 0))
+            (then (set c (call "fn:to_lower_ascii" (var c)))))
+          (slice_set dst (var p) (cast u8 (var c)))
+          (set p (add (var p) (i64 1)))))
+      (let suf_start i64 (sub (var n) (i64 32)))
+      (let q i64 (i64 0))
+      (while (lt (var q) (i64 32))
+        (invariant (and (gte (var q) (i64 0)) (lte (var q) (i64 32))))
+        (decreases (sub (i64 32) (var q)))
+        (body
+          (let c u32 (cast u32 (slice_index (var s) (add (var suf_start) (var q)))))
+          (if (neq (var case_insensitive) (i32 0))
+            (then (set c (call "fn:to_lower_ascii" (var c)))))
+          (slice_set dst (add (i64 96) (var q)) (cast u8 (var c)))
+          (set q (add (var q) (i64 1)))))
+      (ret (i64 128))))
+
+  ; Bounded zero-heap-allocation Levenshtein edit distance (max 128-byte window + tail length penalty).
+  ; Exact parity with src/synth/repair.cpp:levenshtein_bounded.
+  (fn "fn:dendron_levenshtein_bounded"
+    (name "dendron_levenshtein_bounded")
+    (export_c true)
+    (vis public)
+    (params (a (slice u8)) (b (slice u8)) (case_insensitive i32))
+    (ret u32)
+    (effects read_mem write_mem)
+    (body
+      (let abuf (stack_buf u8 128) (stack_buf_zero u8 128))
+      (let bbuf (stack_buf u8 128) (stack_buf_zero u8 128))
+      (let m i64 (call "fn:prepare_edit_window" (var a) (buf_as_mut_slice abuf) (var case_insensitive)))
+      (let n i64 (call "fn:prepare_edit_window" (var b) (buf_as_mut_slice bbuf) (var case_insensitive)))
+      (let prev (stack_buf u32 129) (stack_buf_zero u32 129))
+      (let curr (stack_buf u32 129) (stack_buf_zero u32 129))
+      (let j0 i64 (i64 0))
+      (while (lte (var j0) (var n))
+        (invariant (and (gte (var j0) (i64 0)) (lte (var j0) (add (var n) (i64 1)))))
+        (decreases (sub (add (var n) (i64 1)) (var j0)))
+        (body
+          (slice_set prev (var j0) (cast u32 (var j0)))
+          (set j0 (add (var j0) (i64 1)))))
+      (let i i64 (i64 1))
+      (while (lte (var i) (var m))
+        (invariant (and (gte (var i) (i64 1)) (lte (var i) (add (var m) (i64 1)))))
+        (decreases (sub (add (var m) (i64 1)) (var i)))
+        (body
+          (slice_set curr (i64 0) (cast u32 (var i)))
+          (let c1 u32 (cast u32 (slice_index (buf_as_slice abuf) (sub (var i) (i64 1)))))
+          (let j i64 (i64 1))
+          (while (lte (var j) (var n))
+            (invariant (and (gte (var j) (i64 1)) (lte (var j) (add (var n) (i64 1)))))
+            (decreases (sub (add (var n) (i64 1)) (var j)))
+            (body
+              (let c2 u32 (cast u32 (slice_index (buf_as_slice bbuf) (sub (var j) (i64 1)))))
+              (let cost u32 (u32 1))
+              (if (eq (var c1) (var c2))
+                (then (set cost (u32 0))))
+              (let del_c u32 (add (slice_index (buf_as_slice prev) (var j)) (u32 1)))
+              (let ins_c u32 (add (slice_index (buf_as_slice curr) (sub (var j) (i64 1))) (u32 1)))
+              (let sub_c u32 (add (slice_index (buf_as_slice prev) (sub (var j) (i64 1))) (var cost)))
+              (let best u32 (var del_c))
+              (if (lt (var ins_c) (var best))
+                (then (set best (var ins_c))))
+              (if (lt (var sub_c) (var best))
+                (then (set best (var sub_c))))
+              (slice_set curr (var j) (var best))
+              (set j (add (var j) (i64 1)))))
+          (let k i64 (i64 0))
+          (while (lte (var k) (var n))
+            (invariant (and (gte (var k) (i64 0)) (lte (var k) (add (var n) (i64 1)))))
+            (decreases (sub (add (var n) (i64 1)) (var k)))
+            (body
+              (slice_set prev (var k) (slice_index (buf_as_slice curr) (var k)))
+              (set k (add (var k) (i64 1)))))
+          (set i (add (var i) (i64 1)))))
+      (let dist u32 (slice_index (buf_as_slice prev) (var n)))
+      (let la i64 (slice_len (var a)))
+      (let lb i64 (slice_len (var b)))
+      (if (or (gt (var la) (i64 128)) (gt (var lb) (i64 128)))
+        (then
+          (let diff i64 (sub (var la) (var lb)))
+          (if (lt (var diff) (i64 0))
+            (then (set diff (sub (var lb) (var la)))))
+          (if (gt (var diff) (i64 64))
+            (then (set diff (i64 64))))
+          (set dist (add (var dist) (cast u32 (var diff))))))
+      (ret (var dist))))
+
+  (test "test:to_lower_upper"
+    (target "fn:to_lower_ascii")
+    (args (u32 65))
+    (expect (u32 97)))
+  (test "test:to_lower_digit"
+    (target "fn:to_lower_ascii")
+    (args (u32 53))
+    (expect (u32 53))))

@@ -1,4 +1,7 @@
 #include "dendron/synth.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include "exception.hpp"
 #include "node.hpp"
@@ -111,6 +114,15 @@ std::string format_fingerprint_hex(uint64_t fp) {
 }
 
 std::optional<uint64_t> parse_canonical_fingerprint_hex(std::string_view sv) noexcept {
+#ifdef DENDRON_USE_TELOS
+    uint64_t val = 0;
+    telos_slice_u8 in_s{reinterpret_cast<const uint8_t*>(sv.data()), static_cast<int64_t>(sv.size())};
+    telos_mut_slice_u64 out_s{&val, 1};
+    if (dendron_parse_fingerprint_hex(in_s, out_s) != 0) {
+        return val;
+    }
+    return std::nullopt;
+#else
     if (sv.size() != 18 || sv[0] != '0' || sv[1] != 'x') {
         return std::nullopt;
     }
@@ -128,6 +140,7 @@ std::optional<uint64_t> parse_canonical_fingerprint_hex(std::string_view sv) noe
         val = (val << 4u) | digit;
     }
     return val;
+#endif
 }
 
 std::optional<ArtifactKind> parse_artifact_kind(std::string_view sv) noexcept {
@@ -830,9 +843,15 @@ Result<VerifiedBundleView> unpack_verified_bundle(lite3cpp::BufferView bundle_vi
     const VerifiedBundleView& view = verified.value();
 
     // Lifecycle check
+#ifdef DENDRON_USE_TELOS
+    const bool status_ok =
+        dendron_bundle_is_executable(static_cast<int32_t>(view.lifecycle.status),
+                                     opts.allow_verified_only ? 1 : 0) != 0;
+#else
     const bool status_ok =
         (view.lifecycle.status == BundleStatus::Approved) ||
         (opts.allow_verified_only && view.lifecycle.status == BundleStatus::Verified);
+#endif
     if (!status_ok) {
         return Result<VerifiedBundleView>::failure(make_error(
             ErrorCode::DomainValidationFailed,
@@ -860,11 +879,24 @@ Result<VerifiedBundleView> unpack_verified_bundle(lite3cpp::BufferView bundle_vi
     // Execution resource budget ceiling checks
     const BundleExecLimits& lim = view.exec_limits;
     const BundleExecLimits& cap = opts.max_allowed_limits;
+#ifdef DENDRON_USE_TELOS
+    if (dendron_bundle_limits_within_cap(lim.vm_limits.max_steps,
+                                         static_cast<uint32_t>(lim.vm_limits.max_depth),
+                                         lim.vm_limits.max_loop_iterations,
+                                         static_cast<uint64_t>(lim.max_output_bytes),
+                                         static_cast<uint64_t>(lim.max_bytecode_ops),
+                                         cap.vm_limits.max_steps,
+                                         static_cast<uint32_t>(cap.vm_limits.max_depth),
+                                         cap.vm_limits.max_loop_iterations,
+                                         static_cast<uint64_t>(cap.max_output_bytes),
+                                         static_cast<uint64_t>(cap.max_bytecode_ops)) == 0) {
+#else
     if (lim.vm_limits.max_steps > cap.vm_limits.max_steps ||
         lim.vm_limits.max_depth > cap.vm_limits.max_depth ||
         lim.vm_limits.max_loop_iterations > cap.vm_limits.max_loop_iterations ||
         lim.max_output_bytes > cap.max_output_bytes ||
         lim.max_bytecode_ops > cap.max_bytecode_ops) {
+#endif
         return Result<VerifiedBundleView>::failure(make_error(
             ErrorCode::DomainValidationFailed,
             "Bundle exec_limits exceed host max_allowed_limits"));

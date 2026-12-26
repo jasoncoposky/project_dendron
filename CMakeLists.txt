@@ -8,6 +8,19 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(DENDRON_ENABLE_LTO "Enable Link-Time Optimization (IPO/LTO) for Release builds" OFF)
 option(DENDRON_ENABLE_NATIVE_ARCH "Enable -march=native for local Release builds" OFF)
 
+# Bootstrap-safe Telos toggle: auto-OFF whenever an embedding parent (project_telos,
+# project_insight) forced LITE3CPP_USE_TELOS=OFF to avoid circular compiler dependencies.
+set(_dendron_default_use_telos "AUTO")
+if(DEFINED LITE3CPP_USE_TELOS AND NOT "${LITE3CPP_USE_TELOS}" STREQUAL "")
+    string(TOUPPER "${LITE3CPP_USE_TELOS}" _dendron_l3_mode)
+    if(_dendron_l3_mode STREQUAL "OFF" OR _dendron_l3_mode STREQUAL "FALSE" OR _dendron_l3_mode STREQUAL "0" OR _dendron_l3_mode STREQUAL "NO")
+        set(_dendron_default_use_telos "OFF")
+    endif()
+endif()
+set(DENDRON_USE_TELOS "${_dendron_default_use_telos}" CACHE STRING
+    "Link Z3-verified Telos workspace core (ON|AUTO|OFF)")
+set_property(CACHE DENDRON_USE_TELOS PROPERTY STRINGS ON AUTO OFF)
+
 if(DENDRON_ENABLE_LTO)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT _dendron_ipo_ok OUTPUT _dendron_ipo_err)
@@ -44,6 +57,81 @@ target_compile_options(dendron_core PRIVATE
     -Wextra
 )
 
+# Resolve Z3-verified Telos workspace core (project_dendron/telos)
+string(TOUPPER "${DENDRON_USE_TELOS}" _dendron_telos_mode)
+set(_dendron_enable_telos FALSE)
+set(_dendron_telos_integration "")
+
+if(_dendron_telos_mode STREQUAL "OFF" OR _dendron_telos_mode STREQUAL "FALSE" OR _dendron_telos_mode STREQUAL "0" OR _dendron_telos_mode STREQUAL "NO")
+    set(_dendron_enable_telos FALSE)
+elseif(_dendron_telos_mode STREQUAL "ON" OR _dendron_telos_mode STREQUAL "TRUE" OR _dendron_telos_mode STREQUAL "1" OR _dendron_telos_mode STREQUAL "YES" OR _dendron_telos_mode STREQUAL "AUTO")
+    if(DEFINED ENV{TELOS_ROOT} AND NOT "$ENV{TELOS_ROOT}" STREQUAL "")
+        set(_dendron_default_telos_root "$ENV{TELOS_ROOT}")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../project_telos/cmake/TelosMacros.cmake")
+        set(_dendron_default_telos_root "${CMAKE_CURRENT_SOURCE_DIR}/../project_telos")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../project_telos/cmake/TelosMacros.cmake")
+        set(_dendron_default_telos_root "${CMAKE_CURRENT_SOURCE_DIR}/../../project_telos")
+    else()
+        set(_dendron_default_telos_root "")
+    endif()
+    set(TELOS_ROOT "${_dendron_default_telos_root}" CACHE PATH
+        "Optional path to project_telos repository containing cmake/TelosMacros.cmake")
+
+    set(_dendron_macros "${TELOS_ROOT}/cmake/TelosMacros.cmake")
+    set(_dendron_bin_found FALSE)
+    if(DEFINED TELOS_BIN AND EXISTS "${TELOS_BIN}" AND NOT IS_DIRECTORY "${TELOS_BIN}")
+        set(_dendron_bin_found TRUE)
+    elseif(NOT "${TELOS_ROOT}" STREQUAL "" AND EXISTS "${TELOS_ROOT}/build/telos" AND NOT IS_DIRECTORY "${TELOS_ROOT}/build/telos")
+        set(_dendron_bin_found TRUE)
+    else()
+        find_program(_dendron_telos_in_path NAMES telos HINTS "$ENV{HOME}/.local/bin")
+        if(_dendron_telos_in_path)
+            set(_dendron_bin_found TRUE)
+        endif()
+        unset(_dendron_telos_in_path CACHE)
+    endif()
+
+    if(NOT "${TELOS_ROOT}" STREQUAL "" AND EXISTS "${_dendron_macros}" AND _dendron_bin_found)
+        set(_dendron_enable_telos TRUE)
+        set(_dendron_telos_integration "MACROS")
+        message(STATUS "dendron: enabling Z3-verified Telos core via TelosMacros (${TELOS_ROOT})")
+    else()
+        find_package(Telos QUIET HINTS "$ENV{HOME}/.local/lib/cmake/Telos" "/usr/local/lib/cmake/Telos")
+        if(Telos_FOUND)
+            set(_dendron_enable_telos TRUE)
+            set(_dendron_telos_integration "PACKAGE")
+            message(STATUS "dendron: enabling Z3-verified Telos core via installed Telos package")
+        elseif(_dendron_telos_mode STREQUAL "AUTO")
+            set(_dendron_enable_telos FALSE)
+            message(STATUS "dendron: DENDRON_USE_TELOS=AUTO could not find Telos toolchain; using C++20 fallback")
+        else()
+            message(FATAL_ERROR
+                "DENDRON_USE_TELOS=ON requires the Telos toolchain (TelosConfig.cmake or TELOS_ROOT/cmake/TelosMacros.cmake + telos binary). "
+                "Install Telos, set -DTELOS_ROOT=<path_to_project_telos>, or build the C++ fallback with -DDENDRON_USE_TELOS=OFF.")
+        endif()
+    endif()
+else()
+    message(FATAL_ERROR "Invalid DENDRON_USE_TELOS='${DENDRON_USE_TELOS}'; expected ON, AUTO, or OFF.")
+endif()
+
+if(_dendron_enable_telos)
+    if(_dendron_telos_integration STREQUAL "MACROS")
+        include("${_dendron_macros}")
+        telos_add_library(dendron_telos
+            WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
+            OPT O3
+            LTO
+        )
+    else()
+        telos_add_workspace_library(dendron_telos
+            WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
+            OPT_LEVEL 3
+        )
+    endif()
+    target_link_libraries(dendron_core PUBLIC dendron_telos)
+    target_compile_definitions(dendron_core PUBLIC DENDRON_USE_TELOS=1)
+endif()
+
 add_library(dendron_dialects STATIC
     src/dialects/std_dialects.cpp
     src/dialects/bytecode.cpp
@@ -58,7 +146,12 @@ target_compile_options(dendron_dialects PRIVATE
     -Wextra
 )
 
-set(LITE3CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../lib/lite3-cpp" CACHE PATH "Path to lite3-cpp")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphe/CMakeLists.txt")
+    set(_dendron_default_lite3cpp_dir "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphe")
+else()
+    set(_dendron_default_lite3cpp_dir "${CMAKE_CURRENT_SOURCE_DIR}/../lib/lite3-cpp")
+endif()
+set(LITE3CPP_DIR "${_dendron_default_lite3cpp_dir}" CACHE PATH "Path to project_morphe (or legacy lite3-cpp)")
 if(NOT TARGET lite3-cpp)
     add_subdirectory(${LITE3CPP_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lite3-cpp EXCLUDE_FROM_ALL)
 endif()
@@ -269,6 +362,16 @@ if(DENDRON_BUILD_TESTS)
         -Wextra
     )
     add_test(NAME test_synth COMMAND test_synth)
+
+    add_executable(test_telos_wave1_parity tests/test_telos_wave1_parity.cpp)
+    target_link_libraries(test_telos_wave1_parity PRIVATE dendron_synth)
+    target_include_directories(test_telos_wave1_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_options(test_telos_wave1_parity PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_telos_wave1_parity COMMAND test_telos_wave1_parity)
 
     if(TARGET dendron_smt_z3)
         add_executable(test_smt_z3 tests/test_smt_z3.cpp)

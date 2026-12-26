@@ -1,4 +1,7 @@
 #include "dendron/schema.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -78,16 +81,26 @@ public:
     static constexpr uint64_t kPrime = 1099511628211ULL;
 
     void update_bytes(const void* data, size_t len) noexcept {
+        if (len == 0) return;
+#ifdef DENDRON_USE_TELOS
+        telos_slice_u8 sl{static_cast<const uint8_t*>(data), static_cast<int64_t>(len)};
+        hash_ = dendron_fnv1a_64_bytes(hash_, sl);
+#else
         const auto* bytes = static_cast<const uint8_t*>(data);
         for (size_t i = 0; i < len; ++i) {
             hash_ ^= static_cast<uint64_t>(bytes[i]);
             hash_ *= kPrime;
         }
+#endif
     }
 
     void update_u8(uint8_t v) noexcept {
+#ifdef DENDRON_USE_TELOS
+        hash_ = dendron_fnv1a_64_step(hash_, static_cast<uint32_t>(v));
+#else
         hash_ ^= static_cast<uint64_t>(v);
         hash_ *= kPrime;
+#endif
     }
 
     void update_u16(uint16_t v) noexcept {

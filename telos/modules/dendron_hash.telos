@@ -1,0 +1,219 @@
+(module "dendron_hash"
+  (ir_version 7)
+
+  ; Unsigned-byte DJB2 hash matching dendron::djb2_hash (include/dendron/types.hpp:42).
+  (fn "fn:dendron_djb2_hash"
+    (name "dendron_djb2_hash")
+    (export_c true)
+    (vis public)
+    (params (key (slice u8)))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (let h u32 (u32 5381))
+      (let n i64 (slice_len (var key)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let ch u32 (cast u32 (slice_index (var key) (var i))))
+          (set h (add (add (<< (var h) (u32 5)) (var h)) (var ch)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var h))))
+
+  ; Single FNV-1a 64-bit byte update matching src/core/schema.cpp:Fnv1a64.
+  (fn "fn:dendron_fnv1a_64_step"
+    (name "dendron_fnv1a_64_step")
+    (export_c true)
+    (vis public)
+    (params (hash u64) (b u32))
+    (ret u64)
+    (effects pure)
+    (body
+      (let x u64 (^ (var hash) (cast u64 (& (var b) (u32 255)))))
+      (ret (mul (var x) (u64 1099511628211)))))
+
+  ; Streaming FNV-1a 64-bit update over a byte slice.
+  (fn "fn:dendron_fnv1a_64_bytes"
+    (name "dendron_fnv1a_64_bytes")
+    (export_c true)
+    (vis public)
+    (params (init_hash u64) (data (slice u8)))
+    (ret u64)
+    (effects read_mem)
+    (body
+      (let h u64 (var init_hash))
+      (let n i64 (slice_len (var data)))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let b u64 (cast u64 (slice_index (var data) (var i))))
+          (set h (mul (^ (var h) (var b)) (u64 1099511628211)))
+          (set i (add (var i) (i64 1)))))
+      (ret (var h))))
+
+  ; Overflow-free checked i64 addition. Returns 1 on success (writing out[0]), 0 on overflow/bad out.
+  (fn "fn:dendron_checked_add_i64"
+    (name "dendron_checked_add_i64")
+    (export_c true)
+    (vis public)
+    (params (a i64) (b i64) (out (mut_slice i64)))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (if (lt (slice_len (var out)) (i64 1))
+        (then (ret (i32 0))))
+      (let max_v i64 (i64 9223372036854775807))
+      (let min_v i64 (sub (i64 -9223372036854775807) (i64 1)))
+      (if (and (gt (var b) (i64 0)) (gt (var a) (sub (var max_v) (var b))))
+        (then (ret (i32 0))))
+      (if (and (lt (var b) (i64 0)) (lt (var a) (sub (var min_v) (var b))))
+        (then (ret (i32 0))))
+      (slice_set out (i64 0) (add (var a) (var b)))
+      (ret (i32 1))))
+
+  ; Overflow-free checked i64 subtraction.
+  (fn "fn:dendron_checked_sub_i64"
+    (name "dendron_checked_sub_i64")
+    (export_c true)
+    (vis public)
+    (params (a i64) (b i64) (out (mut_slice i64)))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (if (lt (slice_len (var out)) (i64 1))
+        (then (ret (i32 0))))
+      (let max_v i64 (i64 9223372036854775807))
+      (let min_v i64 (sub (i64 -9223372036854775807) (i64 1)))
+      (if (and (lt (var b) (i64 0)) (gt (var a) (add (var max_v) (var b))))
+        (then (ret (i32 0))))
+      (if (and (gt (var b) (i64 0)) (lt (var a) (add (var min_v) (var b))))
+        (then (ret (i32 0))))
+      (slice_set out (i64 0) (sub (var a) (var b)))
+      (ret (i32 1))))
+
+  ; Overflow-free checked i64 multiplication (exact parity with src/dialects/bytecode.cpp:43).
+  (fn "fn:dendron_checked_mul_i64"
+    (name "dendron_checked_mul_i64")
+    (export_c true)
+    (vis public)
+    (params (a i64) (b i64) (out (mut_slice i64)))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (if (lt (slice_len (var out)) (i64 1))
+        (then (ret (i32 0))))
+      (if (or (eq (var a) (i64 0)) (eq (var b) (i64 0)))
+        (then
+          (slice_set out (i64 0) (i64 0))
+          (ret (i32 1))))
+      (let max_v i64 (i64 9223372036854775807))
+      (let min_v i64 (sub (i64 -9223372036854775807) (i64 1)))
+      (if (and (eq (var a) (i64 -1)) (eq (var b) (var min_v)))
+        (then (ret (i32 0))))
+      (if (and (eq (var b) (i64 -1)) (eq (var a) (var min_v)))
+        (then (ret (i32 0))))
+      (if (gt (var a) (i64 0))
+        (then
+          (if (gt (var b) (i64 0))
+            (then
+              (if (gt (var a) (div (var max_v) (var b)))
+                (then (ret (i32 0)))))
+            (else
+              (if (lt (var b) (div (var min_v) (var a)))
+                (then (ret (i32 0)))))))
+        (else
+          (if (gt (var b) (i64 0))
+            (then
+              (if (lt (var a) (div (var min_v) (var b)))
+                (then (ret (i32 0)))))
+            (else
+              (if (lt (var a) (div (var max_v) (var b)))
+                (then (ret (i32 0))))))))
+      (slice_set out (i64 0) (mul (var a) (var b)))
+      (ret (i32 1))))
+
+  ; Checked i64 division (rejects b == 0 and INT64_MIN / -1).
+  (fn "fn:dendron_checked_div_i64"
+    (name "dendron_checked_div_i64")
+    (export_c true)
+    (vis public)
+    (params (a i64) (b i64) (out (mut_slice i64)))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (if (lt (slice_len (var out)) (i64 1))
+        (then (ret (i32 0))))
+      (if (eq (var b) (i64 0))
+        (then (ret (i32 0))))
+      (let min_v i64 (sub (i64 -9223372036854775807) (i64 1)))
+      (if (and (eq (var a) (var min_v)) (eq (var b) (i64 -1)))
+        (then (ret (i32 0))))
+      (slice_set out (i64 0) (div (var a) (var b)))
+      (ret (i32 1))))
+
+  ; Checked i64 remainder (rejects b == 0 and INT64_MIN % -1).
+  (fn "fn:dendron_checked_mod_i64"
+    (name "dendron_checked_mod_i64")
+    (export_c true)
+    (vis public)
+    (params (a i64) (b i64) (out (mut_slice i64)))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (if (lt (slice_len (var out)) (i64 1))
+        (then (ret (i32 0))))
+      (if (eq (var b) (i64 0))
+        (then (ret (i32 0))))
+      (let min_v i64 (sub (i64 -9223372036854775807) (i64 1)))
+      (if (and (eq (var a) (var min_v)) (eq (var b) (i64 -1)))
+        (then (ret (i32 0))))
+      (slice_set out (i64 0) (% (var a) (var b)))
+      (ret (i32 1))))
+
+  ; Internal test wrappers
+  (fn "fn:test_add_ok"
+    (name "test_add_ok")
+    (export_c false)
+    (vis private)
+    (params (a i64) (b i64))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (let out (stack_buf i64 1) (stack_buf_zero i64 1))
+      (ret (call "fn:dendron_checked_add_i64" (var a) (var b) (buf_as_mut_slice out)))))
+
+  (fn "fn:test_mul_ok"
+    (name "test_mul_ok")
+    (export_c false)
+    (vis private)
+    (params (a i64) (b i64))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (let out (stack_buf i64 1) (stack_buf_zero i64 1))
+      (ret (call "fn:dendron_checked_mul_i64" (var a) (var b) (buf_as_mut_slice out)))))
+
+  (test "test:fnv1a_step_zero"
+    (target "fn:dendron_fnv1a_64_step")
+    (args (u64 14695981039346656037) (u32 0))
+    (expect (u64 12638153115695167455)))
+  (test "test:checked_add_overflow"
+    (target "fn:test_add_ok")
+    (args (i64 9223372036854775807) (i64 1))
+    (expect (i32 0)))
+  (test "test:checked_add_normal"
+    (target "fn:test_add_ok")
+    (args (i64 40) (i64 2))
+    (expect (i32 1)))
+  (test "test:checked_mul_overflow"
+    (target "fn:test_mul_ok")
+    (args (i64 3037000500) (i64 3037000500))
+    (expect (i32 0)))
+  (test "test:checked_mul_normal"
+    (target "fn:test_mul_ok")
+    (args (i64 -7) (i64 6))
+    (expect (i32 1))))

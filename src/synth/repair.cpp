@@ -1,5 +1,8 @@
 #include "dendron/synth.hpp"
 #include "json_writer.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -132,6 +135,11 @@ size_t prepare_edit_window(std::string_view s,
 uint32_t levenshtein_bounded(std::string_view a,
                              std::string_view b,
                              bool case_insensitive) noexcept {
+#ifdef DENDRON_USE_TELOS
+    telos_slice_u8 sa{reinterpret_cast<const uint8_t*>(a.data()), static_cast<int64_t>(a.size())};
+    telos_slice_u8 sb{reinterpret_cast<const uint8_t*>(b.data()), static_cast<int64_t>(b.size())};
+    return dendron_levenshtein_bounded(sa, sb, case_insensitive ? 1 : 0);
+#else
     std::array<char, kMaxEditLen> abuf{};
     std::array<char, kMaxEditLen> bbuf{};
     const size_t m = prepare_edit_window(a, abuf, case_insensitive);
@@ -171,6 +179,7 @@ uint32_t levenshtein_bounded(std::string_view a,
         dist += static_cast<uint32_t>(std::min<size_t>(64, len_diff));
     }
     return dist;
+#endif
 }
 
 // ============================================================================

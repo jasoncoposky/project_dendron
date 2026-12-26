@@ -1,4 +1,7 @@
 #include "dendron/synth.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include <array>
 #include <bit>
@@ -184,14 +187,30 @@ inline int decode_b64_char(unsigned char ch) noexcept {
 }  // namespace
 
 std::array<uint8_t, 32> sha256_bytes(std::span<const uint8_t> data) noexcept {
+#ifdef DENDRON_USE_TELOS
+    std::array<uint8_t, 32> out{};
+    telos_slice_u8 in_s{data.data(), static_cast<int64_t>(data.size())};
+    telos_mut_slice_u8 out_s{out.data(), 32};
+    (void)dendron_sha256(in_s, out_s);
+    return out;
+#else
     Sha256State st;
     st.update(data);
     return st.finalize();
+#endif
 }
 
 std::string sha256_hex(std::span<const uint8_t> data) {
+#ifdef DENDRON_USE_TELOS
+    std::string out(64, '\0');
+    telos_slice_u8 in_s{data.data(), static_cast<int64_t>(data.size())};
+    telos_mut_slice_u8 out_s{reinterpret_cast<uint8_t*>(out.data()), 64};
+    (void)dendron_sha256_hex(in_s, out_s);
+    return out;
+#else
     const auto digest = sha256_bytes(data);
     return bytes_to_hex(digest);
+#endif
 }
 
 std::string sha256_hex(std::string_view data) {
@@ -200,6 +219,14 @@ std::string sha256_hex(std::string_view data) {
 }
 
 std::string hmac_sha256_hex(std::span<const uint8_t> key, std::span<const uint8_t> data) {
+#ifdef DENDRON_USE_TELOS
+    std::string out(64, '\0');
+    telos_slice_u8 key_s{key.data(), static_cast<int64_t>(key.size())};
+    telos_slice_u8 data_s{data.data(), static_cast<int64_t>(data.size())};
+    telos_mut_slice_u8 out_s{reinterpret_cast<uint8_t*>(out.data()), 64};
+    (void)dendron_hmac_sha256_hex(key_s, data_s, out_s);
+    return out;
+#else
     std::array<uint8_t, 64> key_block{};
     if (key.size() > key_block.size()) {
         const auto hashed_key = sha256_bytes(key);
@@ -230,9 +257,15 @@ std::string hmac_sha256_hex(std::span<const uint8_t> key, std::span<const uint8_
     secure_zero(opad.data(), opad.size());
 
     return bytes_to_hex(mac);
+#endif
 }
 
 bool constant_time_equal(std::span<const uint8_t> a, std::span<const uint8_t> b) noexcept {
+#ifdef DENDRON_USE_TELOS
+    telos_slice_u8 sa{a.data(), static_cast<int64_t>(a.size())};
+    telos_slice_u8 sb{b.data(), static_cast<int64_t>(b.size())};
+    return dendron_constant_time_equal(sa, sb) != 0;
+#else
     if (a.size() != b.size()) {
         return false;
     }
@@ -241,6 +274,7 @@ bool constant_time_equal(std::span<const uint8_t> a, std::span<const uint8_t> b)
         diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(a[i] ^ b[i]));
     }
     return diff == 0;
+#endif
 }
 
 bool constant_time_hex_equal(std::string_view a, std::string_view b) noexcept {
@@ -250,6 +284,21 @@ bool constant_time_hex_equal(std::string_view a, std::string_view b) noexcept {
 }
 
 std::string base64_encode(std::span<const uint8_t> data) {
+#ifdef DENDRON_USE_TELOS
+    if (data.empty()) {
+        return {};
+    }
+    const size_t out_len = ((data.size() + 2u) / 3u) * 4u;
+    std::string out(out_len, '\0');
+    telos_slice_u8 in_s{data.data(), static_cast<int64_t>(data.size())};
+    telos_mut_slice_u8 out_s{reinterpret_cast<uint8_t*>(out.data()), static_cast<int64_t>(out_len)};
+    const int64_t written = dendron_base64_encode(in_s, out_s);
+    if (written < 0) {
+        return {};
+    }
+    out.resize(static_cast<size_t>(written));
+    return out;
+#else
     static constexpr char kAlphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     if (data.empty()) {
@@ -288,9 +337,27 @@ std::string base64_encode(std::span<const uint8_t> data) {
     }
 
     return out;
+#endif
 }
 
 std::optional<std::vector<uint8_t>> base64_decode(std::string_view encoded) {
+#ifdef DENDRON_USE_TELOS
+    if (encoded.empty()) {
+        return std::vector<uint8_t>{};
+    }
+    if ((encoded.size() % 4u) != 0u) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> out((encoded.size() / 4u) * 3u);
+    telos_slice_u8 in_s{reinterpret_cast<const uint8_t*>(encoded.data()), static_cast<int64_t>(encoded.size())};
+    telos_mut_slice_u8 out_s{out.data(), static_cast<int64_t>(out.size())};
+    const int64_t decoded = dendron_base64_decode(in_s, out_s);
+    if (decoded < 0) {
+        return std::nullopt;
+    }
+    out.resize(static_cast<size_t>(decoded));
+    return out;
+#else
     if (encoded.empty()) {
         return std::vector<uint8_t>{};
     }
@@ -345,6 +412,7 @@ std::optional<std::vector<uint8_t>> base64_decode(std::string_view encoded) {
     }
 
     return out;
+#endif
 }
 
 std::string Sha256IntegritySealer::seal(std::span<const uint8_t> preimage) const {
