@@ -362,30 +362,90 @@ Reference downstream integrations in the ecosystem:
 
 ## Build, Test & Benchmark
 
+### Z3-Verified Telos Core (`dendron_telos`)
+
+`project_dendron` ships a unified 14-module formally verified [Telos](https://github.com/project_telos) workspace ([telos/](telos/)) running on top of [`project_morphe`](../project_morphe) (verified Lite3 binary substrate). Every hot-path, cryptographic, validation, and wire-parsing kernel compiles through `telos ws build` (`-O3`, LTO, portable `"cpu": "generic"`) to native machine code (`libdendron_telos.a` + `dendron_telos.h`) after passing Z3 SMT verification with **0 failed VCs** and **0 diagnostics**:
+
+| Wave | Module | Responsibility | VCs Passed | Loops Proved | Slice Bounds | Telos Tests |
+|---|---|---|---:|---:|---:|---:|
+| 1 | `dendron_hash` | FNV-1a 64-bit schema fingerprinting & UTF-8 validation | 29 / 29 | 2 | 8 | 5 |
+| 1 | `dendron_match` | Linear-time bounded wildcard glob, CSV & Levenshtein edit distance | 156 / 156 | 11 | 27 | 2 |
+| 1 | `dendron_crypto` | Unrolled SHA-256, HMAC-SHA256, hex & Base64 codecs, constant-time compare | 439 / 439 | 14 | 167 | 3 |
+| 1 | `dendron_bundle_verify` | ExecutableBundle lifecycle, separation-of-duties & `ExecLimits` ceiling gate | 22 / 22 | 1 | 4 | 4 |
+| 2 | `dendron_value_pod` | Checked signed `i64` arithmetic & POD `Value` comparison/hash kernels | 18 / 18 | 2 | 4 | 4 |
+| 2 | `dendron_validator` | Flat-arena DAG DFS cycle detection, depth & node-budget validator | 86 / 86 | 4 | 46 | 1 |
+| 2 | `dendron_bc_verify` | Bytecode jump-target & instruction stream verifier | 19 / 19 | 1 | 2 | 2 |
+| 2 | `dendron_vm` | Zero-copy native `BytecodeVM` execution kernel over 24B `Value` stack | 280 / 280 | 1 | 142 | 1 |
+| 3 | `dendron_pass_kernels` | Constant-fold & `NormalizeInSets` pass kernels | 29 / 29 | 1 | 17 | 1 |
+| 3 | `dendron_bc_emit` | 8-byte little-endian bytecode instruction packer & jump patcher | 8 / 8 | 0 | 2 | 1 |
+| 3 | `dendron_lens_path` | Dotted-path splitter & segment parser for `lite3.lens@1` | 34 / 34 | 2 | 13 | 1 |
+| 3 | `dendron_active_shape` | `ActiveType` field-type & mixin-cycle shape checker | 9 / 9 | 1 | 2 | 4 |
+| 4 | `dendron_synth_policy` | Synthesis profile tier & `auto_approve_verified` policy gate | 15 / 15 | 1 | 3 | 4 |
+| 4 | `dendron_codec_wire` | Hex schema fingerprint parser & RFC-6901 JSON Pointer encoder | 13 / 13 | 1 | 4 | 3 |
+| **Total** | **14 Modules** | **100% Z3-Verified (`0` dead branches, `0` diagnostics)** | **1,157 / 1,157** | **42** | **441** | **36 / 36** |
+
+#### Release Parity Benchmarks (Telos + Morphe vs. Pure C++ `-O3`)
+
+5-trial interleaved Release (`-O3`, portable `"cpu": "generic"`, LTO) comparison of `DENDRON_USE_TELOS=ON` (with `MORPHE_USE_TELOS=ON`) against the pure-C++ baseline (`DENDRON_USE_TELOS=OFF -DLITE3CPP_USE_TELOS=OFF`):
+
+| Benchmark | Pure C++ (med) | Telos + Morphe (med) | Speedup |
+|---|---:|---:|---:|
+| `bench_pep_policy` | 262.40 ns | 259.80 ns | **1.01x** |
+| `bench_pep_policy_vm` | 229.90 ns | 238.40 ns | 0.96x |
+| `bench_genquery_rows` | 102.60 ns | 100.10 ns | **1.02x** |
+| `bench_genquery_rows_vm` | 98.20 ns | 102.30 ns | 0.96x |
+| `bench_arith_loop_64` | 2284.70 ns | 2289.90 ns | **1.00x** |
+| `bench_arith_loop_64_vm` | 1273.80 ns | 1183.70 ns | **1.08x** |
+| `bench_codec_encode_l3` | 16.78 us | 12.49 us | **1.34x** |
+| `codec_dec_spans` | 44.56 us | 47.41 us | 0.94x |
+| `codec_dec_val_spans` | 50.16 us | 52.96 us | 0.95x |
+| `codec_dec_nospan` | 37.37 us | 40.21 us | 0.93x |
+| `codec_dec_val_nospan` | 42.77 us | 44.03 us | 0.97x |
+| `bench_lens_projection` | 605.80 ns | 581.00 ns | **1.04x** |
+| `bench_lens_redaction` | 685.40 ns | 703.70 ns | 0.97x |
+| `bench_lens_migration` | 1033.70 ns | 1004.50 ns | **1.03x** |
+| `bench_sha256_4kb` | 24.36 us | 21.17 us | **1.15x** |
+| `bench_hmac_sha256_1kb` | 7.19 us | 6.54 us | **1.10x** |
+| `bench_base64_1kb_rt` | 5.52 us | 4.24 us | **1.30x** |
+| **Geomean (17 benchmarks)** | | | **1.039x** |
+
+### Building
+
 ```bash
-cmake -S . -B build_rel -DCMAKE_BUILD_TYPE=Release \
-  -DDENDRON_ENABLE_LTO=ON -DDENDRON_ENABLE_NATIVE_ARCH=ON
+# Default Release build (auto-enables DENDRON_USE_TELOS=ON when telos binary is present)
+cmake -S . -B build_rel -DCMAKE_BUILD_TYPE=Release
 cmake --build build_rel -j
 ctest --test-dir build_rel --output-on-failure
 ./build_rel/bench_dendron
+
+# Pure C++ bootstrap / fallback build (no Telos required)
+cmake -S . -B build_notelos -DCMAKE_BUILD_TYPE=Release \
+  -DDENDRON_USE_TELOS=OFF -DLITE3CPP_USE_TELOS=OFF
+cmake --build build_notelos -j
+ctest --test-dir build_notelos --output-on-failure
 ```
 
 ### Key CMake Options
-- `-DLITE3CPP_DIR=/path/to/lite3-cpp` — override sibling `lite3-cpp` path (default: `../lib/lite3-cpp`).
+- `-DLITE3CPP_DIR=/path/to/project_morphe` — override sibling Lite3 / Morphe substrate path (auto-resolves `../project_morphe`, falling back to `../lib/lite3-cpp`).
+- `-DDENDRON_USE_TELOS=AUTO|ON|OFF` — enable/disable the 14-module Z3-verified `dendron_telos` kernel library (default `AUTO`; automatically resolves to `OFF` whenever `LITE3CPP_USE_TELOS=OFF` is forced by bootstrap-embedding parents like `project_telos` or `project_insight`).
 - `-DDENDRON_ENABLE_Z3=ON|OFF` — enable/disable optional Z3 libraries (`dendron_smt_z3`, `dendron_active_z3`, `dendron_synth_z3`; default `ON`, auto-detected via `z3++.h` / `libz3`).
 - `-DDENDRON_BUILD_CLI=ON|OFF` — build standalone `dendron-synth` CLI/MCP server (default `ON` for top-level builds, `OFF` when embedded via `add_subdirectory`).
 - `-DDENDRON_BUILD_TESTS=ON|OFF` — build test suites, demos, and benchmarks (default `ON` for top-level builds).
 
-### Test Coverage (18/18 CTest Suites Passing)
+### Test Coverage (22/22 CTest Suites Passing in Both `ON` and `OFF` Modes)
 - Core & VM: `test_value_and_ir`, `test_schema`, `test_validator`, `test_passes`, `test_engine`, `test_zero_alloc`, `test_bytecode`
 - Lite3 Codecs, Lenses & Active Objects: `test_codec_lite3`, `test_lens_lite3`, `test_active_lite3`
 - Synthesis & CLI/MCP: `test_synth` (23 tests), `test_synth_cli` (8 subprocess & `--stdio` MCP tests)
+- Telos Differential Parity: `test_telos_wave1_parity`, `test_telos_wave2_parity`, `test_telos_wave3_parity`, `test_telos_wave4_parity`
 - Optional Z3 Verification: `test_smt_z3`, `test_active_z3`, `test_synth_z3` (13 tests)
 - Reference Demos: `pep_policy_demo`, `genquery_demo`, `smt_lowering_demo`
 
 ---
 
 ## Documentation
+
+- **Telos Port & Morphe Substrate Design Spec**: [docs/superpowers/specs/2026-12-26-dendron-telos-port-design.md](docs/superpowers/specs/2026-12-26-dendron-telos-port-design.md)
+- **Telos Port 4-Wave Implementation Plan**: [docs/superpowers/plans/2026-12-26-dendron-telos-port.md](docs/superpowers/plans/2026-12-26-dendron-telos-port.md)
 
 - **Active-Data Substrate Vision & 5-Direction Roadmap (5/5 Delivered)**: [docs/research/2026-12-18-active-data-substrate-vision.md](docs/research/2026-12-18-active-data-substrate-vision.md)
 - **Direction #5 Design Spec (Agent-Safe Executable Synthesis)**: [docs/superpowers/specs/2026-12-20-agent-safe-synthesis-design.md](docs/superpowers/specs/2026-12-20-agent-safe-synthesis-design.md)
