@@ -38,6 +38,22 @@
     {
       "name": "dendron_vm",
       "path": "modules/dendron_vm.telos"
+    },
+    {
+      "name": "dendron_pass_kernels",
+      "path": "modules/dendron_pass_kernels.telos"
+    },
+    {
+      "name": "dendron_bc_emit",
+      "path": "modules/dendron_bc_emit.telos"
+    },
+    {
+      "name": "dendron_lens_path",
+      "path": "modules/dendron_lens_path.telos"
+    },
+    {
+      "name": "dendron_active_shape",
+      "path": "modules/dendron_active_shape.telos"
     }
   ],
   "schema_version": 1,

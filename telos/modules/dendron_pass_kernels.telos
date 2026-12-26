@@ -1,0 +1,150 @@
+(module "dendron_pass_kernels"
+  (ir_version 7)
+
+  (import "dendron_hash" (as "h"))
+  (import "dendron_value_pod" (as "vp"))
+
+  ; Pure constant-folding evaluator for unary POD ops:
+  ;   op_kind: 0 = core.logic.not, 1 = core.arith.neg
+  ; Returns 1 if folded (writing out_tag[0], out_w0[0]), 0 if not foldable / overflow.
+  (fn "fn:dendron_fold_unary_pod"
+    (name "dendron_fold_unary_pod")
+    (export_c true)
+    (vis public)
+    (params (op_kind i32) (tag u32) (w0 u64) (out_tag (mut_slice u32)) (out_w0 (mut_slice u64)))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (if (or (lt (slice_len (var out_tag)) (i64 1)) (lt (slice_len (var out_w0)) (i64 1)))
+        (then (ret (i32 0))))
+      (if (eq (var op_kind) (i32 0))
+        (then
+          (if (neq (var tag) (u32 1)) (then (ret (i32 0))))
+          (let res u64 (u64 1))
+          (if (neq (& (var w0) (u64 255)) (u64 0)) (then (set res (u64 0))))
+          (slice_set out_tag (i64 0) (u32 1))
+          (slice_set out_w0 (i64 0) (var res))
+          (ret (i32 1))))
+      (if (eq (var op_kind) (i32 1))
+        (then
+          (if (eq (var tag) (u32 2))
+            (then
+              (let v i64 (cast i64 (var w0)))
+              (let min_i64 i64 (sub (i64 -9223372036854775807) (i64 1)))
+              (if (eq (var v) (var min_i64)) (then (ret (i32 0))))
+              (slice_set out_tag (i64 0) (u32 2))
+              (slice_set out_w0 (i64 0) (cast u64 (sub (i64 0) (var v))))
+              (ret (i32 1))))
+          (if (eq (var tag) (u32 3))
+            (then
+              (let fv f64 (bitcast f64 (var w0)))
+              (slice_set out_tag (i64 0) (u32 3))
+              (slice_set out_w0 (i64 0) (bitcast u64 (sub (f64 0.0) (var fv))))
+              (ret (i32 1))))))
+      (ret (i32 0))))
+
+  ; Pure constant-folding evaluator for binary POD ops:
+  ;   op_kind: 0=Add, 1=Sub, 2=Mul, 3=Div, 4=Eq, 5=Neq, 6=Lt, 7=Lte, 8=Gt, 9=Gte
+  (fn "fn:dendron_fold_binary_pod"
+    (name "dendron_fold_binary_pod")
+    (export_c true)
+    (vis public)
+    (params
+      (op_kind i32)
+      (ta u32) (a0 u64)
+      (tb u32) (b0 u64)
+      (out_tag (mut_slice u32)) (out_w0 (mut_slice u64)))
+    (ret i32)
+    (effects write_mem)
+    (body
+      (if (or (lt (slice_len (var out_tag)) (i64 1)) (lt (slice_len (var out_w0)) (i64 1)))
+        (then (ret (i32 0))))
+      (if (and (gte (var op_kind) (i32 4)) (lte (var op_kind) (i32 9)))
+        (then
+          (let r i32 (call "vp::fn:dendron_pod_compare_scalar" (var ta) (var a0) (var tb) (var b0) (sub (var op_kind) (i32 4))))
+          (if (lt (var r) (i32 0)) (then (ret (i32 0))))
+          (slice_set out_tag (i64 0) (u32 1))
+          (slice_set out_w0 (i64 0) (cast u64 (var r)))
+          (ret (i32 1))))
+      ; Arithmetic ops 0..3
+      (if (and (eq (var ta) (u32 2)) (eq (var tb) (u32 2)))
+        (then
+          (let tmp (stack_buf i64 1) (stack_buf_zero i64 1))
+          (let va i64 (cast i64 (var a0)))
+          (let vb i64 (cast i64 (var b0)))
+          (let ok i32 (i32 0))
+          (if (eq (var op_kind) (i32 0)) (then (set ok (call "h::fn:dendron_checked_add_i64" (var va) (var vb) (buf_as_mut_slice tmp)))))
+          (if (eq (var op_kind) (i32 1)) (then (set ok (call "h::fn:dendron_checked_sub_i64" (var va) (var vb) (buf_as_mut_slice tmp)))))
+          (if (eq (var op_kind) (i32 2)) (then (set ok (call "h::fn:dendron_checked_mul_i64" (var va) (var vb) (buf_as_mut_slice tmp)))))
+          (if (eq (var op_kind) (i32 3)) (then (set ok (call "h::fn:dendron_checked_div_i64" (var va) (var vb) (buf_as_mut_slice tmp)))))
+          (if (eq (var ok) (i32 0)) (then (ret (i32 0))))
+          (slice_set out_tag (i64 0) (u32 2))
+          (slice_set out_w0 (i64 0) (cast u64 (slice_index (buf_as_slice tmp) (i64 0))))
+          (ret (i32 1))))
+      (if (and (or (eq (var ta) (u32 2)) (eq (var ta) (u32 3)))
+               (or (eq (var tb) (u32 2)) (eq (var tb) (u32 3))))
+        (then
+          (let fa f64 (bitcast f64 (var a0)))
+          (if (eq (var ta) (u32 2)) (then (set fa (cast f64 (cast i64 (var a0))))))
+          (let fb f64 (bitcast f64 (var b0)))
+          (if (eq (var tb) (u32 2)) (then (set fb (cast f64 (cast i64 (var b0))))))
+          (let fr f64 (f64 0.0))
+          (if (eq (var op_kind) (i32 0)) (then (set fr (add (var fa) (var fb)))))
+          (if (eq (var op_kind) (i32 1)) (then (set fr (sub (var fa) (var fb)))))
+          (if (eq (var op_kind) (i32 2)) (then (set fr (mul (var fa) (var fb)))))
+          (if (eq (var op_kind) (i32 3))
+            (then
+              (if (eq (var fb) (f64 0.0)) (then (ret (i32 0))))
+              (set fr (div (var fa) (var fb)))))
+          (slice_set out_tag (i64 0) (u32 3))
+          (slice_set out_w0 (i64 0) (bitcast u64 (var fr)))
+          (ret (i32 1))))
+      (ret (i32 0))))
+
+  ; In-place deduplication of a sorted i64 slice. Returns new length (0 <= result <= len(vals)).
+  (fn "fn:dendron_dedup_sorted_i64"
+    (name "dendron_dedup_sorted_i64")
+    (export_c true)
+    (vis public)
+    (params (vals (mut_slice i64)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (ensures (and (gte (var result) (i64 0)) (lte (var result) (slice_len (var vals)))))
+    (body
+      (let n i64 (slice_len (var vals)))
+      (if (lte (var n) (i64 1))
+        (then (ret (var n))))
+      (let w i64 (i64 1))
+      (let r i64 (i64 1))
+      (while (lt (var r) (var n))
+        (invariant (and (and (gte (var r) (i64 1)) (lte (var r) (var n)))
+                        (and (gte (var w) (i64 1)) (lte (var w) (var r)))))
+        (decreases (sub (var n) (var r)))
+        (body
+          (let cur i64 (slice_index (var vals) (var r)))
+          (let prev i64 (slice_index (var vals) (sub (var w) (i64 1))))
+          (if (neq (var cur) (var prev))
+            (then
+              (slice_set vals (var w) (var cur))
+              (set w (add (var w) (i64 1)))))
+          (set r (add (var r) (i64 1)))))
+      (ret (var w))))
+
+  (fn "fn:test_fold_add"
+    (name "test_fold_add")
+    (export_c false)
+    (vis private)
+    (params)
+    (ret i64)
+    (effects write_mem)
+    (body
+      (let ot (stack_buf u32 1) (stack_buf_zero u32 1))
+      (let ow (stack_buf u64 1) (stack_buf_zero u64 1))
+      (let ok i32 (call "fn:dendron_fold_binary_pod" (i32 0) (u32 2) (u64 19) (u32 2) (u64 23) (buf_as_mut_slice ot) (buf_as_mut_slice ow)))
+      (if (neq (var ok) (i32 1)) (then (ret (i64 -1))))
+      (ret (cast i64 (slice_index (buf_as_slice ow) (i64 0))))))
+
+  (test "test:fold_add_19_23"
+    (target "fn:test_fold_add")
+    (args)
+    (expect (i64 42))))

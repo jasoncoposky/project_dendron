@@ -1,0 +1,129 @@
+(module "dendron_lens_path"
+  (ir_version 7)
+
+  (import "dendron_hash" (as "h"))
+
+  ; Zero-allocation single-pass dotted-path tokenizer & DJB2 key-hash precomputer.
+  ; Rejects empty paths, leading/trailing dots, empty segments ("a..b"), or > max_segs.
+  ; Returns segment count (>= 1) on success, or -1 on invalid path / capacity exceeded.
+  (fn "fn:dendron_lens_split_path"
+    (name "dendron_lens_split_path")
+    (export_c true)
+    (vis public)
+    (params
+      (path (slice u8))
+      (seg_offsets (mut_slice u32))
+      (seg_lengths (mut_slice u32))
+      (seg_hashes (mut_slice u32))
+      (max_segs u32))
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (let n i64 (slice_len (var path)))
+      (if (or (eq (var n) (i64 0)) (gt (var n) (i64 65535)))
+        (then (ret (i32 -1))))
+      (let cap i64 (cast i64 (var max_segs)))
+      (if (or (lt (var cap) (i64 1))
+              (or (lt (slice_len (var seg_offsets)) (var cap))
+                  (or (lt (slice_len (var seg_lengths)) (var cap))
+                      (lt (slice_len (var seg_hashes)) (var cap)))))
+        (then (ret (i32 -1))))
+      (let seg_cnt i64 (i64 0))
+      (let seg_start i64 (i64 0))
+      (let seg_hash u32 (u32 5381))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant
+          (and
+            (and (gte (var i) (i64 0)) (lte (var i) (var n)))
+            (and (and (gte (var seg_start) (i64 0)) (lte (var seg_start) (var i)))
+                 (and (gte (var seg_cnt) (i64 0)) (lte (var seg_cnt) (var cap))))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let ch u32 (cast u32 (slice_index (var path) (var i))))
+          (if (eq (var ch) (u32 46))
+            (then
+              (let slen i64 (sub (var i) (var seg_start)))
+              (if (eq (var slen) (i64 0))
+                (then (ret (i32 -1))))
+              (if (gte (var seg_cnt) (var cap))
+                (then (ret (i32 -1))))
+              (slice_set seg_offsets (var seg_cnt) (cast u32 (var seg_start)))
+              (slice_set seg_lengths (var seg_cnt) (cast u32 (var slen)))
+              (slice_set seg_hashes (var seg_cnt) (var seg_hash))
+              (set seg_cnt (add (var seg_cnt) (i64 1)))
+              (set seg_start (add (var i) (i64 1)))
+              (set seg_hash (u32 5381)))
+            (else
+              (set seg_hash (add (add (<< (var seg_hash) (u32 5)) (var seg_hash)) (var ch)))))
+          (set i (add (var i) (i64 1)))))
+      ; Final trailing segment
+      (let last_len i64 (sub (var n) (var seg_start)))
+      (if (eq (var last_len) (i64 0))
+        (then (ret (i32 -1))))
+      (if (gte (var seg_cnt) (var cap))
+        (then (ret (i32 -1))))
+      (slice_set seg_offsets (var seg_cnt) (cast u32 (var seg_start)))
+      (slice_set seg_lengths (var seg_cnt) (cast u32 (var last_len)))
+      (slice_set seg_hashes (var seg_cnt) (var seg_hash))
+      (set seg_cnt (add (var seg_cnt) (i64 1)))
+      (ret (cast i32 (var seg_cnt)))))
+
+  ; Bounds-proven string redaction masker: keeps first keep_prefix bytes and last keep_suffix
+  ; bytes, replacing interior bytes with mask_ch. Returns bytes written or -1 if out_buf too small.
+  (fn "fn:dendron_lens_mask_string"
+    (name "dendron_lens_mask_string")
+    (export_c true)
+    (vis public)
+    (params
+      (in_str (slice u8))
+      (keep_prefix u32)
+      (keep_suffix u32)
+      (mask_ch u32)
+      (out_buf (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let n i64 (slice_len (var in_str)))
+      (if (lt (slice_len (var out_buf)) (var n))
+        (then (ret (i64 -1))))
+      (let kp i64 (cast i64 (var keep_prefix)))
+      (let ks i64 (cast i64 (var keep_suffix)))
+      (let suf_start i64 (i64 0))
+      (if (lt (var ks) (var n))
+        (then (set suf_start (sub (var n) (var ks)))))
+      (let mch u8 (cast u8 (& (var mask_ch) (u32 255))))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (if (or (lt (var i) (var kp)) (gte (var i) (var suf_start)))
+            (then (slice_set out_buf (var i) (slice_index (var in_str) (var i))))
+            (else (slice_set out_buf (var i) (var mch))))
+          (set i (add (var i) (i64 1)))))
+      (ret (var n))))
+
+  ; Smoke test: "a.b" splits into 2 segments
+  (fn "fn:test_split_ab"
+    (name "test_split_ab")
+    (export_c false)
+    (vis private)
+    (params)
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (let p (stack_buf u8 3) (stack_buf_zero u8 3))
+      (slice_set p (i64 0) (cast u8 (u32 97)))
+      (slice_set p (i64 1) (cast u8 (u32 46)))
+      (slice_set p (i64 2) (cast u8 (u32 98)))
+      (let ofs (stack_buf u32 4) (stack_buf_zero u32 4))
+      (let len (stack_buf u32 4) (stack_buf_zero u32 4))
+      (let hsh (stack_buf u32 4) (stack_buf_zero u32 4))
+      (ret (call "fn:dendron_lens_split_path"
+        (buf_as_slice p) (buf_as_mut_slice ofs) (buf_as_mut_slice len) (buf_as_mut_slice hsh) (u32 4)))))
+
+  (test "test:split_a_dot_b"
+    (target "fn:test_split_ab")
+    (args)
+    (expect (i32 2))))

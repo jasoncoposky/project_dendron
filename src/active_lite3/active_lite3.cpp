@@ -1,4 +1,7 @@
 #include "dendron/active_lite3.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include "dendron/dialects.hpp"
 #include "dendron/pass.hpp"
@@ -1861,6 +1864,24 @@ ActiveValidationResult ActiveType::validate_shape(lite3cpp::BufferView view) con
 
             // Int64 bounds
             if (vv.type == Type::Int64) {
+#ifdef DENDRON_USE_TELOS
+                const int32_t ir = dendron_active_check_i64_range(
+                    vv.scalar.i64,
+                    cf.spec.min_i64.has_value() ? 1 : 0,
+                    cf.spec.min_i64.value_or(0),
+                    cf.spec.max_i64.has_value() ? 1 : 0,
+                    cf.spec.max_i64.value_or(0));
+                if (ir == 1) {
+                    return ActiveValidationResult{
+                        false, ErrorCode::DomainValidationFailed, cf.spec.name,
+                        "Int64 value below min_i64"};
+                }
+                if (ir == 2) {
+                    return ActiveValidationResult{
+                        false, ErrorCode::DomainValidationFailed, cf.spec.name,
+                        "Int64 value above max_i64"};
+                }
+#else
                 if (cf.spec.min_i64.has_value() && vv.scalar.i64 < *cf.spec.min_i64) {
                     return ActiveValidationResult{
                         false,
@@ -1877,6 +1898,7 @@ ActiveValidationResult ActiveType::validate_shape(lite3cpp::BufferView view) con
                         "Int64 value above max_i64",
                     };
                 }
+#endif
             }
 
             // Float64 bounds (also applies to Int64 promoted to double for kTypeFloat64 / kTypeAny)
@@ -1884,6 +1906,29 @@ ActiveValidationResult ActiveType::validate_shape(lite3cpp::BufferView view) con
                 (vv.type == Type::Float64 || vv.type == Type::Int64)) {
                 const double d =
                     (vv.type == Type::Float64) ? vv.scalar.f64 : static_cast<double>(vv.scalar.i64);
+#ifdef DENDRON_USE_TELOS
+                const int32_t fr = dendron_active_check_f64_range(
+                    d,
+                    cf.spec.min_f64.has_value() ? 1 : 0,
+                    cf.spec.min_f64.value_or(0.0),
+                    cf.spec.max_f64.has_value() ? 1 : 0,
+                    cf.spec.max_f64.value_or(0.0));
+                if (fr == 3) {
+                    return ActiveValidationResult{
+                        false, ErrorCode::DomainValidationFailed, cf.spec.name,
+                        "Float64 value is NaN"};
+                }
+                if (fr == 1) {
+                    return ActiveValidationResult{
+                        false, ErrorCode::DomainValidationFailed, cf.spec.name,
+                        "Float64 value below min_f64"};
+                }
+                if (fr == 2) {
+                    return ActiveValidationResult{
+                        false, ErrorCode::DomainValidationFailed, cf.spec.name,
+                        "Float64 value above max_f64"};
+                }
+#else
                 if (std::isnan(d)) {
                     return ActiveValidationResult{
                         false,
@@ -1908,6 +1953,7 @@ ActiveValidationResult ActiveType::validate_shape(lite3cpp::BufferView view) con
                         "Float64 value above max_f64",
                     };
                 }
+#endif
             }
         }
 

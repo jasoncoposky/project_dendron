@@ -1,0 +1,126 @@
+(module "dendron_active_shape"
+  (ir_version 7)
+
+  ; Exact compatibility check between Dendron TypeId and lite3cpp::Type tag.
+  ; Dendron TypeId: 1=Any, 2=Bool, 3=Int64, 4=Float64, 5=String, 6=Bytes, 7=List, 8=Map
+  ; lite3cpp::Type: 0=Null, 1=Bool, 2=Int64, 3=Float64, 4=Bytes, 5=String, 6=Object, 7=Array, 8=Invalid
+  ; Matches src/active_lite3/active_lite3.cpp:1789-1837 (note Float64 accepts Float64 or Int64).
+  (fn "fn:dendron_active_type_compatible"
+    (name "dendron_active_type_compatible")
+    (export_c true)
+    (vis public)
+    (params (expected_type_id u32) (lite3_type_tag u32))
+    (ret i32)
+    (effects pure)
+    (body
+      (if (eq (var expected_type_id) (u32 1))
+        (then
+          (if (lte (var lite3_type_tag) (u32 7)) (then (ret (i32 1))))
+          (ret (i32 0))))
+      (if (eq (var expected_type_id) (u32 2))
+        (then (if (eq (var lite3_type_tag) (u32 1)) (then (ret (i32 1))) (else (ret (i32 0))))))
+      (if (eq (var expected_type_id) (u32 3))
+        (then (if (eq (var lite3_type_tag) (u32 2)) (then (ret (i32 1))) (else (ret (i32 0))))))
+      (if (eq (var expected_type_id) (u32 4))
+        (then (if (or (eq (var lite3_type_tag) (u32 3)) (eq (var lite3_type_tag) (u32 2))) (then (ret (i32 1))) (else (ret (i32 0))))))
+      (if (eq (var expected_type_id) (u32 5))
+        (then (if (eq (var lite3_type_tag) (u32 5)) (then (ret (i32 1))) (else (ret (i32 0))))))
+      (if (eq (var expected_type_id) (u32 6))
+        (then (if (eq (var lite3_type_tag) (u32 4)) (then (ret (i32 1))) (else (ret (i32 0))))))
+      (if (eq (var expected_type_id) (u32 7))
+        (then (if (eq (var lite3_type_tag) (u32 7)) (then (ret (i32 1))) (else (ret (i32 0))))))
+      (if (eq (var expected_type_id) (u32 8))
+        (then (if (eq (var lite3_type_tag) (u32 6)) (then (ret (i32 1))) (else (ret (i32 0))))))
+      (ret (i32 0))))
+
+  ; Int64 inclusive range check: returns 0=ok, 1=below min_i64, 2=above max_i64.
+  (fn "fn:dendron_active_check_i64_range"
+    (name "dendron_active_check_i64_range")
+    (export_c true)
+    (vis public)
+    (params (val i64) (has_min i32) (min_v i64) (has_max i32) (max_v i64))
+    (ret i32)
+    (effects pure)
+    (body
+      (if (and (neq (var has_min) (i32 0)) (lt (var val) (var min_v)))
+        (then (ret (i32 1))))
+      (if (and (neq (var has_max) (i32 0)) (gt (var val) (var max_v)))
+        (then (ret (i32 2))))
+      (ret (i32 0))))
+
+  ; Float64 inclusive range check (fail-closed on NaN):
+  ; returns 0=ok, 1=below min_f64, 2=above max_f64, 3=NaN.
+  (fn "fn:dendron_active_check_f64_range"
+    (name "dendron_active_check_f64_range")
+    (export_c true)
+    (vis public)
+    (params (val f64) (has_min i32) (min_v f64) (has_max i32) (max_v f64))
+    (ret i32)
+    (effects pure)
+    (body
+      (if (neq (var val) (var val))
+        (then (ret (i32 3))))
+      (if (and (neq (var has_min) (i32 0)) (lt (var val) (var min_v)))
+        (then (ret (i32 1))))
+      (if (and (neq (var has_max) (i32 0)) (gt (var val) (var max_v)))
+        (then (ret (i32 2))))
+      (ret (i32 0))))
+
+  ; Exact bytewise equality helper for type/version tag checks.
+  (fn "fn:bytes_equal"
+    (name "bytes_equal")
+    (export_c false)
+    (vis private)
+    (params (a (slice u8)) (b (slice u8)))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (let na i64 (slice_len (var a)))
+      (let nb i64 (slice_len (var b)))
+      (if (neq (var na) (var nb)) (then (ret (i32 0))))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var na))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var na))))
+        (decreases (sub (var na) (var i)))
+        (body
+          (if (neq (cast u32 (slice_index (var a) (var i)))
+                   (cast u32 (slice_index (var b) (var i))))
+            (then (ret (i32 0))))
+          (set i (add (var i) (i64 1)))))
+      (ret (i32 1))))
+
+  ; Verifies Active Object __type tag and version match expected values.
+  (fn "fn:dendron_active_check_version_tag"
+    (name "dendron_active_check_version_tag")
+    (export_c true)
+    (vis public)
+    (params
+      (doc_type (slice u8))
+      (expected_type (slice u8))
+      (doc_ver (slice u8))
+      (expected_ver (slice u8)))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (if (eq (call "fn:bytes_equal" (var doc_type) (var expected_type)) (i32 0))
+        (then (ret (i32 0))))
+      (if (eq (call "fn:bytes_equal" (var doc_ver) (var expected_ver)) (i32 0))
+        (then (ret (i32 0))))
+      (ret (i32 1))))
+
+  (test "test:f64_accepts_i64"
+    (target "fn:dendron_active_type_compatible")
+    (args (u32 4) (u32 2))
+    (expect (i32 1)))
+  (test "test:i64_rejects_f64"
+    (target "fn:dendron_active_type_compatible")
+    (args (u32 3) (u32 3))
+    (expect (i32 0)))
+  (test "test:i64_range_below_min"
+    (target "fn:dendron_active_check_i64_range")
+    (args (i64 -5) (i32 1) (i64 0) (i32 1) (i64 100))
+    (expect (i32 1)))
+  (test "test:i64_range_ok"
+    (target "fn:dendron_active_check_i64_range")
+    (args (i64 42) (i32 1) (i64 0) (i32 1) (i64 100))
+    (expect (i32 0))))

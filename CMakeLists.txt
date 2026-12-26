@@ -384,6 +384,16 @@ if(DENDRON_BUILD_TESTS)
     )
     add_test(NAME test_telos_wave2_parity COMMAND test_telos_wave2_parity)
 
+    add_executable(test_telos_wave3_parity tests/test_telos_wave3_parity.cpp)
+    target_link_libraries(test_telos_wave3_parity PRIVATE dendron_active_lite3)
+    target_include_directories(test_telos_wave3_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_options(test_telos_wave3_parity PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_telos_wave3_parity COMMAND test_telos_wave3_parity)
+
     if(TARGET dendron_smt_z3)
         add_executable(test_smt_z3 tests/test_smt_z3.cpp)
         target_link_libraries(test_smt_z3 PRIVATE dendron_smt_z3)

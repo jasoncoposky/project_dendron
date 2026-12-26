@@ -1,4 +1,7 @@
 #include "dendron/pass.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -57,20 +60,31 @@ bool ptr_in_range(const void* ptr, size_t len, const void* range_begin, const vo
 }
 
 bool checked_add_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+#ifdef DENDRON_USE_TELOS
+    return dendron_checked_add_i64(a, b, telos_mut_slice_i64{&out, 1}) != 0;
+#else
     if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) return false;
     if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) return false;
     out = a + b;
     return true;
+#endif
 }
 
 bool checked_sub_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+#ifdef DENDRON_USE_TELOS
+    return dendron_checked_sub_i64(a, b, telos_mut_slice_i64{&out, 1}) != 0;
+#else
     if (b < 0 && a > std::numeric_limits<int64_t>::max() + b) return false;
     if (b > 0 && a < std::numeric_limits<int64_t>::min() + b) return false;
     out = a - b;
     return true;
+#endif
 }
 
 bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+#ifdef DENDRON_USE_TELOS
+    return dendron_checked_mul_i64(a, b, telos_mut_slice_i64{&out, 1}) != 0;
+#else
     if (a == 0 || b == 0) {
         out = 0;
         return true;
@@ -92,6 +106,7 @@ bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) noexcept {
     }
     out = a * b;
     return true;
+#endif
 }
 
 // ============================================================================

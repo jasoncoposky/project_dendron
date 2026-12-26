@@ -1,0 +1,45 @@
+(module "dendron_bc_emit"
+  (ir_version 7)
+
+  ; Packs a dendron::Instruction (op, flags, a, b) into its canonical little-endian 64-bit word.
+  (fn "fn:dendron_bc_pack_instr"
+    (name "dendron_bc_pack_instr")
+    (export_c true)
+    (vis public)
+    (params (op u32) (flags u32) (a u32) (b u32))
+    (ret u64)
+    (effects pure)
+    (body
+      (let w0 u64 (& (cast u64 (var op)) (u64 255)))
+      (let w1 u64 (<< (& (cast u64 (var flags)) (u64 255)) (u64 8)))
+      (let w2 u64 (<< (& (cast u64 (var a)) (u64 65535)) (u64 16)))
+      (let w3 u64 (<< (cast u64 (var b)) (u64 32)))
+      (ret (| (| (var w0) (var w1)) (| (var w2) (var w3))))))
+
+  ; Bounds-verified jump target patcher on packed 8-byte instruction stream.
+  ; Patches the upper 32 bits (`b` field) of code[jump_pc] to `target_pc`.
+  ; Returns 1 on success, 0 if jump_pc >= code_len or target_pc > code_len.
+  (fn "fn:dendron_bc_patch_jump"
+    (name "dendron_bc_patch_jump")
+    (export_c true)
+    (vis public)
+    (params (code_bytes (mut_slice u8)) (jump_pc u32) (target_pc u32))
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (let nbytes i64 (slice_len (var code_bytes)))
+      (let n_ins i64 (>> (var nbytes) (i64 3)))
+      (let jpc i64 (cast i64 (var jump_pc)))
+      (let tpc i64 (cast i64 (var target_pc)))
+      (if (or (gte (var jpc) (var n_ins)) (gt (var tpc) (var n_ins)))
+        (then (ret (i32 0))))
+      (let ofs i64 (<< (var jpc) (i64 3)))
+      (let raw u64 (slice_load_u64_le (var code_bytes) (var ofs)))
+      (let patched u64 (| (& (var raw) (u64 4294967295)) (<< (cast u64 (var target_pc)) (u64 32))))
+      (slice_store_u64_le code_bytes (var ofs) (var patched))
+      (ret (i32 1))))
+
+  (test "test:pack_jmp_target_7"
+    (target "fn:dendron_bc_pack_instr")
+    (args (u32 31) (u32 0) (u32 0) (u32 7))
+    (expect (u64 30064771103))))
