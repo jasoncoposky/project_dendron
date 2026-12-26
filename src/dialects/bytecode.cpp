@@ -937,6 +937,275 @@ struct LoopFrame {
     uint32_t end_ip = 0;
 };
 
+#ifdef DENDRON_USE_TELOS
+[[gnu::noinline]] ExecResult run_pure_telos_vm(const BytecodeProgram& prog,
+                                               EvalFrame& frame,
+                                               Value* inline_slots,
+                                               uint16_t& max_inline_used,
+                                               ExecLimits limits,
+                                               const AsyncScheduler* scheduler) noexcept {
+    static_assert(sizeof(Value) == 24, "dendron_vm assumes 24-byte Value");
+    static_assert(EvalFrame::kInlineSlots == 16, "dendron_vm assumes 16 inline frame slots");
+
+    const Instruction* const code = prog.code.data();
+    const Value* const constants = prog.constants.data();
+    const uint32_t max_steps = limits.max_steps;
+    const uint32_t max_loop_iters = limits.max_loop_iterations;
+
+    alignas(Value) unsigned char stack_storage[sizeof(Value) * kMaxVmStack];
+    Value* const stack_base = reinterpret_cast<Value*>(stack_storage);
+    Value* sp = stack_base;
+
+    alignas(LoopFrame) unsigned char loop_storage[sizeof(LoopFrame) * kMaxVmLoops];
+    LoopFrame* const loop_base = reinterpret_cast<LoopFrame*>(loop_storage);
+    LoopFrame* const loop_end = loop_base + kMaxVmLoops;
+    LoopFrame* lp = loop_base;
+
+    const Instruction* pc = code;
+    uint32_t steps_left = max_steps;
+
+    auto cleanup = [&]() noexcept {
+        while (sp > stack_base) { (--sp)->~Value(); }
+        while (lp > loop_base) { (--lp)->~LoopFrame(); }
+    };
+    auto make_error = [&](ErrorCode err, const Instruction* err_pc) noexcept -> ExecResult {
+        cleanup();
+        ExecResult res;
+        res.signal = ExecSignal::Error;
+        res.error = err;
+        const size_t err_ip = static_cast<size_t>(err_pc - code);
+        res.error_node = (err_ip < prog.code_nodes.size()) ? prog.code_nodes[err_ip] : kInvalidNode;
+        res.steps_executed = max_steps - steps_left;
+        return res;
+    };
+
+    const telos_slice_u8 code_s{
+        reinterpret_cast<const uint8_t*>(code),
+        static_cast<int64_t>(prog.code.size() * sizeof(Instruction))};
+    const telos_slice_u8 const_s{
+        reinterpret_cast<const uint8_t*>(constants),
+        static_cast<int64_t>(prog.constants.size() * sizeof(Value))};
+    telos_mut_slice_u8 stack_s{
+        reinterpret_cast<uint8_t*>(stack_storage),
+        static_cast<int64_t>(sizeof(Value) * kMaxVmStack)};
+    telos_mut_slice_u8 frame_s{
+        reinterpret_cast<uint8_t*>(inline_slots),
+        static_cast<int64_t>(sizeof(Value) * EvalFrame::kInlineSlots)};
+
+    uint32_t vm_state[6] = {0u, 0u, max_steps, max_inline_used, 0u, 0u};
+    uint32_t loop_meta[5] = {0u, 0u, 0u, 0u, max_loop_iters};
+
+    for (;;) {
+        vm_state[0] = static_cast<uint32_t>(pc - code);
+        vm_state[1] = static_cast<uint32_t>(sp - stack_base);
+        vm_state[2] = steps_left;
+        vm_state[3] = max_inline_used;
+
+        telos_slice_u8 loop_elems_s{nullptr, 0};
+        if (lp > loop_base) {
+            const LoopFrame& lf = lp[-1];
+            loop_meta[0] = 1u;
+            loop_meta[1] = static_cast<uint32_t>(lf.idx);
+            loop_meta[2] = static_cast<uint32_t>(lf.size);
+            loop_meta[3] = lf.iterations;
+            loop_elems_s = telos_slice_u8{
+                reinterpret_cast<const uint8_t*>(lf.data),
+                static_cast<int64_t>(lf.size * sizeof(Value))};
+        } else {
+            loop_meta[0] = 0u;
+        }
+
+        const int32_t rc = dendron_vm_run_segment(
+            code_s, const_s, stack_s, frame_s, loop_elems_s,
+            telos_mut_slice_u32{loop_meta, 5}, telos_mut_slice_u32{vm_state, 6});
+
+        pc = code + vm_state[0];
+        sp = stack_base + vm_state[1];
+        steps_left = vm_state[2];
+        max_inline_used = static_cast<uint16_t>(vm_state[3]);
+        if (lp > loop_base) {
+            lp[-1].idx = loop_meta[1];
+            lp[-1].iterations = loop_meta[3];
+        }
+
+        if (rc == 0) {
+            if (sp != stack_base || lp != loop_base) [[unlikely]] cleanup();
+            ExecResult res;
+            res.signal = (vm_state[4] != 0) ? ExecSignal::Halt : ExecSignal::Continue;
+            res.steps_executed = max_steps - steps_left;
+            return res;
+        }
+        if (rc == 1) {
+            ExecResult res;
+            res.signal = (vm_state[4] != 0) ? ExecSignal::Continue : ExecSignal::Return;
+            --sp;
+            res.value = std::move(*sp);
+            sp->~Value();
+            if (sp != stack_base || lp != loop_base) [[unlikely]] cleanup();
+            res.steps_executed = max_steps - steps_left;
+            return res;
+        }
+        if (rc == 2) {
+            if (sp != stack_base || lp != loop_base) [[unlikely]] cleanup();
+            ExecResult res;
+            res.signal = ExecSignal::Return;
+            res.value = Value::null();
+            res.steps_executed = max_steps - steps_left;
+            return res;
+        }
+        if (rc == 3) {
+            return make_error(static_cast<ErrorCode>(vm_state[4]), code + vm_state[5]);
+        }
+
+        if (steps_left == 0) [[unlikely]] {
+            return make_error(ErrorCode::ExecStepLimitExceeded, pc);
+        }
+        --steps_left;
+        const Instruction ins = *pc++;
+        switch (ins.op) {
+            case ByteOp::Pop: (--sp)->~Value(); break;
+            case ByteOp::LoadConst: new (sp++) Value(constants[ins.a]); break;
+            case ByteOp::LoadLocal: { const EvalFrame& cf = frame; new (sp++) Value(cf.slot(ins.a)); break; }
+            case ByteOp::StoreLocal: --sp; frame.slot(ins.a) = std::move(*sp); sp->~Value(); break;
+            case ByteOp::Not: return make_error(ErrorCode::TypeMismatch, pc - 1);
+            case ByteOp::Neg: return make_error(ErrorCode::TypeMismatch, pc - 1);
+            case ByteOp::Add: {
+                Value& lhs = sp[-2]; const Value& rhs = sp[-1];
+                const ValueTag ta = lhs.tag(), tb = rhs.tag();
+                if ((ta == ValueTag::Int64 || ta == ValueTag::Float64) &&
+                    (tb == ValueTag::Int64 || tb == ValueTag::Float64)) {
+                    lhs = Value::from_f64(to_f64(lhs) + to_f64(rhs)); --sp; break;
+                }
+                return make_error(ErrorCode::TypeMismatch, pc - 1);
+            }
+            case ByteOp::AddLocal: {
+                Value& lhs = sp[-1]; const EvalFrame& cf = frame; const Value& rhs = cf.slot(ins.a);
+                const ValueTag ta = lhs.tag(), tb = rhs.tag();
+                if (ta == ValueTag::Int64 && tb == ValueTag::Int64) {
+                    int64_t out = 0;
+                    if (!checked_add_i64(lhs.as_i64(), rhs.as_i64(), out)) return make_error(ErrorCode::DomainValidationFailed, pc - 1);
+                    lhs = Value::from_i64(out); break;
+                }
+                if ((ta == ValueTag::Int64 || ta == ValueTag::Float64) &&
+                    (tb == ValueTag::Int64 || tb == ValueTag::Float64)) {
+                    lhs = Value::from_f64(to_f64(lhs) + to_f64(rhs)); break;
+                }
+                return make_error(ErrorCode::TypeMismatch, pc - 1);
+            }
+            case ByteOp::Sub: {
+                Value& lhs = sp[-2]; const Value& rhs = sp[-1];
+                const ValueTag ta = lhs.tag(), tb = rhs.tag();
+                if ((ta == ValueTag::Int64 || ta == ValueTag::Float64) &&
+                    (tb == ValueTag::Int64 || tb == ValueTag::Float64)) {
+                    lhs = Value::from_f64(to_f64(lhs) - to_f64(rhs)); --sp; break;
+                }
+                return make_error(ErrorCode::TypeMismatch, pc - 1);
+            }
+            case ByteOp::Mul: {
+                Value& lhs = sp[-2]; const Value& rhs = sp[-1];
+                const ValueTag ta = lhs.tag(), tb = rhs.tag();
+                if ((ta == ValueTag::Int64 || ta == ValueTag::Float64) &&
+                    (tb == ValueTag::Int64 || tb == ValueTag::Float64)) {
+                    lhs = Value::from_f64(to_f64(lhs) * to_f64(rhs)); --sp; break;
+                }
+                return make_error(ErrorCode::TypeMismatch, pc - 1);
+            }
+            case ByteOp::Div: {
+                Value& lhs = sp[-2]; const Value& rhs = sp[-1];
+                const ValueTag ta = lhs.tag(), tb = rhs.tag();
+                if ((ta == ValueTag::Int64 || ta == ValueTag::Float64) &&
+                    (tb == ValueTag::Int64 || tb == ValueTag::Float64)) {
+                    const double b = to_f64(rhs);
+                    if (b == 0.0) return make_error(ErrorCode::DomainValidationFailed, pc - 1);
+                    lhs = Value::from_f64(to_f64(lhs) / b); --sp; break;
+                }
+                return make_error(ErrorCode::TypeMismatch, pc - 1);
+            }
+            case ByteOp::Eq: { Value& l = sp[-2]; const bool r = compare_values_fast<CmpKind::Eq>(l, sp[-1]); (--sp)->~Value(); l = Value::from_bool(r); break; }
+            case ByteOp::Neq: { Value& l = sp[-2]; const bool r = compare_values_fast<CmpKind::Neq>(l, sp[-1]); (--sp)->~Value(); l = Value::from_bool(r); break; }
+            case ByteOp::Lt: { Value& l = sp[-2]; const bool r = compare_values_fast<CmpKind::Lt>(l, sp[-1]); (--sp)->~Value(); l = Value::from_bool(r); break; }
+            case ByteOp::Lte: { Value& l = sp[-2]; const bool r = compare_values_fast<CmpKind::Lte>(l, sp[-1]); (--sp)->~Value(); l = Value::from_bool(r); break; }
+            case ByteOp::Gt: { Value& l = sp[-2]; const bool r = compare_values_fast<CmpKind::Gt>(l, sp[-1]); (--sp)->~Value(); l = Value::from_bool(r); break; }
+            case ByteOp::Gte: { Value& l = sp[-2]; const bool r = compare_values_fast<CmpKind::Gte>(l, sp[-1]); (--sp)->~Value(); l = Value::from_bool(r); break; }
+            case ByteOp::EqConst: { Value& l = sp[-1]; l = Value::from_bool(compare_values_fast<CmpKind::Eq>(l, constants[ins.a])); break; }
+            case ByteOp::NeqConst: { Value& l = sp[-1]; l = Value::from_bool(compare_values_fast<CmpKind::Neq>(l, constants[ins.a])); break; }
+            case ByteOp::LtConst: { Value& l = sp[-1]; l = Value::from_bool(compare_values_fast<CmpKind::Lt>(l, constants[ins.a])); break; }
+            case ByteOp::LteConst: { Value& l = sp[-1]; l = Value::from_bool(compare_values_fast<CmpKind::Lte>(l, constants[ins.a])); break; }
+            case ByteOp::GtConst: { Value& l = sp[-1]; l = Value::from_bool(compare_values_fast<CmpKind::Gt>(l, constants[ins.a])); break; }
+            case ByteOp::GteConst: { Value& l = sp[-1]; l = Value::from_bool(compare_values_fast<CmpKind::Gte>(l, constants[ins.a])); break; }
+            case ByteOp::Prefix: {
+                Value& str = sp[-2]; const Value& pfx = sp[-1];
+                if (str.type_id() != kTypeString || pfx.type_id() != kTypeString) return make_error(ErrorCode::TypeMismatch, pc - 1);
+                const bool r = str.as_string_view().starts_with(pfx.as_string_view());
+                (--sp)->~Value(); str = Value::from_bool(r); break;
+            }
+            case ByteOp::PrefixConst: {
+                Value& str = sp[-1];
+                if (str.type_id() != kTypeString) return make_error(ErrorCode::TypeMismatch, pc - 1);
+                str = Value::from_bool(str.as_string_view().starts_with(constants[ins.a].as_string_view())); break;
+            }
+            case ByteOp::Between: {
+                Value& val = sp[-3]; Value& lo = sp[-2]; Value& hi = sp[-1];
+                const bool r = compare_values_fast<CmpKind::Lte>(lo, val) && compare_values_fast<CmpKind::Lte>(val, hi);
+                hi.~Value(); lo.~Value(); val = Value::from_bool(r); sp -= 2; break;
+            }
+            case ByteOp::InConstSet: { Value& l = sp[-1]; l = Value::from_bool(probe_const_set(l, constants[ins.a])); break; }
+            case ByteOp::InList: {
+                Value& lhs = sp[-2]; const Value& rhs = sp[-1];
+                if (rhs.type_id() != kTypeList) return make_error(ErrorCode::TypeMismatch, pc - 1);
+                const ValueList& list = rhs.as_list();
+                bool found = false;
+                if (list) { for (const Value& e : *list) { if (compare_values_fast<CmpKind::Eq>(lhs, e)) { found = true; break; } } }
+                (--sp)->~Value(); lhs = Value::from_bool(found); break;
+            }
+            case ByteOp::JmpIfFalse:
+            case ByteOp::JmpIfFalseKeep:
+            case ByteOp::JmpIfTrueKeep: return make_error(ErrorCode::TypeMismatch, pc - 1);
+            case ByteOp::ForEachInit: {
+                Value& iter = sp[-1];
+                if (iter.tag() != ValueTag::List) return make_error(ErrorCode::TypeMismatch, pc - 1);
+                const ValueList& list = iter.as_list();
+                if (!list || list->empty()) { (--sp)->~Value(); pc = code + ins.b; break; }
+                if (max_loop_iters == 0) return make_error(ErrorCode::ExecLoopLimitExceeded, pc - 1);
+                if (lp >= loop_end) return make_error(ErrorCode::DepthLimitExceeded, pc - 1);
+                const Value* const data = list->data();
+                new (lp++) LoopFrame{list, data, list->size(), 1, 1, ins.a, ins.b};
+                frame.slot(ins.a) = data[0];
+                (--sp)->~Value();
+                break;
+            }
+            case ByteOp::ForEachNext: {
+                LoopFrame& lf = lp[-1];
+                if (lf.idx < lf.size) {
+                    if (lf.iterations >= max_loop_iters) return make_error(ErrorCode::ExecLoopLimitExceeded, pc - 1);
+                    ++lf.iterations;
+                    frame.slot(ins.a) = lf.data[lf.idx++];
+                    pc = code + ins.b;
+                } else {
+                    (--lp)->~LoopFrame();
+                }
+                break;
+            }
+            case ByteOp::ForEachBreak: {
+                if (lp > loop_base) { (--lp)->~LoopFrame(); pc = code + ins.b; break; }
+                cleanup();
+                ExecResult res; res.signal = ExecSignal::Break; res.steps_executed = max_steps - steps_left;
+                return res;
+            }
+            case ByteOp::Delay: {
+                if (scheduler == nullptr || !scheduler->valid()) return make_error(ErrorCode::MissingHandler, pc - 1);
+                const int64_t raw_ms = constants[ins.a].as_i64();
+                const uint64_t delay_ms = raw_ms > 0 ? static_cast<uint64_t>(raw_ms) : 0ULL;
+                AsyncTask task{prog.module, static_cast<NodeId>(ins.b), frame.materialize()};
+                scheduler->schedule(scheduler->user_data, delay_ms, std::move(task));
+                break;
+            }
+            default: return make_error(ErrorCode::DomainValidationFailed, pc - 1);
+        }
+    }
+}
+#endif
+
 }  // namespace
 
 // ============================================================================
@@ -1062,109 +1331,13 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
     };
 
 #ifdef DENDRON_USE_TELOS
-    static_assert(sizeof(Value) == 24, "dendron_vm assumes 24-byte Value");
-    static_assert(EvalFrame::kInlineSlots == 16, "dendron_vm assumes 16 inline frame slots");
+    if (prog.host_expr_calls.empty() && prog.host_stmt_calls.empty()) [[unlikely]] {
+        return run_pure_telos_vm(
+            prog, frame, frame.inline_slots_.data(), frame.max_inline_used_, limits, scheduler);
+    }
+#endif
 
-    const telos_slice_u8 code_s{
-        reinterpret_cast<const uint8_t*>(code),
-        static_cast<int64_t>(prog.code.size() * sizeof(Instruction))};
-    const telos_slice_u8 const_s{
-        reinterpret_cast<const uint8_t*>(constants),
-        static_cast<int64_t>(prog.constants.size() * sizeof(Value))};
-    telos_mut_slice_u8 stack_s{
-        reinterpret_cast<uint8_t*>(stack_storage),
-        static_cast<int64_t>(sizeof(Value) * kMaxVmStack)};
-    telos_mut_slice_u8 frame_s{
-        reinterpret_cast<uint8_t*>(frame.inline_slots_.data()),
-        static_cast<int64_t>(sizeof(Value) * EvalFrame::kInlineSlots)};
-
-    uint32_t vm_state[6] = {0u, 0u, max_steps, frame.max_inline_used_, 0u, 0u};
-    uint32_t loop_meta[5] = {0u, 0u, 0u, 0u, max_loop_iters};
-
-    for (;;) {
-        vm_state[0] = static_cast<uint32_t>(pc - code);
-        vm_state[1] = static_cast<uint32_t>(sp - stack_base);
-        vm_state[2] = steps_left;
-        vm_state[3] = frame.max_inline_used_;
-
-        telos_slice_u8 loop_elems_s{nullptr, 0};
-        if (lp > loop_base) {
-            const LoopFrame& lf = lp[-1];
-            loop_meta[0] = 1u;
-            loop_meta[1] = static_cast<uint32_t>(lf.idx);
-            loop_meta[2] = static_cast<uint32_t>(lf.size);
-            loop_meta[3] = lf.iterations;
-            loop_meta[4] = max_loop_iters;
-            loop_elems_s = telos_slice_u8{
-                reinterpret_cast<const uint8_t*>(lf.data),
-                static_cast<int64_t>(lf.size * sizeof(Value))};
-        } else {
-            loop_meta[0] = 0u;
-        }
-
-        const int32_t rc = dendron_vm_run_segment(
-            code_s,
-            const_s,
-            stack_s,
-            frame_s,
-            loop_elems_s,
-            telos_mut_slice_u32{loop_meta, 5},
-            telos_mut_slice_u32{vm_state, 6});
-
-        pc = code + vm_state[0];
-        sp = stack_base + vm_state[1];
-        steps_left = vm_state[2];
-        frame.max_inline_used_ = static_cast<uint16_t>(vm_state[3]);
-        if (lp > loop_base) {
-            lp[-1].idx = loop_meta[1];
-            lp[-1].iterations = loop_meta[3];
-        }
-
-        if (rc == 0) {
-            if (sp != stack_base || lp != loop_base) [[unlikely]] {
-                cleanup();
-            }
-            ExecResult res;
-            res.signal = (vm_state[4] != 0) ? ExecSignal::Halt : ExecSignal::Continue;
-            res.steps_executed = max_steps - steps_left;
-            return res;
-        }
-        if (rc == 1) {
-            ExecResult res;
-            res.signal = (vm_state[4] != 0) ? ExecSignal::Continue : ExecSignal::Return;
-            --sp;
-            res.value = std::move(*sp);
-            sp->~Value();
-            if (sp != stack_base || lp != loop_base) [[unlikely]] {
-                cleanup();
-            }
-            res.steps_executed = max_steps - steps_left;
-            return res;
-        }
-        if (rc == 2) {
-            if (sp != stack_base || lp != loop_base) [[unlikely]] {
-                cleanup();
-            }
-            ExecResult res;
-            res.signal = ExecSignal::Return;
-            res.value = Value::null();
-            res.steps_executed = max_steps - steps_left;
-            return res;
-        }
-        if (rc == 3) {
-            return make_error(static_cast<ErrorCode>(vm_state[4]), code + vm_state[5]);
-        }
-
-        // rc == 4: YieldToCpp — execute one non-POD / host / loop-boundary instruction in C++
-        if (steps_left == 0) [[unlikely]] {
-            return make_error(ErrorCode::ExecStepLimitExceeded, pc);
-        }
-        --steps_left;
-        ins = *pc++;
-        switch (ins.op) {
-#define VM_NEXT() break
-#define VM_CASE(name) case ByteOp::name:
-#elif DENDRON_VM_THREADED
+#if DENDRON_VM_THREADED
     __extension__ static constexpr void* kDispatch[] = {
         &&L_Halt,
         &&L_Return,
@@ -1777,7 +1950,7 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
             return res;
         }
 
-#if defined(DENDRON_USE_TELOS) || !DENDRON_VM_THREADED
+#if !DENDRON_VM_THREADED
         }
     }
 #endif

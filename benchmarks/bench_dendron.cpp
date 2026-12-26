@@ -4,6 +4,7 @@
 #include "dendron/dialects.hpp"
 #include "dendron/engine.hpp"
 #include "dendron/lens_lite3.hpp"
+#include "dendron/synth.hpp"
 #include "dendron/pass.hpp"
 #include "dendron/schema.hpp"
 #include "dendron/validator.hpp"
@@ -771,6 +772,65 @@ void bench_lens_lite3() {
     }
 }
 
+void bench_crypto_and_base64() {
+    using namespace dendron::synth;
+    std::vector<uint8_t> payload4k(4096);
+    for (size_t i = 0; i < payload4k.size(); ++i) {
+        payload4k[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+    }
+    std::vector<uint8_t> payload1k(payload4k.begin(), payload4k.begin() + 1024);
+    const std::vector<uint8_t> key(32, 0x5Au);
+
+    constexpr int kShaIters = 20000;
+    uint64_t sink = 0;
+    for (int i = 0; i < 1000; ++i) {
+        auto d = sha256_bytes(payload4k);
+        sink ^= d[0];
+    }
+    auto t0 = Clock::now();
+    for (int i = 0; i < kShaIters; ++i) {
+        auto d = sha256_bytes(payload4k);
+        sink ^= d[0];
+    }
+    auto t1 = Clock::now();
+    const double sha_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kShaIters;
+    std::printf("[bench_sha256_4kb]       %7.2f us/hash  (%6.1f MB/s)       sink=%llu\n",
+                sha_us, (4096.0 / sha_us), static_cast<unsigned long long>(sink));
+
+    constexpr int kHmacIters = 20000;
+    for (int i = 0; i < 1000; ++i) {
+        auto h = hmac_sha256_hex(key, payload1k);
+        sink ^= static_cast<uint8_t>(h[0]);
+    }
+    t0 = Clock::now();
+    for (int i = 0; i < kHmacIters; ++i) {
+        auto h = hmac_sha256_hex(key, payload1k);
+        sink ^= static_cast<uint8_t>(h[0]);
+    }
+    t1 = Clock::now();
+    const double hmac_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kHmacIters;
+    std::printf("[bench_hmac_sha256_1kb]  %7.2f us/mac   (%6.1f MB/s)       sink=%llu\n",
+                hmac_us, (1024.0 / hmac_us), static_cast<unsigned long long>(sink));
+
+    constexpr int kB64Iters = 50000;
+    std::string b64;
+    for (int i = 0; i < 1000; ++i) {
+        b64 = base64_encode(payload1k);
+        auto dec = base64_decode(b64);
+        sink ^= dec ? dec->size() : 0u;
+    }
+    t0 = Clock::now();
+    for (int i = 0; i < kB64Iters; ++i) {
+        b64 = base64_encode(payload1k);
+        auto dec = base64_decode(b64);
+        sink ^= dec ? dec->size() : 0u;
+    }
+    t1 = Clock::now();
+    const double b64_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kB64Iters;
+    std::printf("[bench_base64_1kb_rt]    %7.2f us/rt    (%6.1f MB/s)       sink=%llu\n",
+                b64_us, (1024.0 / b64_us), static_cast<unsigned long long>(sink));
+}
+
 } // namespace
 
 int main() {
@@ -782,5 +842,6 @@ int main() {
     bench_arith_loop();
     bench_codec_and_validate();
     bench_lens_lite3();
+    bench_crypto_and_base64();
     return 0;
 }

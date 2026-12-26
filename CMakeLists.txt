@@ -482,7 +482,7 @@ if(DENDRON_BUILD_TESTS)
     add_test(NAME smt_lowering_demo COMMAND smt_lowering_demo)
 
     add_executable(bench_dendron benchmarks/bench_dendron.cpp)
-    target_link_libraries(bench_dendron PRIVATE dendron_dialects dendron_codec_lite3 dendron_lens_lite3)
+    target_link_libraries(bench_dendron PRIVATE dendron_dialects dendron_codec_lite3 dendron_lens_lite3 dendron_synth)
     target_compile_options(bench_dendron PRIVATE
         -fno-rtti
         -Wall
