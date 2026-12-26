@@ -1,4 +1,7 @@
 #include "dendron/codec_lite3.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include "json.hpp"
 
@@ -71,6 +74,14 @@ std::string format_fingerprint(uint64_t fp) {
 }
 
 std::optional<uint64_t> parse_fingerprint_hex(std::string_view sv) noexcept {
+#ifdef DENDRON_USE_TELOS
+    uint64_t val = 0;
+    telos_slice_u8 in_s{reinterpret_cast<const uint8_t*>(sv.data()), static_cast<int64_t>(sv.size())};
+    if (dendron_codec_parse_fp_hex(in_s, telos_mut_slice_u64{&val, 1}) != 0) {
+        return val;
+    }
+    return std::nullopt;
+#else
     if (sv.size() >= 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) {
         sv.remove_prefix(2);
     }
@@ -92,6 +103,7 @@ std::optional<uint64_t> parse_fingerprint_hex(std::string_view sv) noexcept {
         val = (val << 4) | digit;
     }
     return val;
+#endif
 }
 
 class PathTokenScope {

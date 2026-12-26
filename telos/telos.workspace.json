@@ -54,6 +54,14 @@
     {
       "name": "dendron_active_shape",
       "path": "modules/dendron_active_shape.telos"
+    },
+    {
+      "name": "dendron_synth_policy",
+      "path": "modules/dendron_synth_policy.telos"
+    },
+    {
+      "name": "dendron_codec_wire",
+      "path": "modules/dendron_codec_wire.telos"
     }
   ],
   "schema_version": 1,

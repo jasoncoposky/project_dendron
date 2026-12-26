@@ -1,0 +1,114 @@
+(module "dendron_synth_policy"
+  (ir_version 7)
+
+  ; Checks AST & bytecode synthesis budgets.
+  ; Returns 0=ok, 1=node_count exceeded, 2=depth exceeded, 3=bc_ops exceeded.
+  (fn "fn:dendron_synth_check_budgets"
+    (name "dendron_synth_check_budgets")
+    (export_c true)
+    (vis public)
+    (params
+      (node_count u32) (max_nodes u32)
+      (depth u32) (max_depth u32)
+      (bc_ops u32) (max_bc_ops u32))
+    (ret i32)
+    (effects pure)
+    (body
+      (if (gt (var node_count) (var max_nodes)) (then (ret (i32 1))))
+      (if (gt (var depth) (var max_depth)) (then (ret (i32 2))))
+      (if (gt (var bc_ops) (var max_bc_ops)) (then (ret (i32 3))))
+      (ret (i32 0))))
+
+  ; Deterministic opcode bitset policy check (deny ALWAYS overrides allow).
+  ; Empty allow_bitset means allow-all-except-denied.
+  (fn "fn:dendron_synth_op_allowed"
+    (name "dendron_synth_op_allowed")
+    (export_c true)
+    (vis public)
+    (params (op_id u32) (allow_bitset (slice u64)) (deny_bitset (slice u64)))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (let word_idx i64 (cast i64 (>> (var op_id) (u32 6))))
+      (let bit_idx u64 (cast u64 (& (var op_id) (u32 63))))
+      (let mask u64 (<< (u64 1) (var bit_idx)))
+      (let deny_len i64 (slice_len (var deny_bitset)))
+      (if (lt (var word_idx) (var deny_len))
+        (then
+          (if (neq (& (slice_index (var deny_bitset) (var word_idx)) (var mask)) (u64 0))
+            (then (ret (i32 0))))))
+      (let allow_len i64 (slice_len (var allow_bitset)))
+      (if (eq (var allow_len) (i64 0))
+        (then (ret (i32 1))))
+      (if (lt (var word_idx) (var allow_len))
+        (then
+          (if (neq (& (slice_index (var allow_bitset) (var word_idx)) (var mask)) (u64 0))
+            (then (ret (i32 1))))))
+      (ret (i32 0))))
+
+  ; Fail-closed ProofCheckStatus aggregation lattice:
+  ;   0 = Proven, 1 = Counterexample, 2 = Unknown, 3 = Skipped.
+  ; Any Counterexample(1) -> 1; else any Unknown(2) or unrecognized (>3) -> 2;
+  ; else any Proven(0) -> 0; else Skipped(3).
+  (fn "fn:dendron_synth_aggregate_proof_status"
+    (name "dendron_synth_aggregate_proof_status")
+    (export_c true)
+    (vis public)
+    (params (check_statuses (slice u8)))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var check_statuses)))
+      (let has_proven i32 (i32 0))
+      (let has_unknown i32 (i32 0))
+      (let i i64 (i64 0))
+      (while (lt (var i) (var n))
+        (invariant (and (gte (var i) (i64 0)) (lte (var i) (var n))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let st u32 (cast u32 (slice_index (var check_statuses) (var i))))
+          (if (eq (var st) (u32 1))
+            (then (ret (i32 1))))
+          (if (eq (var st) (u32 0))
+            (then (set has_proven (i32 1)))
+            (else
+              (if (neq (var st) (u32 3))
+                (then (set has_unknown (i32 1))))))
+          (set i (add (var i) (i64 1)))))
+      (if (neq (var has_unknown) (i32 0))
+        (then (ret (i32 2))))
+      (if (neq (var has_proven) (i32 0))
+        (then (ret (i32 0))))
+      (ret (i32 3))))
+
+  ; TrustTier capability check (fail-closed on unknown tiers):
+  ;   0 = PureReadOnly -> 0, 1 = StateMutating -> 1, 2 = Governance -> 1.
+  (fn "fn:dendron_synth_tier_allows_mutation"
+    (name "dendron_synth_tier_allows_mutation")
+    (export_c true)
+    (vis public)
+    (params (trust_tier u32))
+    (ret i32)
+    (effects pure)
+    (ensures (or (neq (var trust_tier) (u32 0)) (eq (var result) (i32 0))))
+    (body
+      (if (or (eq (var trust_tier) (u32 1)) (eq (var trust_tier) (u32 2)))
+        (then (ret (i32 1))))
+      (ret (i32 0))))
+
+  (test "test:budget_ok"
+    (target "fn:dendron_synth_check_budgets")
+    (args (u32 10) (u32 100) (u32 5) (u32 32) (u32 50) (u32 500))
+    (expect (i32 0)))
+  (test "test:budget_bc_exceeded"
+    (target "fn:dendron_synth_check_budgets")
+    (args (u32 10) (u32 100) (u32 5) (u32 32) (u32 501) (u32 500))
+    (expect (i32 3)))
+  (test "test:readonly_no_mutation"
+    (target "fn:dendron_synth_tier_allows_mutation")
+    (args (u32 0))
+    (expect (i32 0)))
+  (test "test:governance_allows_mutation"
+    (target "fn:dendron_synth_tier_allows_mutation")
+    (args (u32 2))
+    (expect (i32 1))))

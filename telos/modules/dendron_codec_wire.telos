@@ -1,0 +1,98 @@
+(module "dendron_codec_wire"
+  (ir_version 7)
+
+  ; Binary AST wire envelope header validation.
+  ; Returns: 0=ok, 1=version mismatch, 2=fingerprint mismatch, 3=node limit exceeded.
+  (fn "fn:dendron_codec_validate_header"
+    (name "dendron_codec_validate_header")
+    (export_c true)
+    (vis public)
+    (params
+      (format_version i64) (expected_version i64)
+      (wire_fp u64) (schema_fp u64) (verify_fp i32)
+      (node_count u32) (max_nodes u32))
+    (ret i32)
+    (effects pure)
+    (body
+      (if (neq (var format_version) (var expected_version))
+        (then (ret (i32 1))))
+      (if (and (neq (var verify_fp) (i32 0)) (neq (var wire_fp) (var schema_fp)))
+        (then (ret (i32 2))))
+      (if (gt (var node_count) (var max_nodes))
+        (then (ret (i32 3))))
+      (ret (i32 0))))
+
+  ; Wire node structural limit verification.
+  ; Returns: 0=ok, 1=unknown op, 2=child count exceeded, 3=attr count exceeded.
+  (fn "fn:dendron_codec_validate_node_wire"
+    (name "dendron_codec_validate_node_wire")
+    (export_c true)
+    (vis public)
+    (params
+      (op_id u32) (schema_op_count u32)
+      (child_count u32) (attr_count u32)
+      (max_children u32) (max_attrs u32))
+    (ret i32)
+    (effects pure)
+    (body
+      (if (gte (var op_id) (var schema_op_count)) (then (ret (i32 1))))
+      (if (gt (var child_count) (var max_children)) (then (ret (i32 2))))
+      (if (gt (var attr_count) (var max_attrs)) (then (ret (i32 3))))
+      (ret (i32 0))))
+
+  ; Flexible hex fingerprint parser matching src/codec_lite3/codec_lite3.cpp:parse_fingerprint_hex:
+  ; optional "0x"/"0X" prefix, 1..16 ASCII hex digits (upper or lower).
+  (fn "fn:dendron_codec_parse_fp_hex"
+    (name "dendron_codec_parse_fp_hex")
+    (export_c true)
+    (vis public)
+    (params (sv (slice u8)) (out (mut_slice u64)))
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (if (lt (slice_len (var out)) (i64 1)) (then (ret (i32 0))))
+      (let n i64 (slice_len (var sv)))
+      (let start i64 (i64 0))
+      (if (gte (var n) (i64 2))
+        (then
+          (let c0 u32 (cast u32 (slice_index (var sv) (i64 0))))
+          (let c1 u32 (cast u32 (slice_index (var sv) (i64 1))))
+          (if (and (eq (var c0) (u32 48)) (or (eq (var c1) (u32 120)) (eq (var c1) (u32 88))))
+            (then (set start (i64 2))))))
+      (let rem i64 (sub (var n) (var start)))
+      (if (or (eq (var rem) (i64 0)) (gt (var rem) (i64 16)))
+        (then (ret (i32 0))))
+      (let val u64 (u64 0))
+      (let i i64 (var start))
+      (while (lt (var i) (var n))
+        (invariant (and (gte (var i) (var start)) (lte (var i) (var n))))
+        (decreases (sub (var n) (var i)))
+        (body
+          (let ch u32 (cast u32 (slice_index (var sv) (var i))))
+          (let dig u64 (u64 0))
+          (if (and (gte (var ch) (u32 48)) (lte (var ch) (u32 57)))
+            (then (set dig (cast u64 (sub (var ch) (u32 48)))))
+            (else
+              (if (and (gte (var ch) (u32 97)) (lte (var ch) (u32 102)))
+                (then (set dig (add (u64 10) (cast u64 (sub (var ch) (u32 97))))))
+                (else
+                  (if (and (gte (var ch) (u32 65)) (lte (var ch) (u32 70)))
+                    (then (set dig (add (u64 10) (cast u64 (sub (var ch) (u32 65))))))
+                    (else (ret (i32 0))))))))
+          (set val (| (<< (var val) (u64 4)) (var dig)))
+          (set i (add (var i) (i64 1)))))
+      (slice_set out (i64 0) (var val))
+      (ret (i32 1))))
+
+  (test "test:header_ok"
+    (target "fn:dendron_codec_validate_header")
+    (args (i64 1) (i64 1) (u64 999) (u64 999) (i32 1) (u32 12) (u32 1000))
+    (expect (i32 0)))
+  (test "test:header_fp_mismatch"
+    (target "fn:dendron_codec_validate_header")
+    (args (i64 1) (i64 1) (u64 999) (u64 888) (i32 1) (u32 12) (u32 1000))
+    (expect (i32 2)))
+  (test "test:node_unknown_op"
+    (target "fn:dendron_codec_validate_node_wire")
+    (args (u32 50) (u32 50) (u32 0) (u32 0) (u32 64) (u32 64))
+    (expect (i32 1))))
