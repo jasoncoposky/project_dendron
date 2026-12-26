@@ -22,6 +22,22 @@
     {
       "name": "dendron_bundle_verify",
       "path": "modules/dendron_bundle_verify.telos"
+    },
+    {
+      "name": "dendron_value_pod",
+      "path": "modules/dendron_value_pod.telos"
+    },
+    {
+      "name": "dendron_validator",
+      "path": "modules/dendron_validator.telos"
+    },
+    {
+      "name": "dendron_bc_verify",
+      "path": "modules/dendron_bc_verify.telos"
+    },
+    {
+      "name": "dendron_vm",
+      "path": "modules/dendron_vm.telos"
     }
   ],
   "schema_version": 1,

@@ -164,6 +164,7 @@ private:
     uint64_t total_bytes_ = 0;
 };
 
+#ifndef DENDRON_USE_TELOS
 std::string bytes_to_hex(std::span<const uint8_t> bytes) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
@@ -183,6 +184,7 @@ inline int decode_b64_char(unsigned char ch) noexcept {
     if (ch == '/') return 63;
     return -1;
 }
+#endif
 
 }  // namespace
 

@@ -1,4 +1,7 @@
 #include "dendron/bytecode.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -963,6 +966,25 @@ Result<std::shared_ptr<const BytecodeProgram>> compile_bytecode(
     if (!compiler.compile_root(root)) {
         return Result<std::shared_ptr<const BytecodeProgram>>::failure(compiler.take_error());
     }
+#ifdef DENDRON_USE_TELOS
+    static_assert(sizeof(Instruction) == 8, "dendron_bc_verify expects 8-byte Instruction");
+    const int32_t bc_err = dendron_bc_verify_program(
+        telos_slice_u8{reinterpret_cast<const uint8_t*>(prog->code.data()),
+                       static_cast<int64_t>(prog->code.size() * sizeof(Instruction))},
+        static_cast<uint32_t>(prog->constants.size()),
+        static_cast<uint32_t>(prog->host_expr_calls.size()),
+        static_cast<uint32_t>(prog->host_stmt_calls.size()));
+    if (bc_err != 0) {
+        return Result<std::shared_ptr<const BytecodeProgram>>::failure(Diagnostic{
+            Severity::Error,
+            ErrorCode::DomainValidationFailed,
+            "Static bytecode verifier rejected compiled program at instruction " +
+                std::to_string(bc_err),
+            root,
+            SourceSpan{},
+        });
+    }
+#endif
     return Result<std::shared_ptr<const BytecodeProgram>>::success(std::move(prog));
 }
 
@@ -1039,7 +1061,110 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
         return res;
     };
 
-#if DENDRON_VM_THREADED
+#ifdef DENDRON_USE_TELOS
+    static_assert(sizeof(Value) == 24, "dendron_vm assumes 24-byte Value");
+    static_assert(EvalFrame::kInlineSlots == 16, "dendron_vm assumes 16 inline frame slots");
+
+    const telos_slice_u8 code_s{
+        reinterpret_cast<const uint8_t*>(code),
+        static_cast<int64_t>(prog.code.size() * sizeof(Instruction))};
+    const telos_slice_u8 const_s{
+        reinterpret_cast<const uint8_t*>(constants),
+        static_cast<int64_t>(prog.constants.size() * sizeof(Value))};
+    telos_mut_slice_u8 stack_s{
+        reinterpret_cast<uint8_t*>(stack_storage),
+        static_cast<int64_t>(sizeof(Value) * kMaxVmStack)};
+    telos_mut_slice_u8 frame_s{
+        reinterpret_cast<uint8_t*>(frame.inline_slots_.data()),
+        static_cast<int64_t>(sizeof(Value) * EvalFrame::kInlineSlots)};
+
+    uint32_t vm_state[6] = {0u, 0u, max_steps, frame.max_inline_used_, 0u, 0u};
+    uint32_t loop_meta[5] = {0u, 0u, 0u, 0u, max_loop_iters};
+
+    for (;;) {
+        vm_state[0] = static_cast<uint32_t>(pc - code);
+        vm_state[1] = static_cast<uint32_t>(sp - stack_base);
+        vm_state[2] = steps_left;
+        vm_state[3] = frame.max_inline_used_;
+
+        telos_slice_u8 loop_elems_s{nullptr, 0};
+        if (lp > loop_base) {
+            const LoopFrame& lf = lp[-1];
+            loop_meta[0] = 1u;
+            loop_meta[1] = static_cast<uint32_t>(lf.idx);
+            loop_meta[2] = static_cast<uint32_t>(lf.size);
+            loop_meta[3] = lf.iterations;
+            loop_meta[4] = max_loop_iters;
+            loop_elems_s = telos_slice_u8{
+                reinterpret_cast<const uint8_t*>(lf.data),
+                static_cast<int64_t>(lf.size * sizeof(Value))};
+        } else {
+            loop_meta[0] = 0u;
+        }
+
+        const int32_t rc = dendron_vm_run_segment(
+            code_s,
+            const_s,
+            stack_s,
+            frame_s,
+            loop_elems_s,
+            telos_mut_slice_u32{loop_meta, 5},
+            telos_mut_slice_u32{vm_state, 6});
+
+        pc = code + vm_state[0];
+        sp = stack_base + vm_state[1];
+        steps_left = vm_state[2];
+        frame.max_inline_used_ = static_cast<uint16_t>(vm_state[3]);
+        if (lp > loop_base) {
+            lp[-1].idx = loop_meta[1];
+            lp[-1].iterations = loop_meta[3];
+        }
+
+        if (rc == 0) {
+            if (sp != stack_base || lp != loop_base) [[unlikely]] {
+                cleanup();
+            }
+            ExecResult res;
+            res.signal = (vm_state[4] != 0) ? ExecSignal::Halt : ExecSignal::Continue;
+            res.steps_executed = max_steps - steps_left;
+            return res;
+        }
+        if (rc == 1) {
+            ExecResult res;
+            res.signal = (vm_state[4] != 0) ? ExecSignal::Continue : ExecSignal::Return;
+            --sp;
+            res.value = std::move(*sp);
+            sp->~Value();
+            if (sp != stack_base || lp != loop_base) [[unlikely]] {
+                cleanup();
+            }
+            res.steps_executed = max_steps - steps_left;
+            return res;
+        }
+        if (rc == 2) {
+            if (sp != stack_base || lp != loop_base) [[unlikely]] {
+                cleanup();
+            }
+            ExecResult res;
+            res.signal = ExecSignal::Return;
+            res.value = Value::null();
+            res.steps_executed = max_steps - steps_left;
+            return res;
+        }
+        if (rc == 3) {
+            return make_error(static_cast<ErrorCode>(vm_state[4]), code + vm_state[5]);
+        }
+
+        // rc == 4: YieldToCpp — execute one non-POD / host / loop-boundary instruction in C++
+        if (steps_left == 0) [[unlikely]] {
+            return make_error(ErrorCode::ExecStepLimitExceeded, pc);
+        }
+        --steps_left;
+        ins = *pc++;
+        switch (ins.op) {
+#define VM_NEXT() break
+#define VM_CASE(name) case ByteOp::name:
+#elif DENDRON_VM_THREADED
     __extension__ static constexpr void* kDispatch[] = {
         &&L_Halt,
         &&L_Return,
@@ -1652,7 +1777,7 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
             return res;
         }
 
-#if !DENDRON_VM_THREADED
+#if defined(DENDRON_USE_TELOS) || !DENDRON_VM_THREADED
         }
     }
 #endif

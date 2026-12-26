@@ -115,6 +115,7 @@ size_t common_prefix_len_ci(std::string_view a, std::string_view b) noexcept {
     return i;
 }
 
+#ifndef DENDRON_USE_TELOS
 size_t prepare_edit_window(std::string_view s,
                            std::array<char, kMaxEditLen>& buf,
                            bool case_insensitive) noexcept {
@@ -131,6 +132,7 @@ size_t prepare_edit_window(std::string_view s,
     copy_slice(s.substr(s.size() - kEditSuffixLen, kEditSuffixLen), kEditPrefixLen);
     return kMaxEditLen;
 }
+#endif
 
 uint32_t levenshtein_bounded(std::string_view a,
                              std::string_view b,

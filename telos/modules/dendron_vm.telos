@@ -1,0 +1,471 @@
+(module "dendron_vm"
+  (ir_version 7)
+
+  (import "dendron_hash" (as "h"))
+  (import "dendron_value_pod" (as "vp"))
+
+  ; Zero-copy in-place BytecodeVM hot interpreter segment over native 24-byte dendron::Value layout:
+  ;   offset  0..7  : w0 (i64 / f64 bits / bool byte)
+  ;   offset  8..15 : w1 (second word of 16B Value::Data)
+  ;   offset 16     : tag (0=Null, 1=Bool, 2=Int64, 3=Float64, 4=StringView, 5=BytesView, 6=Opaque, 7..10=Managed)
+  ;
+  ; Uses an exclusive if/else-if dispatch chain (lowers directly to an LLVM jump table) with
+  ; inline checked i64 arithmetic on hot opcodes (AddLocal, Add, Sub) and zero-yield ForEachNext.
+  (fn "fn:dendron_vm_run_segment"
+    (name "dendron_vm_run_segment")
+    (export_c true)
+    (vis public)
+    (params
+      (code_bytes (slice u8))
+      (const_bytes (slice u8))
+      (stack_bytes (mut_slice u8))
+      (frame_bytes (mut_slice u8))
+      (loop_elems (slice u8))
+      (loop_meta (mut_slice u32))
+      (state_inout (mut_slice u32)))
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (if (lt (slice_len (var state_inout)) (i64 6)) (then (ret (i32 4))))
+      (if (lt (slice_len (var loop_meta)) (i64 5)) (then (ret (i32 4))))
+      (if (lt (slice_len (var stack_bytes)) (i64 1536)) (then (ret (i32 4))))
+      (if (lt (slice_len (var frame_bytes)) (i64 384)) (then (ret (i32 4))))
+      (let code_len i64 (>> (slice_len (var code_bytes)) (i64 3)))
+      (let const_bytes_len i64 (slice_len (var const_bytes)))
+      (let loop_elems_len i64 (slice_len (var loop_elems)))
+      (let pc i64 (cast i64 (slice_index (var state_inout) (i64 0))))
+      (let sp i64 (cast i64 (slice_index (var state_inout) (i64 1))))
+      (let steps_left i64 (cast i64 (slice_index (var state_inout) (i64 2))))
+      (let max_used i64 (cast i64 (slice_index (var state_inout) (i64 3))))
+      (if (or (lt (var sp) (i64 0)) (gt (var sp) (i64 64))) (then (ret (i32 4))))
+      (if (or (lt (var max_used) (i64 0)) (gt (var max_used) (i64 16))) (then (ret (i32 4))))
+      (let max_i64 i64 (i64 9223372036854775807))
+      (let min_i64 i64 (sub (i64 -9223372036854775807) (i64 1)))
+      (let tmp_out (stack_buf i64 1) (stack_buf_zero i64 1))
+      (let fuel i64 (add (var steps_left) (i64 1)))
+      (while (gt (var fuel) (i64 0))
+        (invariant
+          (and
+            (and (gte (var sp) (i64 0)) (lte (var sp) (i64 64)))
+            (and (and (gte (var max_used) (i64 0)) (lte (var max_used) (i64 16)))
+                 (and (gte (var steps_left) (i64 0)) (gte (var fuel) (i64 0))))))
+        (decreases (var fuel))
+        (body
+          (set fuel (sub (var fuel) (i64 1)))
+          (if (eq (var steps_left) (i64 0))
+            (then
+              (slice_set state_inout (i64 0) (cast u32 (var pc)))
+              (slice_set state_inout (i64 1) (cast u32 (var sp)))
+              (slice_set state_inout (i64 2) (u32 0))
+              (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+              (slice_set state_inout (i64 4) (u32 17))
+              (slice_set state_inout (i64 5) (cast u32 (var pc)))
+              (ret (i32 3))))
+          (if (or (lt (var pc) (i64 0)) (gte (var pc) (var code_len)))
+            (then
+              (slice_set state_inout (i64 0) (cast u32 (var pc)))
+              (slice_set state_inout (i64 1) (cast u32 (var sp)))
+              (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+              (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+              (slice_set state_inout (i64 4) (u32 2))
+              (slice_set state_inout (i64 5) (cast u32 (var pc)))
+              (ret (i32 3))))
+          (let ins_pc i64 (var pc))
+          (let raw u64 (slice_load_u64_le (var code_bytes) (<< (var ins_pc) (i64 3))))
+          (let op u64 (& (var raw) (u64 255)))
+          (let flags u32 (cast u32 (& (>> (var raw) (u64 8)) (u64 255))))
+          (let a i64 (cast i64 (& (>> (var raw) (u64 16)) (u64 65535))))
+          (let b i64 (cast i64 (>> (var raw) (u64 32))))
+          (let handled i32 (i32 0))
+
+          ; Exclusive if/else-if dispatch (ordered hot-first + jump-table friendly)
+          (if (eq (var op) (u64 5))
+            (then
+              ; 5 = LoadLocal
+              (if (and (lt (var sp) (i64 64)) (lt (var a) (i64 16)))
+                (then
+                  (let fofs i64 (mul (var a) (i64 24)))
+                  (let ftag u32 (cast u32 (slice_index (var frame_bytes) (add (var fofs) (i64 16)))))
+                  (if (lt (var ftag) (u32 7))
+                    (then
+                      (let dofs i64 (mul (var sp) (i64 24)))
+                      (slice_store_u64_le stack_bytes (var dofs) (slice_load_u64_le (var frame_bytes) (var fofs)))
+                      (slice_store_u64_le stack_bytes (add (var dofs) (i64 8)) (slice_load_u64_le (var frame_bytes) (add (var fofs) (i64 8))))
+                      (slice_set stack_bytes (add (var dofs) (i64 16)) (cast u8 (var ftag)))
+                      (set sp (add (var sp) (i64 1)))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 10))
+            (then
+              ; 10 = AddLocal (inline overflow check, zero call overhead)
+              (if (and (gte (var sp) (i64 1)) (lt (var a) (i64 16)))
+                (then
+                  (let lofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let rofs i64 (mul (var a) (i64 24)))
+                  (let ta u32 (cast u32 (slice_index (var stack_bytes) (add (var lofs) (i64 16)))))
+                  (let tb u32 (cast u32 (slice_index (var frame_bytes) (add (var rofs) (i64 16)))))
+                  (if (and (eq (var ta) (u32 2)) (eq (var tb) (u32 2)))
+                    (then
+                      (let va i64 (cast i64 (slice_load_u64_le (var stack_bytes) (var lofs))))
+                      (let vb i64 (cast i64 (slice_load_u64_le (var frame_bytes) (var rofs))))
+                      (if (or (and (gt (var vb) (i64 0)) (gt (var va) (sub (var max_i64) (var vb))))
+                              (and (lt (var vb) (i64 0)) (lt (var va) (sub (var min_i64) (var vb)))))
+                        (then
+                          (set steps_left (sub (var steps_left) (i64 1)))
+                          (slice_set state_inout (i64 0) (cast u32 (var ins_pc)))
+                          (slice_set state_inout (i64 1) (cast u32 (var sp)))
+                          (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+                          (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+                          (slice_set state_inout (i64 4) (u32 14))
+                          (slice_set state_inout (i64 5) (cast u32 (var ins_pc)))
+                          (ret (i32 3))))
+                      (slice_store_u64_le stack_bytes (var lofs) (cast u64 (add (var va) (var vb))))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 6))
+            (then
+              ; 6 = StoreLocal
+              (if (and (gte (var sp) (i64 1)) (lt (var a) (i64 16)))
+                (then
+                  (let sofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let fofs i64 (mul (var a) (i64 24)))
+                  (let stag u32 (cast u32 (slice_index (var stack_bytes) (add (var sofs) (i64 16)))))
+                  (let dtag u32 (cast u32 (slice_index (var frame_bytes) (add (var fofs) (i64 16)))))
+                  (if (and (lt (var stag) (u32 7)) (lt (var dtag) (u32 7)))
+                    (then
+                      (slice_store_u64_le frame_bytes (var fofs) (slice_load_u64_le (var stack_bytes) (var sofs)))
+                      (slice_store_u64_le frame_bytes (add (var fofs) (i64 8)) (slice_load_u64_le (var stack_bytes) (add (var sofs) (i64 8))))
+                      (slice_set frame_bytes (add (var fofs) (i64 16)) (cast u8 (var stag)))
+                      (let nxt i64 (add (var a) (i64 1)))
+                      (if (gt (var nxt) (var max_used)) (then (set max_used (var nxt))))
+                      (set sp (sub (var sp) (i64 1)))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 36))
+            (then
+              ; 36 = ForEachNext (zero-yield POD loop)
+              (let has_lp u32 (slice_index (var loop_meta) (i64 0)))
+              (if (and (eq (var has_lp) (u32 1)) (lt (var a) (i64 16)))
+                (then
+                  (let lidx i64 (cast i64 (slice_index (var loop_meta) (i64 1))))
+                  (let lsz i64 (cast i64 (slice_index (var loop_meta) (i64 2))))
+                  (let lit u32 (slice_index (var loop_meta) (i64 3)))
+                  (let lmax u32 (slice_index (var loop_meta) (i64 4)))
+                  (let eofs i64 (mul (var lidx) (i64 24)))
+                  (if (and (lt (var lidx) (var lsz))
+                           (and (gte (var loop_elems_len) (i64 24)) (lte (var eofs) (sub (var loop_elems_len) (i64 24)))))
+                    (then
+                      (if (gte (var lit) (var lmax))
+                        (then
+                          (set steps_left (sub (var steps_left) (i64 1)))
+                          (slice_set state_inout (i64 0) (cast u32 (var ins_pc)))
+                          (slice_set state_inout (i64 1) (cast u32 (var sp)))
+                          (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+                          (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+                          (slice_set state_inout (i64 4) (u32 18))
+                          (slice_set state_inout (i64 5) (cast u32 (var ins_pc)))
+                          (ret (i32 3))))
+                      (let fofs i64 (mul (var a) (i64 24)))
+                      (let etag u32 (cast u32 (slice_index (var loop_elems) (add (var eofs) (i64 16)))))
+                      (let dtag u32 (cast u32 (slice_index (var frame_bytes) (add (var fofs) (i64 16)))))
+                      (if (and (lt (var etag) (u32 7)) (lt (var dtag) (u32 7)))
+                        (then
+                          (slice_store_u64_le frame_bytes (var fofs) (slice_load_u64_le (var loop_elems) (var eofs)))
+                          (slice_store_u64_le frame_bytes (add (var fofs) (i64 8)) (slice_load_u64_le (var loop_elems) (add (var eofs) (i64 8))))
+                          (slice_set frame_bytes (add (var fofs) (i64 16)) (cast u8 (var etag)))
+                          (let nxt i64 (add (var a) (i64 1)))
+                          (if (gt (var nxt) (var max_used)) (then (set max_used (var nxt))))
+                          (slice_set loop_meta (i64 1) (cast u32 (add (var lidx) (i64 1))))
+                          (slice_set loop_meta (i64 3) (add (var lit) (u32 1)))
+                          (set pc (var b))
+                          (set steps_left (sub (var steps_left) (i64 1)))
+                          (set handled (i32 1)))))))))
+          (else (if (eq (var op) (u64 4))
+            (then
+              ; 4 = LoadConst
+              (let cofs i64 (mul (var a) (i64 24)))
+              (if (and (lt (var sp) (i64 64))
+                       (and (gte (var const_bytes_len) (i64 24)) (lte (var cofs) (sub (var const_bytes_len) (i64 24)))))
+                (then
+                  (let ctag u32 (cast u32 (slice_index (var const_bytes) (add (var cofs) (i64 16)))))
+                  (if (lt (var ctag) (u32 7))
+                    (then
+                      (let dofs i64 (mul (var sp) (i64 24)))
+                      (slice_store_u64_le stack_bytes (var dofs) (slice_load_u64_le (var const_bytes) (var cofs)))
+                      (slice_store_u64_le stack_bytes (add (var dofs) (i64 8)) (slice_load_u64_le (var const_bytes) (add (var cofs) (i64 8))))
+                      (slice_set stack_bytes (add (var dofs) (i64 16)) (cast u8 (var ctag)))
+                      (set sp (add (var sp) (i64 1)))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (and (gte (var op) (u64 20)) (lte (var op) (u64 25)))
+            (then
+              ; 20..25 = EqConst..GteConst
+              (let cofs i64 (mul (var a) (i64 24)))
+              (if (and (gte (var sp) (i64 1))
+                       (and (gte (var const_bytes_len) (i64 24)) (lte (var cofs) (sub (var const_bytes_len) (i64 24)))))
+                (then
+                  (let lofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let ta u32 (cast u32 (slice_index (var stack_bytes) (add (var lofs) (i64 16)))))
+                  (let tb u32 (cast u32 (slice_index (var const_bytes) (add (var cofs) (i64 16)))))
+                  (let cmp_r i32 (call "vp::fn:dendron_pod_compare_scalar"
+                    (var ta) (slice_load_u64_le (var stack_bytes) (var lofs))
+                    (var tb) (slice_load_u64_le (var const_bytes) (var cofs))
+                    (cast i32 (sub (var op) (u64 20)))))
+                  (if (gte (var cmp_r) (i32 0))
+                    (then
+                      (slice_store_u64_le stack_bytes (var lofs) (cast u64 (var cmp_r)))
+                      (slice_set stack_bytes (add (var lofs) (i64 16)) (cast u8 (u32 1)))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 33))
+            (then
+              ; 33 = JmpIfFalseKeep
+              (if (gte (var sp) (i64 1))
+                (then
+                  (let sofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let stag u32 (cast u32 (slice_index (var stack_bytes) (add (var sofs) (i64 16)))))
+                  (if (eq (var stag) (u32 1))
+                    (then
+                      (let bv u32 (cast u32 (slice_index (var stack_bytes) (var sofs))))
+                      (if (eq (var bv) (u32 0))
+                        (then (set pc (var b)))
+                        (else
+                          (set sp (sub (var sp) (i64 1)))
+                          (set pc (add (var ins_pc) (i64 1)))))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 34))
+            (then
+              ; 34 = JmpIfTrueKeep
+              (if (gte (var sp) (i64 1))
+                (then
+                  (let sofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let stag u32 (cast u32 (slice_index (var stack_bytes) (add (var sofs) (i64 16)))))
+                  (if (eq (var stag) (u32 1))
+                    (then
+                      (let bv u32 (cast u32 (slice_index (var stack_bytes) (var sofs))))
+                      (if (neq (var bv) (u32 0))
+                        (then (set pc (var b)))
+                        (else
+                          (set sp (sub (var sp) (i64 1)))
+                          (set pc (add (var ins_pc) (i64 1)))))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 32))
+            (then
+              ; 32 = JmpIfFalse
+              (if (gte (var sp) (i64 1))
+                (then
+                  (let sofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let stag u32 (cast u32 (slice_index (var stack_bytes) (add (var sofs) (i64 16)))))
+                  (if (eq (var stag) (u32 1))
+                    (then
+                      (let bv u32 (cast u32 (slice_index (var stack_bytes) (var sofs))))
+                      (set sp (sub (var sp) (i64 1)))
+                      (if (eq (var bv) (u32 0))
+                        (then (set pc (var b)))
+                        (else (set pc (add (var ins_pc) (i64 1)))))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 31))
+            (then
+              ; 31 = Jmp
+              (set pc (var b))
+              (set steps_left (sub (var steps_left) (i64 1)))
+              (set handled (i32 1)))
+          (else (if (eq (var op) (u64 0))
+            (then
+              ; 0 = Halt
+              (set steps_left (sub (var steps_left) (i64 1)))
+              (slice_set state_inout (i64 0) (cast u32 (add (var ins_pc) (i64 1))))
+              (slice_set state_inout (i64 1) (cast u32 (var sp)))
+              (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+              (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+              (slice_set state_inout (i64 4) (var flags))
+              (ret (i32 0)))
+          (else (if (eq (var op) (u64 1))
+            (then
+              ; 1 = Return
+              (if (lt (var sp) (i64 1)) (then (ret (i32 4))))
+              (set steps_left (sub (var steps_left) (i64 1)))
+              (slice_set state_inout (i64 0) (cast u32 (add (var ins_pc) (i64 1))))
+              (slice_set state_inout (i64 1) (cast u32 (var sp)))
+              (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+              (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+              (slice_set state_inout (i64 4) (var flags))
+              (ret (i32 1)))
+          (else (if (eq (var op) (u64 2))
+            (then
+              ; 2 = ReturnNull
+              (set steps_left (sub (var steps_left) (i64 1)))
+              (slice_set state_inout (i64 0) (cast u32 (add (var ins_pc) (i64 1))))
+              (slice_set state_inout (i64 1) (cast u32 (var sp)))
+              (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+              (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+              (ret (i32 2)))
+          (else (if (eq (var op) (u64 3))
+            (then
+              ; 3 = Pop
+              (if (gte (var sp) (i64 1))
+                (then
+                  (let pofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let ptag u32 (cast u32 (slice_index (var stack_bytes) (add (var pofs) (i64 16)))))
+                  (if (lt (var ptag) (u32 7))
+                    (then
+                      (set sp (sub (var sp) (i64 1)))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 7))
+            (then
+              ; 7 = Not
+              (if (gte (var sp) (i64 1))
+                (then
+                  (let sofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let stag u32 (cast u32 (slice_index (var stack_bytes) (add (var sofs) (i64 16)))))
+                  (if (eq (var stag) (u32 1))
+                    (then
+                      (let bv u32 (cast u32 (slice_index (var stack_bytes) (var sofs))))
+                      (let nb u32 (u32 1))
+                      (if (neq (var bv) (u32 0)) (then (set nb (u32 0))))
+                      (slice_store_u64_le stack_bytes (var sofs) (cast u64 (var nb)))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (eq (var op) (u64 8))
+            (then
+              ; 8 = Neg
+              (if (gte (var sp) (i64 1))
+                (then
+                  (let sofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let stag u32 (cast u32 (slice_index (var stack_bytes) (add (var sofs) (i64 16)))))
+                  (if (eq (var stag) (u32 2))
+                    (then
+                      (let v i64 (cast i64 (slice_load_u64_le (var stack_bytes) (var sofs))))
+                      (if (eq (var v) (var min_i64))
+                        (then
+                          (set steps_left (sub (var steps_left) (i64 1)))
+                          (slice_set state_inout (i64 0) (cast u32 (var ins_pc)))
+                          (slice_set state_inout (i64 1) (cast u32 (var sp)))
+                          (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+                          (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+                          (slice_set state_inout (i64 4) (u32 14))
+                          (slice_set state_inout (i64 5) (cast u32 (var ins_pc)))
+                          (ret (i32 3))))
+                      (slice_store_u64_le stack_bytes (var sofs) (cast u64 (sub (i64 0) (var v))))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))
+                    (else (if (eq (var stag) (u32 3))
+                      (then
+                        (let fv f64 (bitcast f64 (slice_load_u64_le (var stack_bytes) (var sofs))))
+                        (slice_store_u64_le stack_bytes (var sofs) (bitcast u64 (sub (f64 0.0) (var fv))))
+                        (set pc (add (var ins_pc) (i64 1)))
+                        (set steps_left (sub (var steps_left) (i64 1)))
+                        (set handled (i32 1)))))))))
+          (else (if (and (gte (var op) (u64 14)) (lte (var op) (u64 19)))
+            (then
+              ; 14..19 = Eq..Gte
+              (if (gte (var sp) (i64 2))
+                (then
+                  (let lofs i64 (mul (sub (var sp) (i64 2)) (i64 24)))
+                  (let rofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let ta u32 (cast u32 (slice_index (var stack_bytes) (add (var lofs) (i64 16)))))
+                  (let tb u32 (cast u32 (slice_index (var stack_bytes) (add (var rofs) (i64 16)))))
+                  (let cmp_r i32 (call "vp::fn:dendron_pod_compare_scalar"
+                    (var ta) (slice_load_u64_le (var stack_bytes) (var lofs))
+                    (var tb) (slice_load_u64_le (var stack_bytes) (var rofs))
+                    (cast i32 (sub (var op) (u64 14)))))
+                  (if (gte (var cmp_r) (i32 0))
+                    (then
+                      (slice_store_u64_le stack_bytes (var lofs) (cast u64 (var cmp_r)))
+                      (slice_set stack_bytes (add (var lofs) (i64 16)) (cast u8 (u32 1)))
+                      (set sp (sub (var sp) (i64 1)))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1)))))))
+          (else (if (or (eq (var op) (u64 9)) (or (eq (var op) (u64 11)) (or (eq (var op) (u64 12)) (eq (var op) (u64 13)))))
+            (then
+              ; 9=Add, 11=Sub, 12=Mul, 13=Div (i64 fast path)
+              (if (gte (var sp) (i64 2))
+                (then
+                  (let lofs i64 (mul (sub (var sp) (i64 2)) (i64 24)))
+                  (let rofs i64 (mul (sub (var sp) (i64 1)) (i64 24)))
+                  (let ta u32 (cast u32 (slice_index (var stack_bytes) (add (var lofs) (i64 16)))))
+                  (let tb u32 (cast u32 (slice_index (var stack_bytes) (add (var rofs) (i64 16)))))
+                  (if (and (eq (var ta) (u32 2)) (eq (var tb) (u32 2)))
+                    (then
+                      (let va i64 (cast i64 (slice_load_u64_le (var stack_bytes) (var lofs))))
+                      (let vb i64 (cast i64 (slice_load_u64_le (var stack_bytes) (var rofs))))
+                      (let ok i32 (i32 0))
+                      (if (eq (var op) (u64 9)) (then (set ok (call "h::fn:dendron_checked_add_i64" (var va) (var vb) (buf_as_mut_slice tmp_out)))))
+                      (if (eq (var op) (u64 11)) (then (set ok (call "h::fn:dendron_checked_sub_i64" (var va) (var vb) (buf_as_mut_slice tmp_out)))))
+                      (if (eq (var op) (u64 12)) (then (set ok (call "h::fn:dendron_checked_mul_i64" (var va) (var vb) (buf_as_mut_slice tmp_out)))))
+                      (if (eq (var op) (u64 13)) (then (set ok (call "h::fn:dendron_checked_div_i64" (var va) (var vb) (buf_as_mut_slice tmp_out)))))
+                      (if (eq (var ok) (i32 0))
+                        (then
+                          (set steps_left (sub (var steps_left) (i64 1)))
+                          (slice_set state_inout (i64 0) (cast u32 (var ins_pc)))
+                          (slice_set state_inout (i64 1) (cast u32 (var sp)))
+                          (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+                          (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+                          (slice_set state_inout (i64 4) (u32 14))
+                          (slice_set state_inout (i64 5) (cast u32 (var ins_pc)))
+                          (ret (i32 3))))
+                      (slice_store_u64_le stack_bytes (var lofs) (cast u64 (slice_index (buf_as_slice tmp_out) (i64 0))))
+                      (set sp (sub (var sp) (i64 1)))
+                      (set pc (add (var ins_pc) (i64 1)))
+                      (set steps_left (sub (var steps_left) (i64 1)))
+                      (set handled (i32 1))))))))))))))))))))))))))))))))))))))))))
+
+          (if (eq (var handled) (i32 0))
+            (then
+              (slice_set state_inout (i64 0) (cast u32 (var ins_pc)))
+              (slice_set state_inout (i64 1) (cast u32 (var sp)))
+              (slice_set state_inout (i64 2) (cast u32 (var steps_left)))
+              (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+              (ret (i32 4))))))
+      (slice_set state_inout (i64 0) (cast u32 (var pc)))
+      (slice_set state_inout (i64 1) (cast u32 (var sp)))
+      (slice_set state_inout (i64 2) (u32 0))
+      (slice_set state_inout (i64 3) (cast u32 (var max_used)))
+      (slice_set state_inout (i64 4) (u32 17))
+      (slice_set state_inout (i64 5) (cast u32 (var pc)))
+      (ret (i32 3))))
+
+  ; Smoke test: LoadConst(0) [i64 42], Return(flags=1) -> status 1, top == 42
+  (fn "fn:test_vm_const_return"
+    (name "test_vm_const_return")
+    (export_c false)
+    (vis private)
+    (params)
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let code (stack_buf u8 16) (stack_buf_zero u8 16))
+      (let consts (stack_buf u8 24) (stack_buf_zero u8 24))
+      (let stk (stack_buf u8 1536) (stack_buf_zero u8 1536))
+      (let frm (stack_buf u8 384) (stack_buf_zero u8 384))
+      (let lmeta (stack_buf u32 5) (stack_buf_zero u32 5))
+      (let st (stack_buf u32 6) (stack_buf_zero u32 6))
+      (slice_store_u64_le consts (i64 0) (u64 42))
+      (slice_set consts (i64 16) (cast u8 (u32 2)))
+      (slice_store_u64_le code (i64 0) (u64 4))
+      (slice_store_u64_le code (i64 8) (u64 257))
+      (slice_set st (i64 2) (u32 100))
+      (let rc i32 (call "fn:dendron_vm_run_segment"
+        (buf_as_slice code) (buf_as_slice consts)
+        (buf_as_mut_slice stk) (buf_as_mut_slice frm)
+        (buf_as_slice consts) (buf_as_mut_slice lmeta) (buf_as_mut_slice st)))
+      (if (neq (var rc) (i32 1)) (then (ret (i64 -1))))
+      (ret (cast i64 (slice_load_u64_le (buf_as_slice stk) (i64 0))))))
+
+  (test "test:vm_const_return_42"
+    (target "fn:test_vm_const_return")
+    (args)
+    (expect (i64 42))))

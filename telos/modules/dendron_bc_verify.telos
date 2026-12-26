@@ -1,0 +1,110 @@
+(module "dendron_bc_verify"
+  (ir_version 7)
+
+  ; Static bytecode verifier over packed 8-byte dendron::Instruction stream (little-endian).
+  ; Instruction layout (64 bits):
+  ;   bits  0..7  : op    (ByteOp 0..40)
+  ;   bits  8..15 : flags
+  ;   bits 16..31 : a     (const index / local slot)
+  ;   bits 32..63 : b     (jump target ip / host call index / node id)
+  ;
+  ; Returns 0 if every instruction is well-formed and all jump/const/host indices are in bounds;
+  ; otherwise returns (pc + 1) > 0 indicating the first invalid instruction (or -1 if empty/misaligned).
+  (fn "fn:dendron_bc_verify_program"
+    (name "dendron_bc_verify_program")
+    (export_c true)
+    (vis public)
+    (params
+      (code_bytes (slice u8))
+      (const_count u32)
+      (host_expr_count u32)
+      (host_stmt_count u32))
+    (ret i32)
+    (effects read_mem)
+    (body
+      (let nbytes i64 (slice_len (var code_bytes)))
+      (if (or (eq (var nbytes) (i64 0)) (neq (& (var nbytes) (i64 7)) (i64 0)))
+        (then (ret (i32 -1))))
+      (let n_ins i64 (>> (var nbytes) (i64 3)))
+      (let n_ins_u64 u64 (cast u64 (var n_ins)))
+      (let c_cnt u64 (cast u64 (var const_count)))
+      (let he_cnt u64 (cast u64 (var host_expr_count)))
+      (let hs_cnt u64 (cast u64 (var host_stmt_count)))
+      (let pc i64 (i64 0))
+      (while (lt (var pc) (var n_ins))
+        (invariant (and (gte (var pc) (i64 0)) (lte (var pc) (var n_ins))))
+        (decreases (sub (var n_ins) (var pc)))
+        (body
+          (let ofs i64 (<< (var pc) (i64 3)))
+          (let raw u64 (slice_load_u64_le (var code_bytes) (var ofs)))
+          (let op u64 (& (var raw) (u64 255)))
+          (let a u64 (& (>> (var raw) (u64 16)) (u64 65535)))
+          (let b u64 (>> (var raw) (u64 32)))
+          ; Valid ByteOp range: 0 (Halt) .. 40 (CallHostStmt)
+          (if (gt (var op) (u64 40))
+            (then (ret (cast i32 (add (var pc) (i64 1))))))
+          ; Constant pool index checks:
+          ; LoadConst(4), EqConst..GteConst(20..25), PrefixConst(27), InConstSet(29), Delay(38)
+          (if (or (eq (var op) (u64 4))
+                  (or (and (gte (var op) (u64 20)) (lte (var op) (u64 25)))
+                      (or (eq (var op) (u64 27))
+                          (or (eq (var op) (u64 29)) (eq (var op) (u64 38))))))
+            (then
+              (if (gte (var a) (var c_cnt))
+                (then (ret (cast i32 (add (var pc) (i64 1))))))))
+          ; Jump target checks: Jmp(31), JmpIfFalse(32), JmpIfFalseKeep(33), JmpIfTrueKeep(34),
+          ; ForEachInit(35), ForEachNext(36)
+          (if (and (gte (var op) (u64 31)) (lte (var op) (u64 36)))
+            (then
+              (if (gte (var b) (var n_ins_u64))
+                (then (ret (cast i32 (add (var pc) (i64 1))))))))
+          ; ForEachBreak(37): b == 0 allowed (outside loop -> ExecSignal::Break), else b < n_ins
+          (if (and (eq (var op) (u64 37)) (neq (var b) (u64 0)))
+            (then
+              (if (gte (var b) (var n_ins_u64))
+                (then (ret (cast i32 (add (var pc) (i64 1))))))))
+          ; CallHostExpr(39)
+          (if (eq (var op) (u64 39))
+            (then
+              (if (gte (var b) (var he_cnt))
+                (then (ret (cast i32 (add (var pc) (i64 1))))))))
+          ; CallHostStmt(40)
+          (if (eq (var op) (u64 40))
+            (then
+              (if (gte (var b) (var hs_cnt))
+                (then (ret (cast i32 (add (var pc) (i64 1))))))))
+          (set pc (add (var pc) (i64 1)))))
+      (ret (i32 0))))
+
+  ; Smoke test: single Halt instruction (0) verifies cleanly
+  (fn "fn:test_halt_valid"
+    (name "test_halt_valid")
+    (export_c false)
+    (vis private)
+    (params)
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (let code (stack_buf u8 8) (stack_buf_zero u8 8))
+      (ret (call "fn:dendron_bc_verify_program" (buf_as_slice code) (u32 0) (u32 0) (u32 0)))))
+
+  (fn "fn:test_bad_op_rejected"
+    (name "test_bad_op_rejected")
+    (export_c false)
+    (vis private)
+    (params)
+    (ret i32)
+    (effects read_mem write_mem)
+    (body
+      (let code (stack_buf u8 8) (stack_buf_zero u8 8))
+      (slice_store_u64_le code (i64 0) (u64 99))
+      (ret (call "fn:dendron_bc_verify_program" (buf_as_slice code) (u32 0) (u32 0) (u32 0)))))
+
+  (test "test:halt_valid"
+    (target "fn:test_halt_valid")
+    (args)
+    (expect (i32 0)))
+  (test "test:bad_op_rejected"
+    (target "fn:test_bad_op_rejected")
+    (args)
+    (expect (i32 1))))

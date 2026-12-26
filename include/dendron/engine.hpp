@@ -50,6 +50,7 @@ public:
     EvalFrame materialize() const;
 
 private:
+    friend class BytecodeVM;
     Value& overflow_slot_mut(uint16_t idx);
     const Value& overflow_slot_const(uint16_t idx) const noexcept;
 

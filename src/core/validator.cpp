@@ -1,4 +1,7 @@
 #include "dendron/validator.hpp"
+#ifdef DENDRON_USE_TELOS
+#include "dendron_telos.h"
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -467,7 +470,59 @@ ValidationResult Validator::validate(AstModule& mod,
 
     std::vector<NodeId> post_order;
     post_order.reserve(mod.nodes.size());
+#ifdef DENDRON_USE_TELOS
+    {
+        const size_t n = mod.nodes.size();
+        constexpr size_t kStackFastNodes = 256;
+        uint32_t coff_stk[kStackFastNodes];
+        uint32_t ccnt_stk[kStackFastNodes];
+        uint32_t aoff_stk[kStackFastNodes];
+        uint32_t acnt_stk[kStackFastNodes];
+        uint8_t color_stk[kStackFastNodes];
+        uint32_t sh_stk[kStackFastNodes];
+        uint32_t sid_stk[kStackFastNodes];
+        uint32_t snx_stk[kStackFastNodes];
+        uint32_t sdp_stk[kStackFastNodes];
+        uint32_t po_stk[kStackFastNodes];
+        uint32_t meta[2] = {0, 0};
+
+        bool telos_handled = false;
+        if (n > 0 && n <= kStackFastNodes) {
+            for (size_t i = 0; i < n; ++i) {
+                coff_stk[i] = mod.nodes[i].child_offset;
+                ccnt_stk[i] = mod.nodes[i].child_count;
+                aoff_stk[i] = mod.nodes[i].attr_offset;
+                acnt_stk[i] = mod.nodes[i].attr_count;
+            }
+            const int32_t rc = dendron_validate_ast_structure(
+                telos_slice_u32{coff_stk, static_cast<int64_t>(n)},
+                telos_slice_u32{ccnt_stk, static_cast<int64_t>(n)},
+                telos_slice_u32{aoff_stk, static_cast<int64_t>(n)},
+                telos_slice_u32{acnt_stk, static_cast<int64_t>(n)},
+                telos_slice_u32{mod.children.data(), static_cast<int64_t>(mod.children.size())},
+                static_cast<uint32_t>(mod.attrs.size()),
+                telos_slice_u32{mod.roots.data(), static_cast<int64_t>(mod.roots.size())},
+                limits.max_nodes,
+                limits.max_depth,
+                telos_mut_slice_u8{color_stk, static_cast<int64_t>(n)},
+                telos_mut_slice_u32{sh_stk, static_cast<int64_t>(n)},
+                telos_mut_slice_u32{sid_stk, static_cast<int64_t>(kStackFastNodes)},
+                telos_mut_slice_u32{snx_stk, static_cast<int64_t>(kStackFastNodes)},
+                telos_mut_slice_u32{sdp_stk, static_cast<int64_t>(kStackFastNodes)},
+                telos_mut_slice_u32{po_stk, static_cast<int64_t>(n)},
+                telos_mut_slice_u32{meta, 2});
+            if (rc == 0) {
+                post_order.assign(po_stk, po_stk + meta[0]);
+                telos_handled = true;
+            }
+        }
+        if (!telos_handled) {
+            collect_post_order_dfs(mod, limits, result, post_order);
+        }
+    }
+#else
     collect_post_order_dfs(mod, limits, result, post_order);
+#endif
 
     for (NodeId id : post_order) {
         const Node& node = mod.nodes[id];
