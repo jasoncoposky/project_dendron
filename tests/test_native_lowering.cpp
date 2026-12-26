@@ -666,6 +666,19 @@ TEST(native_cache_fallback_and_async_hotswap) {
         stop.store(true, std::memory_order_relaxed);
         for (auto& th : readers) th.join();
         ASSERT_TRUE(total_ok.load() > 0);
+
+        // 6e. Second compile_async on the same NativeCompiler hits the hot in-memory dlopen cache
+        // synchronously (NativeSo ready immediately, even after the previous handle is dropped!).
+        handle.reset();
+        auto hres2 = ca.compile_async(mod, mod->roots[0], *schema, engine);
+        ASSERT_TRUE(hres2.ok());
+        ASSERT_TRUE(hres2.value()->is_native_ready());
+        ASSERT_TRUE(hres2.value()->active_backend() == NativeBackend::NativeSo);
+        EvalFrame f2;
+        auto er2 = hres2.value()->run(f2, host);
+        ASSERT_TRUE(er2.ok());
+        ASSERT_EQ(er2.value.as_i64(), 42);
+
         std::filesystem::remove_all(async_cache);
     }
 

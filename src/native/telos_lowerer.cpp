@@ -244,7 +244,7 @@ public:
         ir += "      (max_steps i64)\n";
         ir += "      (max_loop_iters i64)\n";
         ir += "      (host_expr_cb (fn_ptr (params u64 i32 i64 (mut_slice u8)) (ret i32) (effects read_mem write_mem)))\n";
-        ir += "      (host_stmt_cb (fn_ptr (params u64 i32 (mut_slice u8)) (ret i32) (effects read_mem write_mem)))\n";
+        ir += "      (host_stmt_cb (fn_ptr (params u64 i32) (ret i32) (effects read_mem write_mem)))\n";
         ir += "      (value_op_cb (fn_ptr (params u64 i32 i64 i64 i64 (mut_slice u8)) (ret i64) (effects read_mem write_mem))))\n";
         ir += "    (ret i32)\n";
         ir += "    (effects read_mem write_mem)\n";
@@ -1438,7 +1438,7 @@ private:
         data_.host_stmt_calls.push_back(HostStmtCall{fn, id});
         const std::string hs = fresh_var("hs");
         emit_line("(let " + hs + " i32 (call_indirect (var host_stmt_cb) (var rt_ctx) (i32 " +
-                  std::to_string(call_idx) + ") (var out_val)))");
+                  std::to_string(call_idx) + ")))");
         if (!loop_brk_vars_.empty()) {
             emit_line("(if (eq (var " + hs + ") (i32 2)) (then (set " + loop_brk_vars_.back() +
                       " (bool true))) (else (if (neq (var " + hs + ") (i32 0)) (then (ret (var " + hs + "))))))");

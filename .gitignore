@@ -74,3 +74,4 @@ compile_commands.json
 .cache/
 .vscode/
 .idea/
+.superpowers/

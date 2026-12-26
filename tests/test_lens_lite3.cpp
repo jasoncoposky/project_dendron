@@ -4,6 +4,9 @@
 #include "dendron/codec_lite3.hpp"
 #include "dendron/dialects.hpp"
 #include "dendron/lens_lite3.hpp"
+#ifdef DENDRON_LENS_HAS_NATIVE
+#include "dendron/native.hpp"
+#endif
 #include "dendron/pass.hpp"
 
 #include "buffer.hpp"
@@ -878,3 +881,75 @@ TEST(lens_caller_frame_reuse_and_single_probe_types) {
         ASSERT_EQ(out.get_type_noexcept(0, hk("nil_copy")), lite3cpp::Type::Null);
     }
 }
+
+#ifdef DENDRON_LENS_HAS_NATIVE
+TEST(lens_native_async_hotswap_matches_vm) {
+    auto schema = default_lens_schema();
+    const auto op = [&](std::string_view name) { return *schema->find_op(name); };
+
+    // Redact SSN and clamp score via CompiledLens with NativeCompiler.
+    AstBuilder b;
+    NodeId c_all = b.node(op("lite3.lens.copy_all"), NodeCategory::Stmt).build();
+    NodeId del_ssn = b.node(op("lite3.lens.drop"), NodeCategory::Stmt)
+                         .attr("key", Value::from_string_view("ssn"))
+                         .build();
+    NodeId get_score = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                           .attr("path", Value::from_string_view("score"))
+                           .build();
+    NodeId lit_100a = b.node(op("core.literal.i64"), NodeCategory::Expr)
+                          .attr("value", Value::from_i64(100))
+                          .build();
+    NodeId gt_100 = b.node(op("core.cmp.gt"), NodeCategory::Expr)
+                        .child(get_score)
+                        .child(lit_100a)
+                        .build();
+    NodeId lit_100b = b.node(op("core.literal.i64"), NodeCategory::Expr)
+                          .attr("value", Value::from_i64(100))
+                          .build();
+    NodeId get_score2 = b.node(op("lite3.lens.get"), NodeCategory::Expr)
+                            .attr("path", Value::from_string_view("score"))
+                            .build();
+    NodeId ite = b.node(op("core.logic.ite"), NodeCategory::Expr)
+                     .child(gt_100)
+                     .child(lit_100b)
+                     .child(get_score2)
+                     .build();
+    NodeId set_clamped = b.node(op("lite3.lens.set"), NodeCategory::Stmt)
+                             .attr("key", Value::from_string_view("clamped"))
+                             .child(ite)
+                             .build();
+    NodeId root = b.node(op("core.control.seq"), NodeCategory::Stmt)
+                      .child(c_all)
+                      .child(del_ssn)
+                      .child(set_clamped)
+                      .build();
+    b.add_root(root);
+
+    NativeCompilerOptions opts;
+    opts.allow_vm_fallback = true;
+    NativeCompiler compiler(opts);
+
+    auto compiled = CompiledLens::compile(b.build_mutable(), schema, {}, &compiler);
+    ASSERT_TRUE(compiled.ok());
+    ASSERT_TRUE(compiled.value()->native_handle() != nullptr);
+    const bool ready = compiled.value()->native_handle()->wait_for_native(std::chrono::seconds(20));
+    if (!ready) {
+        std::fprintf(stderr, "native lens fallback_reason: %s\n",
+                     compiled.value()->native_handle()->fallback_reason().c_str());
+    }
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(compiled.value()->native_handle()->active_backend() == NativeBackend::NativeSo);
+
+    lite3cpp::Buffer in;
+    in.init_object();
+    in.set_str(0, hk("ssn"), "123-45-6789");
+    in.set_i64(0, hk("score"), 142);
+
+    lite3cpp::Buffer out;
+    EvalFrame frame;
+    ExecResult res = compiled.value()->apply(in.view(), out, frame);
+    ASSERT_TRUE(res.ok());
+    ASSERT_FALSE(out.try_get_str(0, hk("ssn")).has_value());
+    ASSERT_EQ(*out.try_get_i64(0, hk("clamped")), 100);
+}
+#endif

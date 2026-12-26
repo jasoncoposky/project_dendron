@@ -208,10 +208,9 @@ int32_t dendron_native_host_expr_cb(
 }
 
 int32_t dendron_native_host_stmt_cb(
-    uint64_t rt_ctx, int32_t call_idx, TelosMutSliceU8 out_val) noexcept {
+    uint64_t rt_ctx, int32_t call_idx) noexcept {
     auto* rt = reinterpret_cast<NativeRuntimeCtx*>(static_cast<uintptr_t>(rt_ctx));
-    if (!rt || !rt->prog || !rt->exec_ctx || !out_val.ptr ||
-        !slot_in_bounds(0, out_val.len) ||
+    if (!rt || !rt->prog || !rt->exec_ctx || !rt->out_val_ptr ||
         call_idx < 0 || static_cast<size_t>(call_idx) >= rt->prog->host_stmt_calls.size()) [[unlikely]] {
         if (rt && rt->error == ErrorCode::Ok) {
             rt->error = ErrorCode::InvalidNodeId;
@@ -227,7 +226,7 @@ int32_t dendron_native_host_stmt_cb(
         return static_cast<int32_t>(ExecSignal::Error);
     }
     if (sig == ExecSignal::Return) {
-        write_value_to_slot(*rt, out_val.ptr, rt->exec_ctx->take_return_value());
+        write_value_to_slot(*rt, rt->out_val_ptr, rt->exec_ctx->take_return_value());
     }
     return static_cast<int32_t>(sig);
 }

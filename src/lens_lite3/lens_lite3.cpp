@@ -3,6 +3,9 @@
 #include "dendron/codec_lite3.hpp"
 #include "dendron/dialects.hpp"
 #include "dendron/pass.hpp"
+#ifdef DENDRON_LENS_HAS_NATIVE
+#include "dendron/native.hpp"
+#endif
 
 #include "exception.hpp"
 #include "node.hpp"
@@ -1175,10 +1178,20 @@ std::shared_ptr<const Schema> default_lens_schema() {
 // CompiledLens
 // ============================================================================
 
+CompiledLens::~CompiledLens() = default;
+
 Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile(
     const AstModule& raw_ast,
     std::shared_ptr<const Schema> schema,
     ExecLimits limits) {
+    return compile(raw_ast, std::move(schema), limits, nullptr);
+}
+
+Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile(
+    const AstModule& raw_ast,
+    std::shared_ptr<const Schema> schema,
+    ExecLimits limits,
+    NativeCompiler* native_compiler) {
     try {
         if (!schema) {
             schema = default_lens_schema();
@@ -1212,11 +1225,24 @@ Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile(
             return Result<std::shared_ptr<const CompiledLens>>::failure(prog_res.diagnostics());
         }
 
+        std::shared_ptr<AsyncNativeHandle> native_handle;
+#ifdef DENDRON_LENS_HAS_NATIVE
+        if (native_compiler != nullptr) {
+            auto nh_res = native_compiler->compile_async(mod, mod->roots[0], *schema, *engine);
+            if (nh_res.ok()) {
+                native_handle = std::move(nh_res.value());
+            }
+        }
+#else
+        (void)native_compiler;
+#endif
+
         std::shared_ptr<const CompiledLens> lens(new CompiledLens(
             std::move(schema),
             std::move(engine),
             std::move(mod),
             std::move(prog_res.value()),
+            std::move(native_handle),
             limits));
         return Result<std::shared_ptr<const CompiledLens>>::success(std::move(lens));
     } catch (const lite3cpp::exception& e) {
@@ -1236,6 +1262,14 @@ Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile_json(
     std::string_view json,
     std::shared_ptr<const Schema> schema,
     ExecLimits limits) {
+    return compile_json(json, std::move(schema), limits, nullptr);
+}
+
+Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile_json(
+    std::string_view json,
+    std::shared_ptr<const Schema> schema,
+    ExecLimits limits,
+    NativeCompiler* native_compiler) {
     try {
         if (!schema) {
             schema = default_lens_schema();
@@ -1244,7 +1278,7 @@ Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile_json(
         if (!dec.ok()) {
             return Result<std::shared_ptr<const CompiledLens>>::failure(dec.diagnostics());
         }
-        return compile(dec.value(), std::move(schema), limits);
+        return compile(dec.value(), std::move(schema), limits, native_compiler);
     } catch (const lite3cpp::exception& e) {
         return Result<std::shared_ptr<const CompiledLens>>::failure(Diagnostic{
             Severity::Error, ErrorCode::WireDecodeError, e.what(), kInvalidNode, {}});
@@ -1262,6 +1296,14 @@ Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile_lite3(
     const lite3cpp::Buffer& buf,
     std::shared_ptr<const Schema> schema,
     ExecLimits limits) {
+    return compile_lite3(buf, std::move(schema), limits, nullptr);
+}
+
+Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile_lite3(
+    const lite3cpp::Buffer& buf,
+    std::shared_ptr<const Schema> schema,
+    ExecLimits limits,
+    NativeCompiler* native_compiler) {
     try {
         if (!schema) {
             schema = default_lens_schema();
@@ -1270,7 +1312,7 @@ Result<std::shared_ptr<const CompiledLens>> CompiledLens::compile_lite3(
         if (!dec.ok()) {
             return Result<std::shared_ptr<const CompiledLens>>::failure(dec.diagnostics());
         }
-        return compile(dec.value(), std::move(schema), limits);
+        return compile(dec.value(), std::move(schema), limits, native_compiler);
     } catch (const lite3cpp::exception& e) {
         return Result<std::shared_ptr<const CompiledLens>>::failure(Diagnostic{
             Severity::Error, ErrorCode::WireDecodeError, e.what(), kInvalidNode, {}});
@@ -1318,7 +1360,13 @@ ExecResult CompiledLens::apply(lite3cpp::BufferView in,
         HostContext host;
         host.set(kLensContextHostSlot, &lens_ctx);
 
+#ifdef DENDRON_LENS_HAS_NATIVE
+        ExecResult res = native_handle_
+                             ? native_handle_->run(frame, host, limits_)
+                             : BytecodeVM::run(*program_, frame, host, limits_);
+#else
         ExecResult res = BytecodeVM::run(*program_, frame, host, limits_);
+#endif
         if (!res.ok()) {
             out.clear();
         }

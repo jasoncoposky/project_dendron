@@ -16,7 +16,7 @@
 
 namespace dendron::native_detail {
 
-inline constexpr uint32_t kDendronNativeAbiVersion = 2u;
+inline constexpr uint32_t kDendronNativeAbiVersion = 3u;
 
 // Matches Telos's C ABI struct telos_mut_slice_u8 exactly.
 struct TelosMutSliceU8 {
@@ -82,7 +82,7 @@ using DendronHostExprCb = int32_t (*)(
     uint64_t rt_ctx, int32_t call_idx, int64_t out_ofs, TelosMutSliceU8 scratch);
 
 using DendronHostStmtCb = int32_t (*)(
-    uint64_t rt_ctx, int32_t call_idx, TelosMutSliceU8 out_val);
+    uint64_t rt_ctx, int32_t call_idx);
 
 using DendronValueOpCb = int64_t (*)(
     uint64_t rt_ctx, int32_t op_code, int64_t a_arg, int64_t b_arg, int64_t out_ofs,
@@ -101,7 +101,7 @@ int32_t dendron_native_host_expr_cb(
     uint64_t rt_ctx, int32_t call_idx, int64_t out_ofs, TelosMutSliceU8 scratch) noexcept;
 
 int32_t dendron_native_host_stmt_cb(
-    uint64_t rt_ctx, int32_t call_idx, TelosMutSliceU8 out_val) noexcept;
+    uint64_t rt_ctx, int32_t call_idx) noexcept;
 
 int64_t dendron_native_value_op_cb(
     uint64_t rt_ctx, int32_t op_code, int64_t a_arg, int64_t b_arg, int64_t out_ofs,

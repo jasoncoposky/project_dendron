@@ -194,6 +194,10 @@ add_library(dendron_lens_lite3 STATIC
 )
 
 target_link_libraries(dendron_lens_lite3 PUBLIC dendron_dialects dendron_codec_lite3)
+if(TARGET dendron_native)
+    target_link_libraries(dendron_lens_lite3 PUBLIC dendron_native)
+    target_compile_definitions(dendron_lens_lite3 PUBLIC DENDRON_LENS_HAS_NATIVE=1)
+endif()
 
 target_compile_options(dendron_lens_lite3 PRIVATE
     -fno-rtti

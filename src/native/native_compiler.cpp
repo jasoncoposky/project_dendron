@@ -332,13 +332,22 @@ struct NativeCompilerImpl {
     std::string resolved_telos_bin;
     std::string resolved_cache_dir;
 
+    static constexpr size_t kMaxHotLibs = 256;
+
     std::mutex cache_mu;
     std::unordered_map<std::string, std::weak_ptr<LoadedSharedLib>> loaded_libs;
+    std::unordered_map<std::string, std::shared_ptr<LoadedSharedLib>> hot_libs;
+    std::deque<std::string> hot_order;
+
+    struct PendingTask {
+        std::weak_ptr<AsyncNativeHandleImpl> handle;
+        std::function<void()> fn;
+    };
 
     // Background worker pool for compile_async()
     std::mutex queue_mu;
     std::condition_variable queue_cv;
-    std::deque<std::function<void()>> queue;
+    std::deque<PendingTask> queue;
     bool stop_workers = false;
     std::vector<std::thread> workers;
     std::atomic<uint64_t> tmp_seq{0};
@@ -354,11 +363,23 @@ struct NativeCompilerImpl {
     }
 
     ~NativeCompilerImpl() {
+        std::deque<PendingTask> cancelled;
         {
             std::lock_guard<std::mutex> lk(queue_mu);
             stop_workers = true;
+            cancelled.swap(queue);
         }
         queue_cv.notify_all();
+        for (auto& pt : cancelled) {
+            if (auto h = pt.handle.lock()) {
+                std::lock_guard<std::mutex> hlk(h->mu);
+                if (!h->finished) {
+                    h->fallback_reason = "NativeCompiler shutting down";
+                    h->finished = true;
+                    h->cv.notify_all();
+                }
+            }
+        }
         for (auto& t : workers) {
             if (t.joinable()) t.join();
         }
@@ -366,41 +387,72 @@ struct NativeCompilerImpl {
 
     void worker_loop() {
         for (;;) {
-            std::function<void()> task;
+            PendingTask task;
             {
                 std::unique_lock<std::mutex> lk(queue_mu);
                 queue_cv.wait(lk, [&]() { return stop_workers || !queue.empty(); });
-                if (stop_workers && queue.empty()) return;
+                if (stop_workers) return;
                 task = std::move(queue.front());
                 queue.pop_front();
             }
-            if (task) task();
+            if (!task.handle.expired() && task.fn) {
+                task.fn();
+            }
         }
     }
 
-    void enqueue(std::function<void()> task) {
+    void enqueue(std::weak_ptr<AsyncNativeHandleImpl> handle, std::function<void()> task) {
         if (workers.empty()) {
-            task();
+            if (!handle.expired() && task) task();
             return;
         }
         {
             std::lock_guard<std::mutex> lk(queue_mu);
-            queue.push_back(std::move(task));
+            if (stop_workers) {
+                if (auto h = handle.lock()) {
+                    std::lock_guard<std::mutex> hlk(h->mu);
+                    h->fallback_reason = "NativeCompiler stopped";
+                    h->finished = true;
+                    h->cv.notify_all();
+                }
+                return;
+            }
+            queue.push_back(PendingTask{std::move(handle), std::move(task)});
         }
         queue_cv.notify_one();
+    }
+
+    std::shared_ptr<LoadedSharedLib> lookup_mem_cache(const std::string& cache_key) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        if (auto hit = hot_libs.find(cache_key); hit != hot_libs.end()) {
+            return hit->second;
+        }
+        if (auto it = loaded_libs.find(cache_key); it != loaded_libs.end()) {
+            if (auto existing = it->second.lock()) {
+                return existing;
+            }
+        }
+        return nullptr;
+    }
+
+    void insert_mem_cache_locked(const std::string& cache_key,
+                                 const std::shared_ptr<LoadedSharedLib>& lib) {
+        loaded_libs[cache_key] = lib;
+        if (hot_libs.find(cache_key) == hot_libs.end()) {
+            while (hot_order.size() >= kMaxHotLibs) {
+                hot_libs.erase(hot_order.front());
+                hot_order.pop_front();
+            }
+            hot_order.push_back(cache_key);
+        }
+        hot_libs[cache_key] = lib;
     }
 
     Result<std::shared_ptr<LoadedSharedLib>> load_or_compile_so(
         const std::string& cache_key, const std::string& telos_ir) {
         // 1. In-process deduplication cache hit
-        {
-            std::lock_guard<std::mutex> lk(cache_mu);
-            auto it = loaded_libs.find(cache_key);
-            if (it != loaded_libs.end()) {
-                if (auto existing = it->second.lock()) {
-                    return Result<std::shared_ptr<LoadedSharedLib>>::success(std::move(existing));
-                }
-            }
+        if (auto existing = lookup_mem_cache(cache_key)) {
+            return Result<std::shared_ptr<LoadedSharedLib>>::success(std::move(existing));
         }
 
         std::string dir_err;
@@ -494,7 +546,7 @@ struct NativeCompilerImpl {
                              std::to_string(kDendronNativeAbiVersion) + ", got " + std::to_string(ver)));
         }
         lib->entry_fn = entry_fn;
-        loaded_libs[cache_key] = lib;
+        insert_mem_cache_locked(cache_key, lib);
         return Result<std::shared_ptr<LoadedSharedLib>>::success(std::move(lib));
     }
 
@@ -695,10 +747,35 @@ Result<std::shared_ptr<AsyncNativeHandle>> NativeCompiler::compile_async(
 
     auto* comp = impl_.get();
     const ExecutionEngine* eng_ptr = &engine;
-    comp->enqueue([comp, himpl, mod = std::move(mod), eng_ptr, ld = std::move(ld),
-                   cache_key = std::move(cache_key)]() mutable {
+
+    // Fast path: if the compiled .so is already hot in memory, attach synchronously (<1 us).
+    if (auto hot = comp->lookup_mem_cache(cache_key)) {
+        auto pimpl = std::make_shared<native_detail::NativeProgramImpl>();
+        pimpl->backend = NativeBackend::NativeSo;
+        pimpl->cache_key = std::move(cache_key);
+        pimpl->generated_telos_ir = std::move(ld->telos_ir);
+        pimpl->module = std::move(mod);
+        pimpl->engine = eng_ptr;
+        pimpl->root_category = ld->root_category;
+        pimpl->constants = std::move(ld->constants);
+        pimpl->host_expr_calls = std::move(ld->host_expr_calls);
+        pimpl->host_stmt_calls = std::move(ld->host_stmt_calls);
+        pimpl->shared_lib = std::move(hot);
+        himpl->native_owner = std::make_shared<NativeProgram>(std::move(pimpl));
+        himpl->active_native.store(himpl->native_owner.get(), std::memory_order_release);
+        himpl->finished = true;
+        return Result<std::shared_ptr<AsyncNativeHandle>>::success(
+            std::make_shared<AsyncNativeHandle>(std::move(himpl)));
+    }
+
+    std::weak_ptr<native_detail::AsyncNativeHandleImpl> weak_himpl = himpl;
+    comp->enqueue(weak_himpl, [comp, weak_himpl, mod = std::move(mod), eng_ptr, ld = std::move(ld),
+                               cache_key = std::move(cache_key)]() mutable {
+        if (weak_himpl.expired()) return;
         auto lib_res = comp->load_or_compile_so(cache_key, ld->telos_ir);
-        std::lock_guard<std::mutex> lk(himpl->mu);
+        auto h = weak_himpl.lock();
+        if (!h) return;
+        std::lock_guard<std::mutex> lk(h->mu);
         if (lib_res.ok()) {
             auto pimpl = std::make_shared<native_detail::NativeProgramImpl>();
             pimpl->backend = NativeBackend::NativeSo;
@@ -711,15 +788,15 @@ Result<std::shared_ptr<AsyncNativeHandle>> NativeCompiler::compile_async(
             pimpl->host_expr_calls = std::move(ld->host_expr_calls);
             pimpl->host_stmt_calls = std::move(ld->host_stmt_calls);
             pimpl->shared_lib = std::move(lib_res.value());
-            himpl->native_owner = std::make_shared<NativeProgram>(std::move(pimpl));
-            himpl->active_native.store(himpl->native_owner.get(), std::memory_order_release);
+            h->native_owner = std::make_shared<NativeProgram>(std::move(pimpl));
+            h->active_native.store(h->native_owner.get(), std::memory_order_release);
         } else {
-            himpl->fallback_reason = lib_res.diagnostics().empty()
-                                         ? "Native .so compile/load failed"
-                                         : lib_res.diagnostics()[0].message;
+            h->fallback_reason = lib_res.diagnostics().empty()
+                                     ? "Native .so compile/load failed"
+                                     : lib_res.diagnostics()[0].message;
         }
-        himpl->finished = true;
-        himpl->cv.notify_all();
+        h->finished = true;
+        h->cv.notify_all();
     });
 
     return Result<std::shared_ptr<AsyncNativeHandle>>::success(
