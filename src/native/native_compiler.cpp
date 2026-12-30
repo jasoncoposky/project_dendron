@@ -222,9 +222,6 @@ SubprocessResult run_telos_build(const std::string& telos_bin,
             "--emit-shared", out_so_path,
             opt_flag,
             "--cpu", cpu_val,
-            "--allow-unkeyed",
-            "--no-strict-dead-branches",
-            "--no-strict-dead-code",
         };
         argv.reserve(args.size() + 1);
         for (auto& s : args) argv.push_back(s.data());
