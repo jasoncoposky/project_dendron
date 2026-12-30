@@ -211,7 +211,9 @@ public:
         } else {
             auto r = lower_stmt(root_);
             if (!r.ok()) return Result<LoweredProgramData>::failure(r.diagnostics());
-            emit_line("(ret (i32 0))");
+            if (!stmt_must_return(root_, 0)) {
+                emit_line("(ret (i32 0))");
+            }
         }
 
         // Assemble full Telos IR v7 module.
@@ -1167,6 +1169,29 @@ private:
         return Result<LoweredValue>::success(LoweredValue{NativeKind::BoxedVal, {}, dst_ofs});
     }
 
+    bool stmt_must_return(NodeId id, uint32_t depth) const {
+        if (depth > kMaxLowerDepth || id >= mod_.nodes.size()) return false;
+        const NodeView nv(&mod_, id);
+        const OpId op = nv.op();
+        if (op == ops_.ctrl_return || op == ops_.ctrl_halt) return true;
+        if (op == ops_.ctrl_break) return loop_brk_vars_.empty();
+        if (op == ops_.ctrl_seq) {
+            const auto ch = nv.children();
+            bool prev_may_brk = false;
+            for (size_t i = 0; i < ch.size(); ++i) {
+                const bool guard_brk = !loop_brk_vars_.empty() && prev_may_brk;
+                if (!guard_brk && stmt_must_return(ch[i], depth + 1)) return true;
+                if (!loop_brk_vars_.empty() && subtree_may_break(ch[i], 0)) prev_may_brk = true;
+            }
+            return false;
+        }
+        if (op == ops_.ctrl_if) {
+            const auto ch = nv.children();
+            return ch.size() >= 3 && stmt_must_return(ch[1], depth + 1) && stmt_must_return(ch[2], depth + 1);
+        }
+        return false;
+    }
+
     Result<void> lower_stmt_impl(NodeId id, uint32_t depth) {
         if (depth > kMaxLowerDepth) {
             return Result<void>::failure(
@@ -1204,6 +1229,9 @@ private:
                 if (!r.ok()) return r;
                 if (guard_brk) {
                     emit_line("))");
+                }
+                if (!guard_brk && stmt_must_return(ch[i], 0)) {
+                    break;
                 }
                 if (!loop_brk_vars_.empty() && subtree_may_break(ch[i], 0)) {
                     prev_may_brk = true;
@@ -1361,7 +1389,9 @@ private:
                         dirty_locals_.insert(key);
                         auto rb = lower_stmt_impl(ch[1], depth + 1);
                         if (!rb.ok()) return rb;
-                        emit_line("    (set " + idx + " (add (var " + idx + ") (i64 1)))");
+                        if (!stmt_must_return(ch[1], 0)) {
+                            emit_line("    (set " + idx + " (add (var " + idx + ") (i64 1)))");
+                        }
                         emit_line("  ))");
                         used_const_fast = true;
                     }
@@ -1415,7 +1445,9 @@ private:
                 dirty_locals_.insert(key);
                 auto rb = lower_stmt_impl(ch[1], depth + 1);
                 if (!rb.ok()) return rb;
-                emit_line("    (set " + idx + " (add (var " + idx + ") (i64 1)))");
+                if (!stmt_must_return(ch[1], 0)) {
+                    emit_line("    (set " + idx + " (add (var " + idx + ") (i64 1)))");
+                }
                 emit_line("  ))");
             }
 
