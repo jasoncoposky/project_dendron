@@ -1883,28 +1883,32 @@ ExecResult BytecodeVM::run(const BytecodeProgram& prog,
             }
             const int64_t raw_ms = constants[ins.a].as_i64();
             const uint64_t delay_ms = raw_ms > 0 ? static_cast<uint64_t>(raw_ms) : 0ULL;
-            AsyncTask task{prog.module, static_cast<NodeId>(ins.b), frame.materialize()};
-            scheduler->schedule(scheduler->user_data, delay_ms, std::move(task));
+            {
+                AsyncTask task{prog.module, static_cast<NodeId>(ins.b), frame.materialize()};
+                scheduler->schedule(scheduler->user_data, delay_ms, std::move(task));
+            }
             VM_NEXT();
         }
 
         VM_CASE(CallHostExpr) {
-            const HostExprCall& call = host_exprs[ins.b];
-            ExecContext& ectx = *exec_ctx_opt;
-            const uint32_t prev_steps = ectx.steps_executed();
-            Value v = call.fn(ectx, NodeView(mod_ptr, call.node_id));
-            const uint32_t delta = ectx.steps_executed() - prev_steps;
-            steps_left = (delta < steps_left) ? (steps_left - delta) : 0;
-            if (ectx.has_error()) [[unlikely]] {
-                cleanup();
-                ExecResult res;
-                res.signal = ExecSignal::Error;
-                res.error = ectx.error_code();
-                res.error_node = ectx.error_node();
-                res.steps_executed = max_steps - steps_left;
-                return res;
+            {
+                const HostExprCall& call = host_exprs[ins.b];
+                ExecContext& ectx = *exec_ctx_opt;
+                const uint32_t prev_steps = ectx.steps_executed();
+                Value v = call.fn(ectx, NodeView(mod_ptr, call.node_id));
+                const uint32_t delta = ectx.steps_executed() - prev_steps;
+                steps_left = (delta < steps_left) ? (steps_left - delta) : 0;
+                if (ectx.has_error()) [[unlikely]] {
+                    cleanup();
+                    ExecResult res;
+                    res.signal = ExecSignal::Error;
+                    res.error = ectx.error_code();
+                    res.error_node = ectx.error_node();
+                    res.steps_executed = max_steps - steps_left;
+                    return res;
+                }
+                new (sp++) Value(std::move(v));
             }
-            new (sp++) Value(std::move(v));
             VM_NEXT();
         }
 
