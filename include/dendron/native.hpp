@@ -88,13 +88,36 @@ struct AsyncNativeHandleImpl;
 struct NativeCompilerImpl;
 } // namespace native_detail
 
-// Pure inspection/testing helper: lowers an AstModule root to Telos IR v7 S-expression text.
+// Pure inspection/testing helper: lowers an AstModule root to Telos IR v10 S-expression text.
 Result<std::string> lower_to_telos_ir(
     const AstModule& mod,
     NodeId root,
     const Schema& schema,
     const ExecutionEngine& engine,
     const DialectTelosLowerer* dialect_lowerer = nullptr);
+
+struct TelosCliResult {
+    bool ok = false;
+    bool timed_out = false;
+    int exit_code = -1;
+    std::string output;
+    std::string error;
+};
+
+// Verify a Telos IR module via `telos verify --input <tmp> --json`.
+// On invocation, `output` holds clean stdout (JSON report when emitted) and `error` holds diagnostics on failure.
+TelosCliResult verify_telos_ir(
+    std::string_view telos_ir,
+    const std::string& telos_binary = {},
+    uint32_t timeout_ms = 30000);
+
+// Explain/audit a Telos IR module via `telos explain --input <tmp> --json --max-examples 0 --max-rejected 0`.
+// On invocation, `output` holds clean stdout (JSON report when emitted) and `error` holds diagnostics on failure.
+TelosCliResult explain_telos_ir(
+    std::string_view telos_ir,
+    const std::string& telos_binary = {},
+    uint32_t timeout_ms = 30000,
+    bool with_mutations = false);
 
 class NativeProgram {
 public:

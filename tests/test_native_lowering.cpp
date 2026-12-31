@@ -684,3 +684,152 @@ TEST(native_cache_fallback_and_async_hotswap) {
 
     std::filesystem::remove_all(cache);
 }
+
+// ----------------------------------------------------------------------------
+// 7. IR v10 emission, G2-contracted callbacks, verify_telos_ir & explain_telos_ir
+// ----------------------------------------------------------------------------
+TEST(native_ir_v10_contracted_callbacks_verify_and_explain) {
+    SchemaRegistry reg;
+    register_all_core_dialects(reg);
+    auto d = reg.dialect("test.g3", 1);
+    d.op("test.g3.role", NodeCategory::Expr).returns(kTypeString);
+    d.op("test.g3.add10", NodeCategory::Expr).child("x", NodeCategory::Expr, kTypeInt64).returns(kTypeInt64);
+    d.op("test.g3.dyn_list", NodeCategory::Expr).returns(kTypeList);
+    d.op("test.g3.allow", NodeCategory::Stmt).returns(kTypeStmt);
+    auto schema = reg.freeze().value();
+
+    ExecutionEngine engine(*schema);
+    register_core_handlers(engine, *schema);
+    engine.bind_expr(op_of(*schema, "test.g3.role"), &handle_host_role);
+    engine.bind_expr(op_of(*schema, "test.g3.add10"), &handle_host_add10);
+    engine.bind_expr(op_of(*schema, "test.g3.dyn_list"), &handle_dyn_list);
+    engine.bind_stmt(op_of(*schema, "test.g3.allow"), &handle_host_allow);
+
+    auto check_ir_v10_verified_and_explained = [&](const std::string& label,
+                                                 const std::shared_ptr<const AstModule>& mod,
+                                                 std::string* out_ir = nullptr) {
+        auto ir_res = lower_to_telos_ir(*mod, mod->roots[0], *schema, engine);
+        ASSERT_TRUE(ir_res.ok());
+        const std::string& ir = ir_res.value();
+
+        // (a) Structural checks: IR v10, ABI ensures, contracted fn_ptr callbacks, entry ensures.
+        ASSERT_TRUE(ir.find("(ir_version 10)") != std::string::npos);
+        ASSERT_TRUE(ir.find("(ensures (eq (var result) (u32 3)))") != std::string::npos);
+        ASSERT_TRUE(ir.find("(host_expr_cb (fn_ptr") != std::string::npos);
+        ASSERT_TRUE(ir.find("(params (cb_ctx u64) (cb_idx i32) (cb_ofs i64) (cb_scratch (mut_slice u8)))") != std::string::npos);
+        ASSERT_TRUE(ir.find("(lte (add (var cb_ofs) (i64 24)) (slice_len (var cb_scratch)))") != std::string::npos);
+        ASSERT_TRUE(ir.find("(host_stmt_cb (fn_ptr") != std::string::npos);
+        ASSERT_TRUE(ir.find("(params (cb_ctx u64) (cb_idx i32))") != std::string::npos);
+        ASSERT_TRUE(ir.find("(value_op_cb (fn_ptr") != std::string::npos);
+        ASSERT_TRUE(ir.find("(params (cb_ctx u64) (cb_op i32) (cb_a i64) (cb_b i64) (cb_out i64) (cb_scratch (mut_slice u8)))") != std::string::npos);
+        ASSERT_TRUE(ir.find("(requires (gte (slice_len (var cb_scratch)) (i64 24)))") != std::string::npos);
+        ASSERT_TRUE(ir.find("(ensures (gte (var result) (i32 0)) (lte (var result) (i32 4)))") != std::string::npos);
+
+        // (b) verify_telos_ir succeeds with clean JSON containing "ok":true.
+        const TelosCliResult vr = verify_telos_ir(ir);
+        if (!vr.ok) {
+            std::fprintf(stderr, "verify_telos_ir(%s) failed (exit=%d): err=%s\nout=%s\n",
+                         label.c_str(), vr.exit_code, vr.error.c_str(), vr.output.c_str());
+        }
+        ASSERT_TRUE(vr.ok);
+        ASSERT_TRUE(!vr.timed_out);
+        ASSERT_EQ(vr.exit_code, 0);
+        ASSERT_TRUE(vr.output.find("\"ok\":true") != std::string::npos);
+
+        // (c) explain_telos_ir succeeds and reports 0 uncontracted callbacks for dendron_native_entry.
+        const TelosCliResult er = explain_telos_ir(ir);
+        if (!er.ok) {
+            std::fprintf(stderr, "explain_telos_ir(%s) failed (exit=%d): err=%s\nout=%s\n",
+                         label.c_str(), er.exit_code, er.error.c_str(), er.output.c_str());
+        }
+        ASSERT_TRUE(er.ok);
+        ASSERT_TRUE(!er.timed_out);
+        ASSERT_EQ(er.exit_code, 0);
+        ASSERT_TRUE(er.output.find("\"ok\":true") != std::string::npos);
+        const size_t entry_pos = er.output.find("\"fn_name\":\"dendron_native_entry\"");
+        ASSERT_TRUE(entry_pos != std::string::npos);
+        const std::string entry_slice = er.output.substr(entry_pos);
+        ASSERT_TRUE(entry_slice.find("\"tcb_uncontracted_count\":0") != std::string::npos);
+        ASSERT_TRUE(entry_slice.find("\"strength\":\"strong\"") != std::string::npos);
+        if (out_ir) *out_ir = ir;
+    };
+
+    // Case 1: Scalar arithmetic program
+    std::string scalar_ir;
+    {
+        AstBuilder b;
+        NodeId a = b.node(op_of(*schema, "core.literal.i64"), NodeCategory::Expr).attr("value", Value::from_i64(19)).build();
+        NodeId c = b.node(op_of(*schema, "core.literal.i64"), NodeCategory::Expr).attr("value", Value::from_i64(23)).build();
+        NodeId add = b.node(op_of(*schema, "core.arith.add"), NodeCategory::Expr).child(a).child(c).build();
+        b.add_root(add);
+        auto mod = seal_module(b, *schema);
+        check_ir_v10_verified_and_explained("scalar", mod, &scalar_ir);
+    }
+
+    // Case 2: for_each loop (constant scalar list)
+    {
+        ValueListEntries items;
+        for (int i = 0; i < 8; ++i) items.push_back(Value::from_i64(i + 1));
+
+        AstBuilder b;
+        NodeId lit_0 = b.node(op_of(*schema, "core.literal.i64"), NodeCategory::Expr).attr("value", Value::from_i64(0)).build();
+        NodeId let_sum = b.node(op_of(*schema, "core.control.let"), NodeCategory::Stmt).attr("name", Value::from_string_view("sum")).child(lit_0).build();
+        NodeId lit_list = b.node(op_of(*schema, "core.literal.list"), NodeCategory::Expr).attr("value", Value::from_list(std::move(items))).build();
+        NodeId var_sum = b.node(op_of(*schema, "core.control.var"), NodeCategory::Expr).attr("name", Value::from_string_view("sum")).build();
+        NodeId var_x = b.node(op_of(*schema, "core.control.var"), NodeCategory::Expr).attr("name", Value::from_string_view("x")).build();
+        NodeId add = b.node(op_of(*schema, "core.arith.add"), NodeCategory::Expr).child(var_sum).child(var_x).build();
+        NodeId rebind = b.node(op_of(*schema, "core.control.let"), NodeCategory::Stmt).attr("name", Value::from_string_view("sum")).child(add).build();
+        NodeId loop = b.node(op_of(*schema, "core.control.for_each"), NodeCategory::Stmt).attr("var", Value::from_string_view("x")).child(lit_list).child(rebind).build();
+        NodeId var_ret = b.node(op_of(*schema, "core.control.var"), NodeCategory::Expr).attr("name", Value::from_string_view("sum")).build();
+        NodeId ret = b.node(op_of(*schema, "core.control.return"), NodeCategory::Stmt).child(var_ret).build();
+        NodeId root = b.node(op_of(*schema, "core.control.seq"), NodeCategory::Stmt).child(let_sum).child(loop).child(ret).build();
+        b.add_root(root);
+        auto mod = seal_module(b, *schema);
+        check_ir_v10_verified_and_explained("for_each_const", mod);
+    }
+
+    // Case 3: Direct host_expr_cb invocation (unfused boxed host expr + child)
+    {
+        AstBuilder b;
+        NodeId l32 = b.node(op_of(*schema, "core.literal.i64"), NodeCategory::Expr).attr("value", Value::from_i64(32)).build();
+        NodeId add10 = b.node(op_of(*schema, "test.g3.add10"), NodeCategory::Expr).child(l32).build();
+        b.add_root(add10);
+        auto mod = seal_module(b, *schema);
+        std::string ir;
+        check_ir_v10_verified_and_explained("host_expr", mod, &ir);
+        ASSERT_TRUE(ir.find("(call_indirect (var host_expr_cb)") != std::string::npos);
+    }
+
+    // Case 4: Host stmt callback (host_stmt_cb) + dynamic list loop containing host_stmt_cb
+    {
+        AstBuilder b;
+        NodeId dlist = b.node(op_of(*schema, "test.g3.dyn_list"), NodeCategory::Expr).build();
+        NodeId allow = b.node(op_of(*schema, "test.g3.allow"), NodeCategory::Stmt).build();
+        NodeId loop = b.node(op_of(*schema, "core.control.for_each"), NodeCategory::Stmt)
+                          .attr("var", Value::from_string_view("item"))
+                          .child(dlist)
+                          .child(allow)
+                          .build();
+        b.add_root(loop);
+        auto mod = seal_module(b, *schema);
+        std::string ir;
+        check_ir_v10_verified_and_explained("host_stmt_in_loop", mod, &ir);
+        ASSERT_TRUE(ir.find("(call_indirect (var host_stmt_cb)") != std::string::npos);
+    }
+
+    // (d) Negative test: corrupting fn:dendron_native_entry to return 99 violates ensures -> VC contract failure.
+    {
+        std::string bad_ir = scalar_ir;
+        const size_t pos = bad_ir.rfind("(ret (i32 0))");
+        ASSERT_TRUE(pos != std::string::npos);
+        bad_ir.replace(pos, std::string("(ret (i32 0))").size(), "(ret (i32 99))");
+
+        const TelosCliResult vr = verify_telos_ir(bad_ir);
+        ASSERT_TRUE(!vr.ok);
+        ASSERT_TRUE(!vr.timed_out);
+        ASSERT_TRUE(vr.exit_code != 0);
+        ASSERT_TRUE(vr.output.find("\"ok\":false") != std::string::npos);
+        ASSERT_TRUE(vr.output.find("\"stage\":\"vc\"") != std::string::npos);
+        ASSERT_TRUE(vr.output.find("\"code\":\"contract\"") != std::string::npos);
+    }
+}

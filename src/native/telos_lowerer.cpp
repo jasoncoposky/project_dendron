@@ -216,7 +216,7 @@ public:
             }
         }
 
-        // Assemble full Telos IR v7 module.
+        // Assemble full Telos IR v10 module.
         if (num_scratch_slots_ < 1) {
             num_scratch_slots_ = 1;
         }
@@ -224,9 +224,9 @@ public:
         const int64_t scratch_bytes = num_scratch_slots_ * static_cast<int64_t>(sizeof(Value));
 
         std::string ir;
-        ir.reserve(body_lines_.size() * 48 + 2048);
+        ir.reserve(body_lines_.size() * 48 + 2560);
         ir += "(module \"dendron_native_mod\"\n";
-        ir += "  (ir_version 7)\n";
+        ir += "  (ir_version 10)\n";
         ir += "  (fn \"fn:dendron_native_abi_version\"\n";
         ir += "    (name \"dendron_native_abi_version\")\n";
         ir += "    (export_c true)\n";
@@ -234,6 +234,7 @@ public:
         ir += "    (params)\n";
         ir += "    (ret u32)\n";
         ir += "    (effects pure)\n";
+        ir += "    (ensures (eq (var result) (u32 " + std::to_string(kDendronNativeAbiVersion) + ")))\n";
         ir += "    (body (ret (u32 " + std::to_string(kDendronNativeAbiVersion) + "))))\n";
 
         ir += "  (fn \"fn:dendron_native_entry\"\n";
@@ -245,11 +246,27 @@ public:
         ir += "      (out_val (mut_slice u8))\n";
         ir += "      (max_steps i64)\n";
         ir += "      (max_loop_iters i64)\n";
-        ir += "      (host_expr_cb (fn_ptr (params u64 i32 i64 (mut_slice u8)) (ret i32) (effects read_mem write_mem)))\n";
-        ir += "      (host_stmt_cb (fn_ptr (params u64 i32) (ret i32) (effects read_mem write_mem)))\n";
-        ir += "      (value_op_cb (fn_ptr (params u64 i32 i64 i64 i64 (mut_slice u8)) (ret i64) (effects read_mem write_mem))))\n";
+        ir += "      (host_expr_cb (fn_ptr\n";
+        ir += "        (params (cb_ctx u64) (cb_idx i32) (cb_ofs i64) (cb_scratch (mut_slice u8)))\n";
+        ir += "        (ret i32)\n";
+        ir += "        (effects read_mem write_mem)\n";
+        ir += "        (requires (gte (var cb_ofs) (i64 0))\n";
+        ir += "                  (lte (add (var cb_ofs) (i64 24)) (slice_len (var cb_scratch))))\n";
+        ir += "        (ensures (gte (var result) (i32 0)) (lte (var result) (i32 4)))))\n";
+        ir += "      (host_stmt_cb (fn_ptr\n";
+        ir += "        (params (cb_ctx u64) (cb_idx i32))\n";
+        ir += "        (ret i32)\n";
+        ir += "        (effects read_mem write_mem)\n";
+        ir += "        (ensures (gte (var result) (i32 0)) (lte (var result) (i32 4)))))\n";
+        ir += "      (value_op_cb (fn_ptr\n";
+        ir += "        (params (cb_ctx u64) (cb_op i32) (cb_a i64) (cb_b i64) (cb_out i64) (cb_scratch (mut_slice u8)))\n";
+        ir += "        (ret i64)\n";
+        ir += "        (effects read_mem write_mem)\n";
+        ir += "        (requires (gte (slice_len (var cb_scratch)) (i64 24)))\n";
+        ir += "        (ensures (gte (var result) (i64 -1))))))\n";
         ir += "    (ret i32)\n";
         ir += "    (effects read_mem write_mem)\n";
+        ir += "    (ensures (gte (var result) (i32 0)) (lte (var result) (i32 4)))\n";
         ir += "    (body\n";
         ir += "      (if (lt (slice_len (var out_val)) (i64 24)) (then (ret (i32 4))))\n";
         ir += "      (if (or (fn_ptr_is_null (var host_expr_cb))\n";
