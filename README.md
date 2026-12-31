@@ -84,7 +84,7 @@ flowchart TB
 |---|---|---|---|
 | `dendron_core` | None (C++20 Standard Template Library (STL)) | `-fno-rtti -fno-exceptions` | Flat-arena IR (`AstModule`, `AstBuilder`, `NodeView`), `Value`/`Type`, `SchemaRegistry`/`Schema`, 3-tier `Validator`, `PassManager`, `ExecutionEngine` |
 | `dendron_dialects` | `dendron_core` | `-fno-rtti -fno-exceptions` | Standard composable dialects (`core.literal`, `core.logic`, `core.cmp`, `core.arith`, `core.control`), handlers, and computed-goto `BytecodeVM` |
-| `dendron_native` *(optional)* | `dendron_dialects`, `libdl`, `Threads` | `-fno-rtti` | Built when `DENDRON_BUILD_NATIVE=ON`; lowers validated Dendron ASTs (`core.*` + host-call `fn_ptr` bridge + `DialectTelosLowerer` hook) into Z3-verified Telos IR v7 compiled via `telos build --emit-shared` (`-O3`) into content-addressed `.so` binaries loaded via `dlopen`, plus lock-free `AsyncNativeHandle` with `BytecodeVM` fallback |
+| `dendron_native` *(optional)* | `dendron_dialects`, `libdl`, `Threads` | `-fno-rtti` | Built when `DENDRON_BUILD_NATIVE=ON`; lowers validated Dendron ASTs (`core.*` + G2-contracted host-call `fn_ptr` bridge + `DialectTelosLowerer` hook) into Z3-verified Telos IR v10 (`"strength":"strong"`, `tcb_uncontracted_count == 0`) with `verify_telos_ir` / `explain_telos_ir` audit APIs, compiled via `telos build --emit-shared` (`-O3`) into content-addressed `.so` binaries loaded via `dlopen`, plus lock-free `AsyncNativeHandle` with `BytecodeVM` fallback |
 | `dendron_codec_lite3` | `dendron_core`, `lite3-cpp` | `-fno-rtti` | Direct binary `lite3cpp::Buffer` & JSON (`lite3_json`) AST/schema codecs with exception-free `Result<T>` boundary |
 | `dendron_lens_lite3` | `dendron_dialects`, `dendron_codec_lite3` | `-fno-rtti` | Zero-copy `lite3.lens@1` dialect & `CompiledLens` (`BufferView` → `Buffer` redaction, projection, and schema migration) |
 | `dendron_active_lite3` | `dendron_lens_lite3` | `-fno-rtti` | Zero-copy Active Objects (`lite3.active@1` dialect, compile-time mixins & property inlining, `ActiveType`, `create_object`, `validate`, `eval_property`, `can_transition`, `invoke_method`, `migrate`, `ActiveTypeRegistry`, `ActiveEnvelope`) |
@@ -383,7 +383,7 @@ Reference downstream integrations in the ecosystem:
 | 3 | `dendron_active_shape` | `ActiveType` field-type & mixin-cycle shape checker | 9 / 9 | 1 | 2 | 4 |
 | 4 | `dendron_synth_policy` | Synthesis profile tier & `auto_approve_verified` policy gate | 15 / 15 | 1 | 3 | 4 |
 | 4 | `dendron_codec_wire` | Hex schema fingerprint parser & RFC-6901 JSON Pointer encoder | 13 / 13 | 1 | 4 | 3 |
-| **Total** | **14 Modules** | **100% Z3-Verified (`0` dead branches, `0` diagnostics)** | **1,157 / 1,157** | **42** | **441** | **36 / 36** |
+| **Total** | **14 Modules** | **100% Z3-Verified (`0` dead branches, `0` diagnostics)** | **1,358 / 1,358** | **42** | **441** | **36 / 36** |
 
 #### Release Parity Benchmarks (Telos + Morphe vs. Pure C++ `-O3`)
 
@@ -410,9 +410,9 @@ Reference downstream integrations in the ecosystem:
 | `bench_base64_1kb_rt` | 5.52 us | 4.24 us | **1.30x** |
 | **Geomean (17 benchmarks)** | | | **1.039x** |
 
-#### Native AST-to-Binary Lowering (`dendron_native` — `.so` LLVM `-O3` via Telos)
+#### Native AST-to-Binary Lowering (`dendron_native` — Telos IR v10 + `.so` LLVM `-O3`)
 
-In addition to `ExecutionEngine` and `BytecodeVM`, `dendron_native` ([include/dendron/native.hpp](include/dendron/native.hpp)) lowers validated Dendron ASTs directly into Z3-verified Telos IR v7 modules compiled to native LLVM `-O3` shared libraries (`.so`) with a SHA-256 content-addressed disk cache (`< 1 ms` warm `dlopen`) and lock-free `AsyncNativeHandle` (`BytecodeVM` immediate cold start → atomic swap to native):
+In addition to `ExecutionEngine` and `BytecodeVM`, `dendron_native` ([include/dendron/native.hpp](include/dendron/native.hpp)) lowers validated Dendron ASTs directly into Z3-verified **Telos IR v10** modules with **Z3-consistent G2 contracts** on the host callback bridge (`host_expr_cb`, `host_stmt_cb`, `value_op_cb`) and a strong entry postcondition on `fn:dendron_native_entry` (`ensures (0 <= result <= 4)`, `"strength": "strong"`, `tcb_uncontracted_count == 0`, byte-identical C ABI). It also exposes async-signal-safe `verify_telos_ir(...)` and `explain_telos_ir(...)` verification/TCB-audit helpers alongside the SHA-256 content-addressed `.so` disk cache (`< 1 ms` warm `dlopen`) and lock-free `AsyncNativeHandle` (`BytecodeVM` immediate cold start → atomic swap to native). Downstream systems such as `project_lithos` build on this verified lowering pipeline for full zero-TCB policy proof certificates ([`project_lithos/docs/formal_policy_proofs.md`](../project_lithos/docs/formal_policy_proofs.md)):
 
 ```cpp
 #include "dendron/native.hpp"
@@ -449,7 +449,7 @@ ctest --test-dir build_notelos --output-on-failure
 ### Key CMake Options
 - `-DLITE3CPP_DIR=/path/to/project_morphe` — override sibling Lite3 / Morphe substrate path (auto-resolves `../project_morphe`, falling back to `../lib/lite3-cpp`).
 - `-DDENDRON_USE_TELOS=AUTO|ON|OFF` — enable/disable the 14-module Z3-verified `dendron_telos` kernel library (default `AUTO`; automatically resolves to `OFF` whenever `LITE3CPP_USE_TELOS=OFF` is forced by bootstrap-embedding parents like `project_telos` or `project_insight`).
-- `-DDENDRON_BUILD_NATIVE=ON|OFF` — build `dendron_native` (AST → Telos IR v7 → `.so` `dlopen` native lowering library; default `ON` on POSIX systems, zero LLVM/Z3/Lite3 linkage).
+- `-DDENDRON_BUILD_NATIVE=ON|OFF` — build `dendron_native` (AST → Z3-verified Telos IR v10 with G2-contracted callbacks + `verify_telos_ir`/`explain_telos_ir` → `.so` `dlopen` native lowering library; default `ON` on POSIX systems, zero LLVM/Z3/Lite3 linkage).
 - `-DDENDRON_ENABLE_Z3=ON|OFF` — enable/disable optional Z3 libraries (`dendron_smt_z3`, `dendron_active_z3`, `dendron_synth_z3`; default `ON`, auto-detected via `z3++.h` / `libz3`).
 - `-DDENDRON_BUILD_CLI=ON|OFF` — build standalone `dendron-synth` CLI/MCP server (default `ON` for top-level builds, `OFF` when embedded via `add_subdirectory`).
 - `-DDENDRON_BUILD_TESTS=ON|OFF` — build test suites, demos, and benchmarks (default `ON` for top-level builds).
