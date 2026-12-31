@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="project_dendron_banner.jpeg" alt="Project Dendron Banner" width="100%" />
+</p>
+
 # project_dendron
 
 **A standalone, zero-dependency C++20 active-data compute & synthesis substrate.**
