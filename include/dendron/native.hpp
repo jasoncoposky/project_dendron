@@ -180,6 +180,9 @@ public:
         const ExecutionEngine& engine,
         const DialectTelosLowerer* dialect_lowerer = nullptr);
 
+    TelosCliResult verify_telos_ir(std::string_view telos_ir) const;
+    TelosCliResult explain_telos_ir(std::string_view telos_ir, bool with_mutations = false) const;
+
     const NativeCompilerOptions& options() const noexcept;
 
 private:

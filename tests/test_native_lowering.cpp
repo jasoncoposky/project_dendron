@@ -748,7 +748,10 @@ TEST(native_ir_v10_contracted_callbacks_verify_and_explain) {
         ASSERT_TRUE(er.output.find("\"ok\":true") != std::string::npos);
         const size_t entry_pos = er.output.find("\"fn_name\":\"dendron_native_entry\"");
         ASSERT_TRUE(entry_pos != std::string::npos);
-        const std::string entry_slice = er.output.substr(entry_pos);
+        const size_t next_fn_pos = er.output.find("\"fn_name\":", entry_pos + 1);
+        const std::string entry_slice = (next_fn_pos == std::string::npos)
+                                            ? er.output.substr(entry_pos)
+                                            : er.output.substr(entry_pos, next_fn_pos - entry_pos);
         ASSERT_TRUE(entry_slice.find("\"tcb_uncontracted_count\":0") != std::string::npos);
         ASSERT_TRUE(entry_slice.find("\"strength\":\"strong\"") != std::string::npos);
         if (out_ir) *out_ir = ir;
@@ -831,5 +834,30 @@ TEST(native_ir_v10_contracted_callbacks_verify_and_explain) {
         ASSERT_TRUE(vr.output.find("\"ok\":false") != std::string::npos);
         ASSERT_TRUE(vr.output.find("\"stage\":\"vc\"") != std::string::npos);
         ASSERT_TRUE(vr.output.find("\"code\":\"contract\"") != std::string::npos);
+    }
+
+    // (e) Negative test: nonexistent telos binary -> fail closed with exit 127 & non-empty error.
+    {
+        const TelosCliResult vr = verify_telos_ir(scalar_ir, "/nonexistent/dendron_missing_telos_bin");
+        ASSERT_TRUE(!vr.ok);
+        ASSERT_TRUE(!vr.timed_out);
+        ASSERT_EQ(vr.exit_code, 127);
+        ASSERT_TRUE(!vr.error.empty());
+    }
+
+    // (f) NativeCompiler forwarding methods use the compiler's resolved telos binary & timeout.
+    {
+        const std::string cache = make_temp_cache_dir("verify_fwd");
+        NativeCompiler comp(test_opts(cache));
+        const TelosCliResult vr = comp.verify_telos_ir(scalar_ir);
+        ASSERT_TRUE(vr.ok);
+        ASSERT_EQ(vr.exit_code, 0);
+        ASSERT_TRUE(vr.output.find("\"ok\":true") != std::string::npos);
+
+        const TelosCliResult er = comp.explain_telos_ir(scalar_ir);
+        ASSERT_TRUE(er.ok);
+        ASSERT_EQ(er.exit_code, 0);
+        ASSERT_TRUE(er.output.find("\"tcb_uncontracted_count\":0") != std::string::npos);
+        std::filesystem::remove_all(cache);
     }
 }

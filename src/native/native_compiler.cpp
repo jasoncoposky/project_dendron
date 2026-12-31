@@ -181,13 +181,21 @@ std::string resolve_cache_dir(const std::string& configured) {
 struct SubprocessResult {
     bool ok = false;
     int exit_code = -1;
+    int term_signal = 0;
     bool timed_out = false;
+    bool stdout_truncated = false;
     std::string stdout_data;
     std::string stderr_data;
 };
 
 struct ScopedTempFile {
     std::string path;
+
+    ScopedTempFile() = default;
+    ScopedTempFile(const ScopedTempFile&) = delete;
+    ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+    ScopedTempFile(ScopedTempFile&&) = delete;
+    ScopedTempFile& operator=(ScopedTempFile&&) = delete;
 
     ~ScopedTempFile() {
         if (!path.empty()) {
@@ -196,11 +204,19 @@ struct ScopedTempFile {
     }
 };
 
+pid_t waitpid_eintr(pid_t pid, int* status, int options) noexcept {
+    for (;;) {
+        const pid_t r = ::waitpid(pid, status, options);
+        if (r < 0 && errno == EINTR) continue;
+        return r;
+    }
+}
+
 bool write_temp_telos_file(std::string_view content, ScopedTempFile& out, std::string& err) {
     std::string tmpl = "/tmp/dendron_telos_XXXXXX.telos";
-    const int fd = ::mkstemps(tmpl.data(), 6);
+    const int fd = ::mkostemps(tmpl.data(), 6, O_CLOEXEC);
     if (fd < 0) {
-        err = std::string("mkstemps() failed: ") + std::strerror(errno);
+        err = std::string("mkostemps() failed: ") + std::strerror(errno);
         return false;
     }
     out.path = std::move(tmpl);
@@ -232,19 +248,33 @@ SubprocessResult run_telos_subprocess(const std::string& telos_bin,
     SubprocessResult res;
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
-    if (::pipe(out_pipe) != 0) {
-        const std::string msg = std::string("pipe() failed: ") + std::strerror(errno);
+    if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+        const std::string msg = std::string("pipe2() failed: ") + std::strerror(errno);
         res.stderr_data = msg;
         if (merge_stderr_into_stdout) res.stdout_data = msg;
         return res;
     }
-    if (!merge_stderr_into_stdout && ::pipe(err_pipe) != 0) {
-        const std::string msg = std::string("pipe() failed: ") + std::strerror(errno);
+    if (!merge_stderr_into_stdout && ::pipe2(err_pipe, O_CLOEXEC) != 0) {
+        const std::string msg = std::string("pipe2() failed: ") + std::strerror(errno);
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
         res.stderr_data = msg;
         return res;
     }
+
+    // Build argv and executable pointer strictly BEFORE fork() so the child is 100% async-signal-safe.
+    std::vector<std::string> full_args;
+    full_args.reserve(args.size() + 1);
+    full_args.push_back(telos_bin);
+    for (const auto& s : args) full_args.push_back(s);
+
+    std::vector<char*> argv;
+    argv.reserve(full_args.size() + 1);
+    for (auto& s : full_args) argv.push_back(s.data());
+    argv.push_back(nullptr);
+
+    const char* const bin_cstr = telos_bin.c_str();
+    char* const* const argv_ptr = argv.data();
 
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -260,31 +290,40 @@ SubprocessResult run_telos_subprocess(const std::string& telos_bin,
         return res;
     }
     if (pid == 0) {
-        ::close(out_pipe[0]);
-        ::dup2(out_pipe[1], STDOUT_FILENO);
+        auto redirect_fd = [](int src_fd, int target_fd) noexcept {
+            if (src_fd == target_fd) {
+                const int flags = ::fcntl(target_fd, F_GETFD);
+                if (flags >= 0) {
+                    ::fcntl(target_fd, F_SETFD, flags & ~FD_CLOEXEC);
+                }
+            } else {
+                while (::dup2(src_fd, target_fd) < 0 && errno == EINTR) {}
+            }
+        };
+
         if (merge_stderr_into_stdout) {
-            ::dup2(out_pipe[1], STDERR_FILENO);
-            ::close(out_pipe[1]);
+            redirect_fd(out_pipe[1], STDOUT_FILENO);
+            redirect_fd(STDOUT_FILENO, STDERR_FILENO);
+            if (out_pipe[0] != STDOUT_FILENO && out_pipe[0] != STDERR_FILENO) ::close(out_pipe[0]);
+            if (out_pipe[1] != STDOUT_FILENO && out_pipe[1] != STDERR_FILENO) ::close(out_pipe[1]);
         } else {
-            ::close(out_pipe[1]);
-            ::close(err_pipe[0]);
-            ::dup2(err_pipe[1], STDERR_FILENO);
-            ::close(err_pipe[1]);
+            int err_w = err_pipe[1];
+            if (err_w == STDOUT_FILENO) {
+                const int moved = ::fcntl(err_w, F_DUPFD_CLOEXEC, 3);
+                if (moved >= 0) err_w = moved;
+            }
+            redirect_fd(out_pipe[1], STDOUT_FILENO);
+            redirect_fd(err_w, STDERR_FILENO);
+            if (out_pipe[0] != STDOUT_FILENO && out_pipe[0] != STDERR_FILENO) ::close(out_pipe[0]);
+            if (out_pipe[1] != STDOUT_FILENO && out_pipe[1] != STDERR_FILENO) ::close(out_pipe[1]);
+            if (err_pipe[0] != STDOUT_FILENO && err_pipe[0] != STDERR_FILENO) ::close(err_pipe[0]);
+            if (err_w != STDOUT_FILENO && err_w != STDERR_FILENO) ::close(err_w);
         }
 
-        std::vector<std::string> full_args;
-        full_args.reserve(args.size() + 1);
-        full_args.push_back(telos_bin);
-        for (const auto& s : args) full_args.push_back(s);
-
-        std::vector<char*> argv;
-        argv.reserve(full_args.size() + 1);
-        for (auto& s : full_args) argv.push_back(s.data());
-        argv.push_back(nullptr);
-
-        ::execvp(telos_bin.c_str(), argv.data());
-        const int err = errno;
-        std::fprintf(stderr, "execvp('%s') failed: %s\n", telos_bin.c_str(), std::strerror(err));
+        ::execvp(bin_cstr, argv_ptr);
+        static constexpr char kExecErr[] = "execvp failed for telos binary\n";
+        const ssize_t ignored = ::write(STDERR_FILENO, kExecErr, sizeof(kExecErr) - 1);
+        (void)ignored;
         ::_exit(127);
     }
 
@@ -312,13 +351,19 @@ SubprocessResult run_telos_subprocess(const std::string& telos_bin,
     char buf[4096];
     constexpr size_t kMaxStderrBytes = 65536u;
 
-    auto drain_fd = [&](int& fd, std::string& dst, size_t limit) {
+    auto drain_fd = [&](int& fd, std::string& dst, size_t limit, bool* truncated) {
         for (;;) {
             const ssize_t n = ::read(fd, buf, sizeof(buf));
             if (n > 0) {
+                const size_t avail = static_cast<size_t>(n);
                 if (dst.size() < limit) {
-                    const size_t take = std::min(static_cast<size_t>(n), limit - dst.size());
+                    const size_t take = std::min(avail, limit - dst.size());
                     dst.append(buf, take);
+                    if (take < avail && truncated) {
+                        *truncated = true;
+                    }
+                } else if (truncated) {
+                    *truncated = true;
                 }
             } else if (n == 0) {
                 ::close(fd);
@@ -338,9 +383,12 @@ SubprocessResult run_telos_subprocess(const std::string& telos_bin,
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             res.timed_out = true;
-            ::kill(pid, SIGKILL);
-            ::waitpid(pid, &status, 0);
-            reaped = true;
+            if (!reaped) {
+                ::kill(pid, SIGKILL);
+                if (waitpid_eintr(pid, &status, 0) == pid) {
+                    reaped = true;
+                }
+            }
             break;
         }
         const int wait_ms = static_cast<int>(
@@ -366,16 +414,24 @@ SubprocessResult run_telos_subprocess(const std::string& telos_bin,
         if (nfds > 0) {
             const int pr = ::poll(pfds, nfds, std::max(1, wait_ms));
             if (pr > 0) {
-                if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-                    drain_fd(out_fd, res.stdout_data, max_output_bytes);
+                if (out_idx >= 0) {
+                    if (pfds[out_idx].revents & POLLNVAL) {
+                        out_fd = -1;
+                    } else if (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+                        drain_fd(out_fd, res.stdout_data, max_output_bytes, &res.stdout_truncated);
+                    }
                 }
-                if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-                    drain_fd(err_fd, res.stderr_data, kMaxStderrBytes);
+                if (err_idx >= 0) {
+                    if (pfds[err_idx].revents & POLLNVAL) {
+                        err_fd = -1;
+                    } else if (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+                        drain_fd(err_fd, res.stderr_data, kMaxStderrBytes, nullptr);
+                    }
                 }
             }
         }
         if (!reaped) {
-            const pid_t wr = ::waitpid(pid, &status, WNOHANG);
+            const pid_t wr = waitpid_eintr(pid, &status, WNOHANG);
             if (wr == pid) {
                 reaped = true;
                 if (out_fd < 0 && err_fd < 0) break;
@@ -388,11 +444,17 @@ SubprocessResult run_telos_subprocess(const std::string& telos_bin,
     if (out_fd >= 0) ::close(out_fd);
     if (err_fd >= 0) ::close(err_fd);
     if (!reaped) {
-        ::waitpid(pid, &status, 0);
+        if (waitpid_eintr(pid, &status, 0) == pid) {
+            reaped = true;
+        }
     }
-    if (!res.timed_out && WIFEXITED(status)) {
-        res.exit_code = WEXITSTATUS(status);
-        res.ok = (res.exit_code == 0);
+    if (reaped && !res.timed_out) {
+        if (WIFEXITED(status)) {
+            res.exit_code = WEXITSTATUS(status);
+            res.ok = (res.exit_code == 0);
+        } else if (WIFSIGNALED(status)) {
+            res.term_signal = WTERMSIG(status);
+        }
     }
     return res;
 }
@@ -603,9 +665,14 @@ struct NativeCompilerImpl {
 
             if (!sr.ok) {
                 ::unlink(tmp_so.c_str());
-                std::string msg = sr.timed_out
-                                      ? ("telos build timed out after " + std::to_string(opts.compile_timeout_ms) + " ms")
-                                      : ("telos build failed (exit " + std::to_string(sr.exit_code) + "): " + sr.stdout_data);
+                std::string msg;
+                if (sr.timed_out) {
+                    msg = "telos build timed out after " + std::to_string(opts.compile_timeout_ms) + " ms";
+                } else if (sr.term_signal != 0) {
+                    msg = "telos build terminated by signal " + std::to_string(sr.term_signal) + ": " + sr.stdout_data;
+                } else {
+                    msg = "telos build failed (exit " + std::to_string(sr.exit_code) + "): " + sr.stdout_data;
+                }
                 return Result<std::shared_ptr<LoadedSharedLib>>::failure(
                     make_err(ErrorCode::DomainValidationFailed, std::move(msg)));
             }
@@ -913,6 +980,15 @@ Result<std::shared_ptr<AsyncNativeHandle>> NativeCompiler::compile_async(
         std::make_shared<AsyncNativeHandle>(std::move(himpl)));
 }
 
+TelosCliResult NativeCompiler::verify_telos_ir(std::string_view telos_ir) const {
+    return dendron::verify_telos_ir(telos_ir, impl_->resolved_telos_bin, impl_->opts.compile_timeout_ms);
+}
+
+TelosCliResult NativeCompiler::explain_telos_ir(std::string_view telos_ir, bool with_mutations) const {
+    return dendron::explain_telos_ir(
+        telos_ir, impl_->resolved_telos_bin, impl_->opts.compile_timeout_ms, with_mutations);
+}
+
 TelosCliResult verify_telos_ir(
     std::string_view telos_ir,
     const std::string& telos_binary,
@@ -931,13 +1007,20 @@ TelosCliResult verify_telos_ir(
     };
     constexpr size_t kMaxVerifyBytes = 4u * 1024u * 1024u;
     auto sr = native_detail::run_telos_subprocess(bin, args, timeout_ms, kMaxVerifyBytes, false);
-    res.ok = sr.ok;
+    res.ok = sr.ok && !sr.stdout_truncated;
     res.timed_out = sr.timed_out;
     res.exit_code = sr.exit_code;
     res.output = std::move(sr.stdout_data);
-    if (!sr.ok) {
+    if (sr.stdout_truncated) {
+        res.error = "telos verify stdout exceeded 4 MiB limit";
+    } else if (!sr.ok) {
         if (sr.timed_out) {
             res.error = "telos verify timed out after " + std::to_string(timeout_ms) + " ms";
+        } else if (sr.term_signal != 0) {
+            res.error = "telos verify terminated by signal " + std::to_string(sr.term_signal);
+            if (!sr.stderr_data.empty()) {
+                res.error += ": " + sr.stderr_data;
+            }
         } else if (!sr.stderr_data.empty()) {
             res.error = std::move(sr.stderr_data);
         } else {
@@ -971,13 +1054,20 @@ TelosCliResult explain_telos_ir(
     }
     constexpr size_t kMaxExplainBytes = 4u * 1024u * 1024u;
     auto sr = native_detail::run_telos_subprocess(bin, args, timeout_ms, kMaxExplainBytes, false);
-    res.ok = sr.ok;
+    res.ok = sr.ok && !sr.stdout_truncated;
     res.timed_out = sr.timed_out;
     res.exit_code = sr.exit_code;
     res.output = std::move(sr.stdout_data);
-    if (!sr.ok) {
+    if (sr.stdout_truncated) {
+        res.error = "telos explain stdout exceeded 4 MiB limit";
+    } else if (!sr.ok) {
         if (sr.timed_out) {
             res.error = "telos explain timed out after " + std::to_string(timeout_ms) + " ms";
+        } else if (sr.term_signal != 0) {
+            res.error = "telos explain terminated by signal " + std::to_string(sr.term_signal);
+            if (!sr.stderr_data.empty()) {
+                res.error += ": " + sr.stderr_data;
+            }
         } else if (!sr.stderr_data.empty()) {
             res.error = std::move(sr.stderr_data);
         } else {
