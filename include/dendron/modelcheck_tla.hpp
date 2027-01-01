@@ -51,13 +51,17 @@ struct TraceStateStep {
 struct CounterexampleTrace {
     std::string violated_invariant;
     std::vector<TraceStateStep> steps;
+    uint32_t loop_back_state = 0;  // Non-zero when TLC reports a temporal lasso (`Back to state <N>`).
 };
 
 // Parses TLC stdout/stderr counterexample trace:
 //   Error: Invariant <Name> is violated.
+//   Error: The behavior up to this point is:
+//   Error: The following behavior constitutes a counter-example:
 //   State 1: <Initial predicate>
 //   State k: <ActionName ...>
 //   /\ var = val   (and single-var `var = val` lines without `/\`)
+//   Back to state <N>[: <Action>]  /  Stuttering
 Result<CounterexampleTrace> parse_tlc_counterexample(std::string_view tlc_stdout);
 
 struct TelosReplayActionRule {

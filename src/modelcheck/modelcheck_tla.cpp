@@ -4,6 +4,7 @@
 #include "dendron/validator.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cctype>
 #include <cstdint>
 #include <memory>
@@ -57,13 +58,22 @@ bool is_ident_char(char ch) noexcept {
     return is_ident_start(ch) || (ch >= '0' && ch <= '9') || ch == '_';
 }
 
+bool is_tla_var_start(char ch) noexcept {
+    return is_ident_start(ch) || ch == '_';
+}
+
 bool is_tla_reserved(std::string_view id) noexcept {
     static constexpr std::string_view kReserved[] = {
         "MODULE", "EXTENDS", "VARIABLES", "VARIABLE", "CONSTANTS", "CONSTANT",
-        "UNCHANGED", "TRUE", "FALSE", "IF", "THEN", "ELSE", "LET", "IN",
-        "CHOOSE", "EXCEPT", "DOMAIN", "SUBSET", "UNION", "ENABLED", "CASE",
-        "OTHER", "LOCAL", "INSTANCE", "WITH", "THEOREM", "ASSUME", "PROOF",
-        "specularPc",
+        "UNCHANGED", "TRUE", "FALSE", "BOOLEAN", "STRING", "IF", "THEN", "ELSE",
+        "LET", "IN", "CHOOSE", "EXCEPT", "DOMAIN", "SUBSET", "UNION", "ENABLED",
+        "CASE", "OTHER", "LOCAL", "INSTANCE", "WITH", "RECURSIVE", "ASSUME",
+        "ASSUMPTION", "AXIOM", "LEMMA", "PROVE", "BY", "NEW", "ONLY", "THEOREM",
+        "PROOF", "QED", "SUFFICES", "PICK", "HAVE", "TAKE", "WITNESS", "USE",
+        "HIDE", "DEFINE", "DEFS", "OBVIOUS", "OMITTED",
+        "specularPc", "specularStep", "Init", "Next", "Spec", "vars", "Trace",
+        "TraceInit", "TraceStepMatches", "TraceNext", "TraceSpec",
+        "Naturals", "Integers", "Sequences", "FiniteSets",
     };
     for (std::string_view r : kReserved) {
         if (id == r) {
@@ -191,9 +201,9 @@ void validate_spec_node(NodeView node, DiagnosticSink& diags) {
             node.id(),
             node_span_or_empty(node)));
     }
+    std::unordered_set<std::string> declared_constants;
     const std::string_view constants = get_str_attr(node, "constants");
     if (!trim_sv(constants).empty()) {
-        std::unordered_set<std::string> seen;
         for (const std::string& c : split_and_trim(constants, ',')) {
             if (!is_valid_tla_identifier(c)) {
                 diags.push_back(make_error(
@@ -201,10 +211,75 @@ void validate_spec_node(NodeView node, DiagnosticSink& diags) {
                     "Invalid TLA+ constant identifier '" + c + "' in dendron.protocol.spec",
                     node.id(),
                     node_span_or_empty(node)));
-            } else if (!seen.insert(c).second) {
+            } else if (!declared_constants.insert(c).second) {
                 diags.push_back(make_error(
                     ErrorCode::DuplicateDefinition,
                     "Duplicate TLA+ constant '" + c + "' in dendron.protocol.spec",
+                    node.id(),
+                    node_span_or_empty(node)));
+            }
+        }
+    }
+
+    const std::string_view const_assignments = get_str_attr(node, "const_assignments");
+    if (const_assignments.find('\n') != std::string_view::npos ||
+        const_assignments.find('\r') != std::string_view::npos) {
+        diags.push_back(make_error(
+            ErrorCode::DomainValidationFailed,
+            "dendron.protocol.spec 'const_assignments' must not contain newline characters",
+            node.id(),
+            node_span_or_empty(node)));
+    } else if (!trim_sv(const_assignments).empty()) {
+        for (const std::string& ca : split_and_trim(const_assignments, ';')) {
+            size_t i = 0;
+            while (i < ca.size() && is_ident_char(ca[i])) {
+                ++i;
+            }
+            const std::string_view lhs(ca.data(), i);
+            if (!is_valid_tla_identifier(lhs)) {
+                diags.push_back(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "Invalid constant assignment '" + ca +
+                        "' in dendron.protocol.spec: expected '<ident> (=|<-) <expr>'",
+                    node.id(),
+                    node_span_or_empty(node)));
+                continue;
+            }
+            while (i < ca.size() && (ca[i] == ' ' || ca[i] == '\t')) {
+                ++i;
+            }
+            bool op_ok = false;
+            if (i + 1 < ca.size() && ca[i] == '<' && ca[i + 1] == '-') {
+                i += 2;
+                op_ok = true;
+            } else if (i < ca.size() && ca[i] == '=' &&
+                       !(i + 1 < ca.size() && ca[i + 1] == '=')) {
+                i += 1;
+                op_ok = true;
+            }
+            if (!op_ok) {
+                diags.push_back(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "Invalid constant assignment '" + ca +
+                        "' in dendron.protocol.spec: expected '=' or '<-'",
+                    node.id(),
+                    node_span_or_empty(node)));
+                continue;
+            }
+            const std::string_view rhs = trim_sv(std::string_view(ca).substr(i));
+            if (rhs.empty()) {
+                diags.push_back(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "Constant assignment '" + ca + "' in dendron.protocol.spec has empty RHS expression",
+                    node.id(),
+                    node_span_or_empty(node)));
+                continue;
+            }
+            if (declared_constants.find(std::string(lhs)) == declared_constants.end()) {
+                diags.push_back(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "Constant assignment '" + std::string(lhs) +
+                        "' references undeclared constant in dendron.protocol.spec",
                     node.id(),
                     node_span_or_empty(node)));
             }
@@ -248,11 +323,18 @@ void validate_action_node(NodeView node, DiagnosticSink& diags) {
     }
     const std::string_view unchanged = get_str_attr(node, "unchanged");
     if (!trim_sv(unchanged).empty()) {
+        std::unordered_set<std::string> seen_unchanged;
         for (const std::string& v : split_and_trim(unchanged, ',')) {
             if (!is_valid_tla_identifier(v)) {
                 diags.push_back(make_error(
                     ErrorCode::DomainValidationFailed,
                     "Invalid variable name '" + v + "' in dendron.protocol.action 'unchanged'",
+                    node.id(),
+                    node_span_or_empty(node)));
+            } else if (!seen_unchanged.insert(v).second) {
+                diags.push_back(make_error(
+                    ErrorCode::DuplicateDefinition,
+                    "Duplicate variable name '" + v + "' in dendron.protocol.action 'unchanged'",
                     node.id(),
                     node_span_or_empty(node)));
             }
@@ -278,6 +360,62 @@ void validate_named_expr_node(NodeView node, DiagnosticSink& diags) {
     }
 }
 
+// Strips TLA+ `\* ... \n` line comments, nested `(* ... *)` block comments, and
+// `"..."` string literals (respecting `\"` and `\\`), replacing each stripped span
+// with whitespace so adjacent tokens never merge.
+std::string strip_tla_comments_and_strings(std::string_view expr) {
+    std::string out;
+    out.reserve(expr.size());
+    size_t i = 0;
+    const size_t n = expr.size();
+    while (i < n) {
+        if (i + 1 < n && expr[i] == '\\' && expr[i + 1] == '*') {
+            i += 2;
+            while (i < n && expr[i] != '\n') {
+                ++i;
+            }
+            if (i < n && expr[i] == '\n') {
+                out.push_back('\n');
+                ++i;
+            } else {
+                out.push_back(' ');
+            }
+        } else if (i + 1 < n && expr[i] == '(' && expr[i + 1] == '*') {
+            int depth = 1;
+            i += 2;
+            while (i < n && depth > 0) {
+                if (i + 1 < n && expr[i] == '(' && expr[i + 1] == '*') {
+                    ++depth;
+                    i += 2;
+                } else if (i + 1 < n && expr[i] == '*' && expr[i + 1] == ')') {
+                    --depth;
+                    i += 2;
+                } else {
+                    ++i;
+                }
+            }
+            out.push_back(' ');
+        } else if (expr[i] == '"') {
+            ++i;
+            while (i < n) {
+                if (expr[i] == '\\') {
+                    i += (i + 1 < n) ? 2 : 1;
+                } else if (expr[i] == '"') {
+                    ++i;
+                    break;
+                } else {
+                    ++i;
+                }
+            }
+            out.push_back(' ');
+        } else {
+            out.push_back(expr[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
 bool contains_word(std::string_view haystack, std::string_view word) noexcept {
     if (word.empty() || haystack.size() < word.size()) {
         return false;
@@ -295,19 +433,23 @@ bool contains_word(std::string_view haystack, std::string_view word) noexcept {
     return false;
 }
 
-bool is_var_primed_in_expr(std::string_view expr, std::string_view var_name) noexcept {
-    if (var_name.empty() || expr.size() <= var_name.size()) {
+bool is_var_primed_in_expr(std::string_view cleaned, std::string_view var_name) noexcept {
+    if (var_name.empty() || cleaned.size() <= var_name.size()) {
         return false;
     }
     size_t pos = 0;
-    while ((pos = expr.find(var_name, pos)) != std::string_view::npos) {
-        const bool left_ok = (pos == 0) || !is_ident_char(expr[pos - 1]);
+    while ((pos = cleaned.find(var_name, pos)) != std::string_view::npos) {
+        const bool prev_is_field_dot =
+            (pos > 0 && cleaned[pos - 1] == '.') &&
+            !(pos >= 2 && cleaned[pos - 2] == '.');
+        const bool left_ok =
+            (pos == 0) || (!prev_is_field_dot && !is_ident_char(cleaned[pos - 1]));
         size_t end = pos + var_name.size();
-        if (left_ok && end < expr.size()) {
-            while (end < expr.size() && (expr[end] == ' ' || expr[end] == '\t')) {
+        if (left_ok && end < cleaned.size()) {
+            while (end < cleaned.size() && (cleaned[end] == ' ' || cleaned[end] == '\t')) {
                 ++end;
             }
-            if (end < expr.size() && expr[end] == '\'') {
+            if (end < cleaned.size() && cleaned[end] == '\'') {
                 return true;
             }
         }
@@ -318,27 +460,31 @@ bool is_var_primed_in_expr(std::string_view expr, std::string_view var_name) noe
 
 std::string format_tla_formula(std::string_view raw, std::string_view indent) {
     const std::string_view trimmed = trim_sv(raw);
-    if (trimmed.find('\n') == std::string_view::npos) {
+    if (trimmed.find('\n') == std::string_view::npos &&
+        trimmed.find('\r') == std::string_view::npos &&
+        trimmed.find("\\*") == std::string_view::npos) {
         return "(" + std::string(trimmed) + ")";
     }
     std::string out = "(\n";
     size_t pos = 0;
     while (pos <= trimmed.size()) {
-        const size_t nl = trimmed.find('\n', pos);
-        std::string_view line = (nl == std::string_view::npos)
-                                    ? trimmed.substr(pos)
-                                    : trimmed.substr(pos, nl - pos);
-        if (!line.empty() && line.back() == '\r') {
-            line.remove_suffix(1);
+        size_t nl = pos;
+        while (nl < trimmed.size() && trimmed[nl] != '\n' && trimmed[nl] != '\r') {
+            ++nl;
         }
+        const std::string_view line = trimmed.substr(pos, nl - pos);
         out += indent;
         out += "    ";
         out.append(line.data(), line.size());
         out += "\n";
-        if (nl == std::string_view::npos) {
+        if (nl >= trimmed.size()) {
             break;
         }
-        pos = nl + 1;
+        if (trimmed[nl] == '\r' && nl + 1 < trimmed.size() && trimmed[nl + 1] == '\n') {
+            pos = nl + 2;
+        } else {
+            pos = nl + 1;
+        }
     }
     out += indent;
     out += "   )";
@@ -537,6 +683,14 @@ bool has_balanced_sexpr_parens(std::string_view src) noexcept {
         }
     }
     return !in_string && depth == 0;
+}
+
+bool has_newline(std::string_view s) noexcept {
+    return s.find('\n') != std::string_view::npos || s.find('\r') != std::string_view::npos;
+}
+
+bool has_quote_or_newline(std::string_view s) noexcept {
+    return has_newline(s) || s.find('"') != std::string_view::npos;
 }
 
 std::string indent_multiline(std::string_view text, std::string_view indent) {
@@ -871,10 +1025,13 @@ Result<EmittedTlaBundle> emit_tla_bundle(const AstModule& mod) {
         tla += "    /\\ " + format_tla_formula(act.effect, "    ") + "\n";
 
         std::vector<std::string> unchanged_vars = act.explicit_unchanged;
-        if (unchanged_vars.empty() && act.auto_unchanged && !contains_word(act.effect, "UNCHANGED")) {
-            for (const auto& v : vars) {
-                if (!is_var_primed_in_expr(act.effect, v.name)) {
-                    unchanged_vars.push_back(v.name);
+        if (unchanged_vars.empty() && act.auto_unchanged) {
+            const std::string cleaned_effect = strip_tla_comments_and_strings(act.effect);
+            if (!contains_word(cleaned_effect, "UNCHANGED")) {
+                for (const auto& v : vars) {
+                    if (!is_var_primed_in_expr(cleaned_effect, v.name)) {
+                        unchanged_vars.push_back(v.name);
+                    }
                 }
             }
         }
@@ -935,14 +1092,14 @@ Result<EmittedTlaBundle> emit_tla_bundle(const AstModule& mod) {
     trace_tla += "TraceInit ==\n";
     trace_tla += "    /\\ specularPc = 0\n";
     trace_tla += "    /\\ Init\n\n";
-    trace_tla += "TraceStepMatches(step) ==\n";
+    trace_tla += "TraceStepMatches(specularStep) ==\n";
     trace_tla += "    /\\ (\n";
     for (const auto& act : actions) {
-        trace_tla += "        \\/ (step.action = \"" + act.name + "\" /\\ " + act.name + ")\n";
+        trace_tla += "        \\/ (specularStep.action = \"" + act.name + "\" /\\ " + act.name + ")\n";
     }
     trace_tla += "       )\n";
     for (const auto& v : vars) {
-        trace_tla += "    /\\ " + v.name + "' = step.state." + v.name + "\n";
+        trace_tla += "    /\\ " + v.name + "' = specularStep.state." + v.name + "\n";
     }
     trace_tla += "\n";
     trace_tla += "TraceNext ==\n";
@@ -990,25 +1147,49 @@ Result<CounterexampleTrace> parse_tlc_counterexample(std::string_view tlc_stdout
         const std::string_view line = trim_sv(raw_line);
 
         if (starts_with(line, "Error: Invariant ")) {
+            in_state = false;
             std::string_view rest = line.substr(std::string_view("Error: Invariant ").size());
             const size_t suffix = rest.find(" is violated");
             if (suffix != std::string_view::npos) {
                 trace.violated_invariant = trim_str(rest.substr(0, suffix));
             }
         } else if (starts_with(line, "Error: Action property ")) {
+            in_state = false;
             std::string_view rest = line.substr(std::string_view("Error: Action property ").size());
             const size_t suffix = rest.find(" is violated");
             if (suffix != std::string_view::npos) {
                 trace.violated_invariant = trim_str(rest.substr(0, suffix));
             }
         } else if (starts_with(line, "Error: Deadlock reached")) {
+            in_state = false;
             if (trace.violated_invariant.empty()) {
                 trace.violated_invariant = "Deadlock";
             }
         } else if (starts_with(line, "Error: Temporal properties were violated")) {
+            in_state = false;
             if (trace.violated_invariant.empty()) {
                 trace.violated_invariant = "TemporalProperty";
             }
+        } else if (starts_with(line, "Error: The following behavior constitutes a counter-example:")) {
+            in_state = false;
+            if (trace.violated_invariant.empty()) {
+                trace.violated_invariant = "TemporalProperty";
+            }
+        } else if (starts_with(line, "Error: The behavior up to this point is:")) {
+            in_state = false;
+        } else if (starts_with(line, "Back to state ")) {
+            in_state = false;
+            std::string_view rest = trim_sv(line.substr(std::string_view("Back to state ").size()));
+            size_t num_end = 0;
+            while (num_end < rest.size() && rest[num_end] >= '0' && rest[num_end] <= '9') {
+                ++num_end;
+            }
+            uint32_t loop_num = 0;
+            if (num_end > 0 && parse_u32_decimal(rest.substr(0, num_end), loop_num)) {
+                trace.loop_back_state = loop_num;
+            }
+        } else if (line == "Stuttering") {
+            in_state = false;
         } else if (starts_with(line, "State ")) {
             const size_t colon = line.find(':');
             if (colon != std::string_view::npos) {
@@ -1040,18 +1221,21 @@ Result<CounterexampleTrace> parse_tlc_counterexample(std::string_view tlc_stdout
                 if (has_conj) {
                     assign = trim_sv(assign.substr(2));
                 }
-                const size_t eq = assign.find('=');
-                if (eq != std::string_view::npos) {
-                    const std::string_view lhs = trim_sv(assign.substr(0, eq));
-                    const std::string_view rhs = trim_sv(assign.substr(eq + 1));
-                    if (!lhs.empty() && is_ident_start(lhs.front()) &&
-                        std::all_of(lhs.begin(), lhs.end(), is_ident_char)) {
-                        trace.steps.back().vars.emplace_back(std::string(lhs), std::string(rhs));
-                    } else if (!trace.steps.back().vars.empty() && !has_conj) {
-                        trace.steps.back().vars.back().second += " ";
-                        trace.steps.back().vars.back().second.append(line.data(), line.size());
+                const bool allow_assign = has_conj || trace.steps.back().vars.empty();
+                bool parsed_var = false;
+                if (allow_assign) {
+                    const size_t eq = assign.find('=');
+                    if (eq != std::string_view::npos) {
+                        const std::string_view lhs = trim_sv(assign.substr(0, eq));
+                        const std::string_view rhs = trim_sv(assign.substr(eq + 1));
+                        if (!lhs.empty() && is_tla_var_start(lhs.front()) &&
+                            std::all_of(lhs.begin(), lhs.end(), is_ident_char)) {
+                            trace.steps.back().vars.emplace_back(std::string(lhs), std::string(rhs));
+                            parsed_var = true;
+                        }
                     }
-                } else if (!trace.steps.back().vars.empty()) {
+                }
+                if (!parsed_var && !trace.steps.back().vars.empty()) {
                     // Multi-line continuation of previous variable value.
                     trace.steps.back().vars.back().second += " ";
                     trace.steps.back().vars.back().second.append(line.data(), line.size());
@@ -1082,10 +1266,27 @@ Result<std::string> emit_telos_replay_module(const CounterexampleTrace& ce,
             ErrorCode::DomainValidationFailed,
             "TelosReplayBinding::module_name must be non-empty"));
     }
+    if (has_quote_or_newline(mod_name) || mod_name.find('\\') != std::string::npos) {
+        return Result<std::string>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "TelosReplayBinding::module_name must not contain quotes, backslashes, or newlines"));
+    }
+    if (has_quote_or_newline(ce.violated_invariant)) {
+        return Result<std::string>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "CounterexampleTrace::violated_invariant must not contain quotes or newlines"));
+    }
     if (ce.steps.empty()) {
         return Result<std::string>::failure(make_error(
             ErrorCode::DomainValidationFailed,
             "CounterexampleTrace has no steps to lower into Telos replay module"));
+    }
+    for (const auto& st : ce.steps) {
+        if (has_newline(st.action_name)) {
+            return Result<std::string>::failure(make_error(
+                ErrorCode::DomainValidationFailed,
+                "CounterexampleTrace step action_name must not contain newlines"));
+        }
     }
 
     std::unordered_map<std::string, std::string> rule_map;
@@ -1095,6 +1296,45 @@ Result<std::string> emit_telos_replay_module(const CounterexampleTrace& ce,
     }
 
     const std::string effects = trim_sv(binding.effects).empty() ? "pure" : trim_str(binding.effects);
+    if (has_quote_or_newline(effects) ||
+        effects.find('(') != std::string::npos ||
+        effects.find(')') != std::string::npos) {
+        return Result<std::string>::failure(make_error(
+            ErrorCode::DomainValidationFailed,
+            "TelosReplayBinding::effects must not contain quotes, newlines, or parentheses"));
+    }
+
+    const std::string imp = trim_str(binding.target_module_import);
+    std::string rendered_import;
+    if (!imp.empty()) {
+        if (starts_with(imp, "(import ")) {
+            if (has_newline(imp)) {
+                return Result<std::string>::failure(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "TelosReplayBinding::target_module_import must not contain newlines"));
+            }
+            rendered_import = "  " + imp + "\n\n";
+        } else {
+            if (has_quote_or_newline(imp) || imp.find('\\') != std::string::npos) {
+                return Result<std::string>::failure(make_error(
+                    ErrorCode::DomainValidationFailed,
+                    "TelosReplayBinding::target_module_import must not contain quotes, backslashes, or newlines"));
+            }
+            const size_t colon = imp.find(':');
+            if (colon != std::string::npos) {
+                const std::string m = trim_str(std::string_view(imp).substr(0, colon));
+                const std::string a = trim_str(std::string_view(imp).substr(colon + 1));
+                if (m.empty() || a.empty()) {
+                    return Result<std::string>::failure(make_error(
+                        ErrorCode::DomainValidationFailed,
+                        "TelosReplayBinding::target_module_import 'module:alias' must have non-empty module and alias"));
+                }
+                rendered_import = "  (import \"" + m + "\" (as \"" + a + "\"))\n\n";
+            } else {
+                rendered_import = "  (import \"" + imp + "\" (as \"" + imp + "\"))\n\n";
+            }
+        }
+    }
 
     std::string out;
     out += "(module \"" + mod_name + "\"\n";
@@ -1104,22 +1344,7 @@ Result<std::string> emit_telos_replay_module(const CounterexampleTrace& ce,
         out += "  ; Violated invariant: " + ce.violated_invariant + "\n";
     }
     out += "  ; States: " + std::to_string(ce.steps.size()) + "\n";
-
-    const std::string imp = trim_str(binding.target_module_import);
-    if (!imp.empty()) {
-        if (starts_with(imp, "(import ")) {
-            out += "  " + imp + "\n\n";
-        } else {
-            const size_t colon = imp.find(':');
-            if (colon != std::string::npos) {
-                const std::string m = trim_str(std::string_view(imp).substr(0, colon));
-                const std::string a = trim_str(std::string_view(imp).substr(colon + 1));
-                out += "  (import \"" + m + "\" (as \"" + a + "\"))\n\n";
-            } else {
-                out += "  (import \"" + imp + "\" (as \"" + imp + "\"))\n\n";
-            }
-        }
-    }
+    out += rendered_import;
 
     out += "  (fn \"fn:replay_counterexample\"\n";
     out += "    (name \"replay_counterexample\")\n";

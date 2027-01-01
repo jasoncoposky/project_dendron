@@ -32,9 +32,20 @@ _SUMMARY_PREFIXES = (
 )
 
 _IDENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_CE_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _STATE_HDR_RE = re.compile(r"^State\s+(\d+)\s*:\s*(.*)$")
+_BACK_TO_STATE_RE = re.compile(r"^Back\s+to\s+state\s+(\d+)(?:\s*:\s*(.*))?$")
 _STATES_GEN_RE = re.compile(r"(\d+)\s+states\s+generated,\s+(\d+)\s+distinct\s+states\s+found")
 _DEPTH_RE = re.compile(r"The depth of the complete state graph search is\s+(\d+)\.")
+
+_TLA_ESCAPES = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
 
 
 def _extract_action_name(descriptor: str) -> str:
@@ -61,6 +72,7 @@ def parse_tlc_output(stdout_text: str, stderr_text: str = "") -> dict[str, Any]:
     distinct_states = 0
     depth = 0
     violated_invariant = ""
+    loop_back_state = 0
     steps: list[dict[str, Any]] = []
     in_state = False
     last_var_key: str | None = None
@@ -78,21 +90,55 @@ def parse_tlc_output(stdout_text: str, stderr_text: str = "") -> dict[str, Any]:
             depth = int(m_depth.group(1))
 
         if line.startswith("Error: Invariant "):
+            in_state = False
+            last_var_key = None
             rest = line[len("Error: Invariant "):]
             idx = rest.find(" is violated")
             if idx != -1:
                 violated_invariant = rest[:idx].strip()
-        elif line.startswith("Error: Action property "):
+            continue
+        if line.startswith("Error: Action property "):
+            in_state = False
+            last_var_key = None
             rest = line[len("Error: Action property "):]
             idx = rest.find(" is violated")
             if idx != -1:
                 violated_invariant = rest[:idx].strip()
-        elif line.startswith("Error: Deadlock reached"):
+            continue
+        if line.startswith("Error: Deadlock reached"):
+            in_state = False
+            last_var_key = None
             if not violated_invariant:
                 violated_invariant = "Deadlock"
-        elif line.startswith("Error: Temporal properties were violated"):
+            continue
+        if line.startswith("Error: Temporal properties were violated"):
+            in_state = False
+            last_var_key = None
             if not violated_invariant:
                 violated_invariant = "TemporalProperty"
+            continue
+        if line.startswith("Error: The following behavior constitutes a counter-example:"):
+            in_state = False
+            last_var_key = None
+            if not violated_invariant:
+                violated_invariant = "TemporalProperty"
+            continue
+        if line.startswith("Error: The behavior up to this point is:"):
+            in_state = False
+            last_var_key = None
+            continue
+
+        m_back = _BACK_TO_STATE_RE.match(line)
+        if m_back:
+            loop_back_state = int(m_back.group(1))
+            in_state = False
+            last_var_key = None
+            continue
+
+        if line == "Stuttering":
+            in_state = False
+            last_var_key = None
+            continue
 
         m_state = _STATE_HDR_RE.match(line)
         if m_state:
@@ -118,11 +164,12 @@ def parse_tlc_output(stdout_text: str, stderr_text: str = "") -> dict[str, Any]:
             has_conj = assign.startswith("/\\")
             if has_conj:
                 assign = assign[2:].strip()
-            if "=" in assign:
+            allow_assign = has_conj or (len(steps[-1]["vars"]) == 0)
+            if allow_assign and "=" in assign:
                 lhs, rhs = assign.split("=", 1)
                 lhs = lhs.strip()
                 rhs = rhs.strip()
-                if _IDENT_RE.match(lhs):
+                if _CE_VAR_RE.match(lhs):
                     steps[-1]["vars"][lhs] = rhs
                     last_var_key = lhs
                     continue
@@ -135,6 +182,7 @@ def parse_tlc_output(stdout_text: str, stderr_text: str = "") -> dict[str, Any]:
     completed_ok = "Model checking completed. No error has been found." in combined
     has_violation = bool(violated_invariant) or (
         "Error: The behavior up to this point is:" in combined
+        or "Error: The following behavior constitutes a counter-example:" in combined
     )
 
     return {
@@ -144,6 +192,7 @@ def parse_tlc_output(stdout_text: str, stderr_text: str = "") -> dict[str, Any]:
         "distinct_states": distinct_states,
         "depth": depth,
         "violated_invariant": violated_invariant,
+        "loop_back_state": loop_back_state,
         "counterexample": steps,
     }
 
@@ -170,7 +219,16 @@ def _check_jar(jar_path: Path) -> str | None:
 def _copy_spec_context(spec_path: Path, workdir: Path) -> None:
     # Copy sibling .tla files in case spec EXTENDS local helper modules.
     for p in spec_path.parent.glob("*.tla"):
-        shutil.copy2(p, workdir / p.name)
+        if p.is_file():
+            shutil.copy2(p, workdir / p.name)
+
+
+def _decode_stream(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
 
 
 def _run_tlc(
@@ -179,6 +237,7 @@ def _run_tlc(
     spec_filename: str,
     cfg_filename: str,
     workers: int,
+    timeout: int = 300,
 ) -> subprocess.CompletedProcess[str]:
     metadir = workdir / "tlc_meta"
     metadir.mkdir(parents=True, exist_ok=True)
@@ -204,6 +263,7 @@ def _run_tlc(
         capture_output=True,
         text=True,
         check=False,
+        timeout=timeout,
     )
 
 
@@ -219,6 +279,7 @@ def run_check_mode(args: argparse.Namespace) -> int:
             "distinct_states": 0,
             "depth": 0,
             "violated_invariant": "",
+            "loop_back_state": 0,
             "counterexample": [],
         }
         _write_json(args.out_json, report)
@@ -235,6 +296,7 @@ def run_check_mode(args: argparse.Namespace) -> int:
             "distinct_states": 0,
             "depth": 0,
             "violated_invariant": "",
+            "loop_back_state": 0,
             "counterexample": [],
         }
         _write_json(args.out_json, report)
@@ -246,7 +308,50 @@ def run_check_mode(args: argparse.Namespace) -> int:
         shutil.copy2(spec_path, workdir / spec_path.name)
         shutil.copy2(cfg_path, workdir / cfg_path.name)
 
-        proc = _run_tlc(jar_path, workdir, spec_path.name, cfg_path.name, args.workers)
+        try:
+            proc = _run_tlc(
+                jar_path,
+                workdir,
+                spec_path.name,
+                cfg_path.name,
+                args.workers,
+                timeout=args.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            report = {
+                "mode": "check",
+                "spec": str(spec_path),
+                "cfg": str(cfg_path),
+                "verdict": "TIMEOUT",
+                "error": f"TLC timed out after {args.timeout}s",
+                "states_generated": 0,
+                "distinct_states": 0,
+                "depth": 0,
+                "violated_invariant": "",
+                "loop_back_state": 0,
+                "counterexample": [],
+                "tlc_stdout": _decode_stream(exc.stdout),
+                "tlc_stderr": _decode_stream(exc.stderr),
+            }
+            _write_json(args.out_json, report)
+            return 1
+        except FileNotFoundError as exc:
+            report = {
+                "mode": "check",
+                "spec": str(spec_path),
+                "cfg": str(cfg_path),
+                "verdict": "ERROR",
+                "error": f"java runtime not found: {exc}",
+                "states_generated": 0,
+                "distinct_states": 0,
+                "depth": 0,
+                "violated_invariant": "",
+                "loop_back_state": 0,
+                "counterexample": [],
+            }
+            _write_json(args.out_json, report)
+            return 1
+
         parsed = parse_tlc_output(proc.stdout, proc.stderr)
 
         if proc.returncode == 0 and parsed["completed_ok"] and not parsed["has_violation"]:
@@ -268,6 +373,7 @@ def run_check_mode(args: argparse.Namespace) -> int:
             "distinct_states": parsed["distinct_states"],
             "depth": parsed["depth"],
             "violated_invariant": parsed["violated_invariant"],
+            "loop_back_state": parsed["loop_back_state"],
             "counterexample": parsed["counterexample"],
             "tlc_exit_code": proc.returncode,
             "tlc_stdout": proc.stdout,
@@ -277,19 +383,44 @@ def run_check_mode(args: argparse.Namespace) -> int:
         return exit_code
 
 
+def _tla_escape_string(s: str) -> str:
+    out: list[str] = ['"']
+    for ch in s:
+        if ch in _TLA_ESCAPES:
+            out.append(_TLA_ESCAPES[ch])
+        else:
+            code = ord(ch)
+            if code < 0x20 or code == 0x7F:
+                raise ValueError(
+                    f"String contains control character U+{code:04X} not representable in TLA+ SANY string literals"
+                )
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
 def _json_to_tla(val: Any) -> str:
     if isinstance(val, bool):
         return "TRUE" if val else "FALSE"
     if isinstance(val, int):
         return str(val)
     if isinstance(val, str):
-        return json.dumps(val)
+        return _tla_escape_string(val)
+    if isinstance(val, (set, frozenset)):
+        inner = ", ".join(sorted(_json_to_tla(x) for x in val))
+        return "{" + inner + "}"
     if isinstance(val, list):
         inner = ", ".join(_json_to_tla(x) for x in val)
         return f"<<{inner}>>"
     if isinstance(val, dict):
         if not val:
-            return "[__empty |-> 0]"
+            return "[x \\in {} |-> x]"
+        if len(val) == 1 and "$set" in val:
+            elems = val["$set"]
+            if not isinstance(elems, list):
+                raise ValueError("'$set' encoding requires a JSON list value")
+            inner = ", ".join(_json_to_tla(x) for x in elems)
+            return "{" + inner + "}"
         parts = []
         for k in sorted(val.keys()):
             if not _IDENT_RE.match(str(k)):
@@ -309,7 +440,7 @@ def _render_trace_data_tla(module_name: str, events: list[dict[str, Any]]) -> st
         "Trace == <<",
     ]
     for idx, ev in enumerate(events):
-        action_tla = json.dumps(ev["action"])
+        action_tla = _tla_escape_string(ev["action"])
         state_tla = _json_to_tla(ev["state"])
         comma = "," if idx + 1 < len(events) else ""
         lines.append(f"    [action |-> {action_tla}, state |-> {state_tla}]{comma}")
@@ -416,6 +547,17 @@ def run_validate_trace_mode(args: argparse.Namespace) -> int:
         return 2
 
     module_name = spec_path.stem
+    if not _IDENT_RE.match(module_name):
+        _write_json(
+            args.out_json,
+            {
+                "mode": "validate-trace",
+                "verdict": "ERROR",
+                "error": f"Spec filename stem '{module_name}' is not a valid TLA+ module identifier",
+            },
+        )
+        return 1
+
     try:
         trace_data_tla = _render_trace_data_tla(module_name, events)
     except Exception as exc:  # noqa: BLE001
@@ -437,13 +579,54 @@ def run_validate_trace_mode(args: argparse.Namespace) -> int:
         shutil.copy2(trace_cfg_path, workdir / trace_cfg_path.name)
         (workdir / f"{module_name}TraceData.tla").write_text(trace_data_tla, encoding="utf-8")
 
-        proc = _run_tlc(
-            jar_path,
-            workdir,
-            trace_spec_path.name,
-            trace_cfg_path.name,
-            args.workers,
-        )
+        try:
+            proc = _run_tlc(
+                jar_path,
+                workdir,
+                trace_spec_path.name,
+                trace_cfg_path.name,
+                args.workers,
+                timeout=args.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            report = {
+                "mode": "validate-trace",
+                "spec": str(spec_path),
+                "trace_spec": str(trace_spec_path),
+                "trace_cfg": str(trace_cfg_path),
+                "trace": str(trace_path),
+                "verdict": "TIMEOUT",
+                "error": f"TLC timed out after {args.timeout}s",
+                "trace_length": len(events),
+                "action_counts": action_counts,
+                "expected_actions": expected_actions,
+                "missing_actions": [],
+                "mismatch_step": None,
+                "loop_back_state": 0,
+                "tlc_stdout": _decode_stream(exc.stdout),
+                "tlc_stderr": _decode_stream(exc.stderr),
+            }
+            _write_json(args.out_json, report)
+            return 1
+        except FileNotFoundError as exc:
+            report = {
+                "mode": "validate-trace",
+                "spec": str(spec_path),
+                "trace_spec": str(trace_spec_path),
+                "trace_cfg": str(trace_cfg_path),
+                "trace": str(trace_path),
+                "verdict": "ERROR",
+                "error": f"java runtime not found: {exc}",
+                "trace_length": len(events),
+                "action_counts": action_counts,
+                "expected_actions": expected_actions,
+                "missing_actions": [],
+                "mismatch_step": None,
+                "loop_back_state": 0,
+            }
+            _write_json(args.out_json, report)
+            return 1
+
         parsed = parse_tlc_output(proc.stdout, proc.stderr)
 
         if proc.returncode == 0 and parsed["completed_ok"] and not parsed["has_violation"]:
@@ -481,6 +664,7 @@ def run_validate_trace_mode(args: argparse.Namespace) -> int:
             "states_generated": parsed["states_generated"],
             "distinct_states": parsed["distinct_states"],
             "violated_invariant": parsed["violated_invariant"],
+            "loop_back_state": parsed["loop_back_state"],
             "counterexample": parsed["counterexample"],
             "tlc_exit_code": proc.returncode,
             "tlc_stdout": proc.stdout,
@@ -568,6 +752,14 @@ def _indent_block(text: str, prefix: str) -> str:
     return "\n".join(f"{prefix}{ln}" for ln in t.splitlines()) + "\n"
 
 
+def _has_newline(s: str) -> bool:
+    return "\n" in s or "\r" in s
+
+
+def _has_quote_or_newline(s: str) -> bool:
+    return _has_newline(s) or '"' in s
+
+
 def run_emit_telos_replay_mode(args: argparse.Namespace) -> int:
     report_path = Path(args.report).resolve()
     binding_path = Path(args.binding).resolve()
@@ -580,32 +772,121 @@ def run_emit_telos_replay_mode(args: argparse.Namespace) -> int:
         sys.stderr.write(f"error: failed to load report/binding JSON: {exc}\n")
         return 1
 
-    steps = report.get("counterexample", [])
-    violated_inv = str(report.get("violated_invariant", ""))
-    if not steps:
-        sys.stderr.write("error: report JSON contains no counterexample steps\n")
+    if not isinstance(report, dict):
+        sys.stderr.write("error: report JSON root must be a JSON object\n")
+        return 1
+    if not isinstance(binding, dict):
+        sys.stderr.write("error: binding JSON root must be a JSON object\n")
         return 1
 
-    module_name = str(binding.get("module_name", "")).strip()
-    if not module_name:
-        sys.stderr.write("error: binding.module_name must be non-empty\n")
+    steps = report.get("counterexample", [])
+    if not isinstance(steps, list) or not steps:
+        sys.stderr.write("error: report JSON must contain a non-empty 'counterexample' list\n")
+        return 1
+    for idx, st in enumerate(steps):
+        if not isinstance(st, dict):
+            sys.stderr.write(f"error: report.counterexample[{idx}] must be a JSON object\n")
+            return 1
+        st_vars = st.get("vars", {})
+        if not isinstance(st_vars, dict):
+            sys.stderr.write(f"error: report.counterexample[{idx}].vars must be a JSON object\n")
+            return 1
+        act_raw = st.get("action", "")
+        if not isinstance(act_raw, str) or _has_newline(act_raw):
+            sys.stderr.write(
+                f"error: report.counterexample[{idx}].action must be a single-line string\n"
+            )
+            return 1
+
+    raw_violated = report.get("violated_invariant", "")
+    if raw_violated is None:
+        raw_violated = ""
+    if not isinstance(raw_violated, str):
+        sys.stderr.write("error: report.violated_invariant must be a string\n")
+        return 1
+    violated_inv = raw_violated
+    if _has_quote_or_newline(violated_inv):
+        sys.stderr.write("error: report.violated_invariant must not contain quotes or newlines\n")
+        return 1
+
+    raw_mod_name = binding.get("module_name")
+    if not isinstance(raw_mod_name, str) or not raw_mod_name.strip():
+        sys.stderr.write("error: binding.module_name must be a non-empty string\n")
+        return 1
+    module_name = raw_mod_name.strip()
+    if _has_quote_or_newline(module_name) or "\\" in module_name:
+        sys.stderr.write(
+            "error: binding.module_name must not contain quotes, backslashes, or newlines\n"
+        )
         return 1
 
     raw_rules = binding.get("action_rules", [])
     rule_map: dict[str, str] = {}
     if isinstance(raw_rules, dict):
-        rule_map = {str(k): str(v) for k, v in raw_rules.items()}
+        for k, v in raw_rules.items():
+            if not isinstance(k, str) or not k or not isinstance(v, str):
+                sys.stderr.write(
+                    "error: binding.action_rules object must map non-empty string action names to string templates\n"
+                )
+                return 1
+            rule_map[k] = v
     elif isinstance(raw_rules, list):
-        for r in raw_rules:
-            rule_map[str(r["action_name"])] = str(r["telos_expr_template"])
+        for idx, r in enumerate(raw_rules):
+            if not isinstance(r, dict):
+                sys.stderr.write(f"error: binding.action_rules[{idx}] must be a JSON object\n")
+                return 1
+            act_name = r.get("action_name")
+            tmpl = r.get("telos_expr_template")
+            if not isinstance(act_name, str) or not act_name or not isinstance(tmpl, str):
+                sys.stderr.write(
+                    f"error: binding.action_rules[{idx}] requires string 'action_name' and 'telos_expr_template'\n"
+                )
+                return 1
+            rule_map[act_name] = tmpl
     else:
         sys.stderr.write("error: binding.action_rules must be a list or object\n")
         return 1
 
-    effects = str(binding.get("effects", "pure")).strip() or "pure"
-    target_imp = str(binding.get("target_module_import", "")).strip()
-    state_init = str(binding.get("state_init_telos", ""))
-    inv_check = str(binding.get("invariant_check_telos", ""))
+    for field in ("effects", "target_module_import", "state_init_telos", "invariant_check_telos"):
+        val = binding.get(field)
+        if val is not None and not isinstance(val, str):
+            sys.stderr.write(f"error: binding.{field} must be a string\n")
+            return 1
+
+    effects = (binding.get("effects") or "pure").strip() or "pure"
+    if _has_quote_or_newline(effects) or "(" in effects or ")" in effects:
+        sys.stderr.write(
+            "error: binding.effects must not contain quotes, newlines, or parentheses\n"
+        )
+        return 1
+
+    target_imp = (binding.get("target_module_import") or "").strip()
+    rendered_import = ""
+    if target_imp:
+        if target_imp.startswith("(import "):
+            if _has_newline(target_imp):
+                sys.stderr.write("error: binding.target_module_import must not contain newlines\n")
+                return 1
+            rendered_import = f"  {target_imp}\n\n"
+        else:
+            if _has_quote_or_newline(target_imp) or "\\" in target_imp:
+                sys.stderr.write(
+                    "error: binding.target_module_import must not contain quotes, backslashes, or newlines\n"
+                )
+                return 1
+            if ":" in target_imp:
+                m, a = (x.strip() for x in target_imp.split(":", 1))
+                if not m or not a:
+                    sys.stderr.write(
+                        "error: binding.target_module_import 'module:alias' must have non-empty module and alias\n"
+                    )
+                    return 1
+                rendered_import = f'  (import "{m}" (as "{a}"))\n\n'
+            else:
+                rendered_import = f'  (import "{target_imp}" (as "{target_imp}"))\n\n'
+
+    state_init = binding.get("state_init_telos") or ""
+    inv_check = binding.get("invariant_check_telos") or ""
 
     out_parts = [
         f'(module "{module_name}"\n',
@@ -615,15 +896,8 @@ def run_emit_telos_replay_mode(args: argparse.Namespace) -> int:
     if violated_inv:
         out_parts.append(f"  ; Violated invariant: {violated_inv}\n")
     out_parts.append(f"  ; States: {len(steps)}\n")
-
-    if target_imp:
-        if target_imp.startswith("(import "):
-            out_parts.append(f"  {target_imp}\n\n")
-        elif ":" in target_imp:
-            m, a = (x.strip() for x in target_imp.split(":", 1))
-            out_parts.append(f'  (import "{m}" (as "{a}"))\n\n')
-        else:
-            out_parts.append(f'  (import "{target_imp}" (as "{target_imp}"))\n\n')
+    if rendered_import:
+        out_parts.append(rendered_import)
 
     out_parts.extend(
         [
@@ -725,6 +999,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--tla2tools", default=str(DEFAULT_TLA2TOOLS), help="Path to tla2tools.jar")
     p.add_argument("--workers", type=int, default=2, help="TLC worker threads")
+    p.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        help="TLC execution timeout in seconds (default: 300)",
+    )
     p.add_argument("--out-json", default=None, help="Output JSON report file path")
     p.add_argument("--report", help="Input TLC check report JSON (mode=emit-telos-replay)")
     p.add_argument("--binding", help="Input Telos replay binding JSON (mode=emit-telos-replay)")
@@ -735,6 +1015,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
     if args.mode == "check":
         if not args.spec or not args.cfg:
             parser.error("--mode check requires --spec and --cfg")

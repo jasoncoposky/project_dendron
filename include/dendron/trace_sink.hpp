@@ -13,8 +13,10 @@ namespace dendron::trace {
 class TraceSink {
 public:
     static TraceSink& instance() noexcept {
-        static TraceSink sink;
-        return sink;
+        // Intentional leaky Meyers singleton: static teardown order can never destroy
+        // `mu_` or `path_` while another destructor or thread is emitting trace events.
+        static TraceSink* sink = new TraceSink();
+        return *sink;
     }
 
     // Zero-overhead fast path: single atomic load when disabled (0 allocations, 0 locks).
@@ -31,7 +33,12 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         close_locked();
         step_.store(0, std::memory_order_relaxed);
+        write_errors_.store(0, std::memory_order_release);
         configure_from_env_locked();
+    }
+
+    uint64_t write_errors() const noexcept {
+        return write_errors_.load(std::memory_order_acquire);
     }
 
     void flush() noexcept {
@@ -40,7 +47,11 @@ public:
         }
         std::lock_guard<std::mutex> lk(mu_);
         if (file_ != nullptr) {
-            std::fflush(file_);
+            if (std::fflush(file_) != 0) {
+                write_errors_.fetch_add(1, std::memory_order_release);
+                close_locked();
+                state_.store(kDisabled, std::memory_order_release);
+            }
         }
     }
 
@@ -94,11 +105,7 @@ private:
     static constexpr uint8_t kEnabled = 2;
 
     TraceSink() noexcept = default;
-
-    ~TraceSink() noexcept {
-        std::lock_guard<std::mutex> lk(mu_);
-        close_locked();
-    }
+    ~TraceSink() noexcept = default;
 
     TraceSink(const TraceSink&) = delete;
     TraceSink& operator=(const TraceSink&) = delete;
@@ -143,6 +150,8 @@ private:
         if (file_ == nullptr) {
             file_ = std::fopen(path_.c_str(), "ab");
             if (file_ == nullptr) {
+                write_errors_.fetch_add(1, std::memory_order_release);
+                state_.store(kDisabled, std::memory_order_release);
                 return;
             }
         }
@@ -162,16 +171,28 @@ private:
         if (state_json.empty()) {
             line += "{}";
         } else {
-            line.append(state_json.data(), state_json.size());
+            for (char ch : state_json) {
+                if (ch == '\n' || ch == '\r') {
+                    line.push_back(' ');
+                } else {
+                    line.push_back(ch);
+                }
+            }
         }
         line += "}\n";
 
-        (void)std::fwrite(line.data(), 1, line.size(), file_);
-        (void)std::fflush(file_);
+        const size_t written = std::fwrite(line.data(), 1, line.size(), file_);
+        const int flush_rc = (written == line.size()) ? std::fflush(file_) : EOF;
+        if (written != line.size() || flush_rc != 0) {
+            write_errors_.fetch_add(1, std::memory_order_release);
+            close_locked();
+            state_.store(kDisabled, std::memory_order_release);
+        }
     }
 
     std::atomic<uint8_t> state_{kUninitialized};
     std::atomic<uint64_t> step_{0};
+    std::atomic<uint64_t> write_errors_{0};
     std::mutex mu_;
     std::string path_;
     std::FILE* file_ = nullptr;
@@ -183,6 +204,10 @@ inline bool enabled() noexcept {
 
 inline void reload_from_env() noexcept {
     TraceSink::instance().reload_from_env();
+}
+
+inline uint64_t write_errors() noexcept {
+    return TraceSink::instance().write_errors();
 }
 
 inline void emit(std::string_view protocol,
