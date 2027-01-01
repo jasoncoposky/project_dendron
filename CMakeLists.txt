@@ -146,6 +146,19 @@ target_compile_options(dendron_dialects PRIVATE
     -Wextra
 )
 
+add_library(dendron_modelcheck STATIC
+    src/modelcheck/modelcheck_tla.cpp
+)
+
+target_link_libraries(dendron_modelcheck PUBLIC dendron_dialects)
+
+target_compile_options(dendron_modelcheck PRIVATE
+    -fno-rtti
+    -fno-exceptions
+    -Wall
+    -Wextra
+)
+
 option(DENDRON_BUILD_NATIVE "Build dendron_native (Telos/LLVM .so AST lowering + dlopen runtime)" ${UNIX})
 if(DENDRON_BUILD_NATIVE)
     find_package(Threads REQUIRED)
@@ -347,6 +360,30 @@ if(DENDRON_BUILD_TESTS)
     dendron_add_dialect_test(test_engine tests/test_engine.cpp)
     dendron_add_dialect_test(test_zero_alloc tests/test_zero_alloc.cpp)
     dendron_add_dialect_test(test_bytecode tests/test_bytecode.cpp)
+
+    add_executable(test_modelcheck_tla tests/test_modelcheck_tla.cpp)
+    target_link_libraries(test_modelcheck_tla PRIVATE dendron_modelcheck)
+    target_include_directories(test_modelcheck_tla PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    set(_dendron_modelcheck_telos_bin "")
+    if(DEFINED TELOS_BIN AND EXISTS "${TELOS_BIN}")
+        set(_dendron_modelcheck_telos_bin "${TELOS_BIN}")
+    elseif(DEFINED TELOS_ROOT AND NOT "${TELOS_ROOT}" STREQUAL "" AND EXISTS "${TELOS_ROOT}/build/telos")
+        set(_dendron_modelcheck_telos_bin "${TELOS_ROOT}/build/telos")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../project_telos/build/telos")
+        set(_dendron_modelcheck_telos_bin "${CMAKE_CURRENT_SOURCE_DIR}/../project_telos/build/telos")
+    endif()
+    target_compile_definitions(test_modelcheck_tla PRIVATE
+        DENDRON_SPECULAR_RUNNER="${CMAKE_CURRENT_SOURCE_DIR}/tools/specular/specular_run.py"
+        DENDRON_TLA2TOOLS_JAR="${CMAKE_CURRENT_SOURCE_DIR}/tools/specular/cache/tla2tools.jar"
+        DENDRON_TELOS_BIN="${_dendron_modelcheck_telos_bin}"
+    )
+    target_compile_options(test_modelcheck_tla PRIVATE
+        -fno-rtti
+        -fno-exceptions
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_modelcheck_tla COMMAND test_modelcheck_tla)
 
     if(TARGET dendron_native)
         add_executable(test_native_lowering tests/test_native_lowering.cpp)
