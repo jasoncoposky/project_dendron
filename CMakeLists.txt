@@ -190,6 +190,36 @@ if(NOT TARGET lite3-cpp)
     add_subdirectory(${LITE3CPP_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lite3-cpp EXCLUDE_FROM_ALL)
 endif()
 
+find_package(OpenSSL REQUIRED)
+
+add_library(dendron_proofcert STATIC
+    src/proofcert/proofcert.cpp
+    src/proofcert/capability.cpp
+)
+
+target_include_directories(dendron_proofcert PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(dendron_proofcert
+    PUBLIC
+        morphe
+    PRIVATE
+        OpenSSL::Crypto
+        ${CMAKE_DL_LIBS}
+)
+
+if(TARGET dendron_telos)
+    target_link_libraries(dendron_proofcert PUBLIC dendron_telos)
+    target_compile_definitions(dendron_proofcert PUBLIC DENDRON_USE_TELOS=1)
+endif()
+
+target_compile_options(dendron_proofcert PRIVATE
+    -fno-rtti
+    -Wall
+    -Wextra
+)
+
 add_library(dendron_codec_lite3 STATIC
     src/codec_lite3/codec_lite3.cpp
 )
@@ -435,6 +465,37 @@ if(DENDRON_BUILD_TESTS)
         -Wextra
     )
     add_test(NAME test_codec_lite3 COMMAND test_codec_lite3)
+
+    add_library(dendron_test_dummy_plugin SHARED
+        tests/dummy_proofcert_plugin.cpp
+    )
+    target_compile_options(dendron_test_dummy_plugin PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+
+    add_executable(test_proofcert_and_cap tests/test_proofcert_and_cap.cpp)
+    add_dependencies(test_proofcert_and_cap dendron_test_dummy_plugin)
+    target_link_libraries(test_proofcert_and_cap PRIVATE dendron_proofcert ${CMAKE_DL_LIBS})
+    target_include_directories(test_proofcert_and_cap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    if(TARGET dendron_telos)
+        target_compile_definitions(test_proofcert_and_cap PRIVATE
+            DENDRON_DUMMY_PLUGIN_SO="$<TARGET_FILE:dendron_test_dummy_plugin>"
+            DENDRON_TELOS_ARCHIVE="$<TARGET_FILE:dendron_telos>"
+        )
+    else()
+        target_compile_definitions(test_proofcert_and_cap PRIVATE
+            DENDRON_DUMMY_PLUGIN_SO="$<TARGET_FILE:dendron_test_dummy_plugin>"
+            DENDRON_TELOS_ARCHIVE="$<TARGET_FILE:dendron_proofcert>"
+        )
+    endif()
+    target_compile_options(test_proofcert_and_cap PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+    add_test(NAME test_proofcert_and_cap COMMAND test_proofcert_and_cap)
 
     add_executable(test_lens_lite3 tests/test_lens_lite3.cpp)
     target_link_libraries(test_lens_lite3 PRIVATE dendron_lens_lite3)

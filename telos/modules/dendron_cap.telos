@@ -1,0 +1,158 @@
+(module "dendron_cap"
+  (ir_version 10)
+  (tier proven_kernel)
+
+  ;; Frozen dendron.cap@1 capability admission kernel.
+  ;; cap_kind:
+  ;;   0 = UserOp
+  ;;   1 = SystemOp (mathematically barred from authorizing user responses)
+  ;; Returns 1 iff MAC, scope, kind, op-bit, expiry, epoch, and SystemOp isolation
+  ;; invariants all hold; returns 0 fail-closed otherwise.
+  (fn "fn:dendron_cap_admit"
+    (name "dendron_cap_admit")
+    (export_c true)
+    (vis public)
+    (params
+      (cap_kind i32)
+      (allowed_op_mask u64)
+      (requested_op_bit u64)
+      (now_us i64)
+      (expires_at_us i64)
+      (cap_epoch i64)
+      (min_epoch i64)
+      (mac_ok i32)
+      (scope_ok i32)
+      (is_user_response i32))
+    (ret i32)
+    (effects)
+    (ensures
+      (and
+        (or (eq (var result) (i32 0)) (eq (var result) (i32 1)))
+        (eq
+          (eq (var result) (i32 1))
+          (and
+            (and (eq (var mac_ok) (i32 1))
+                 (eq (var scope_ok) (i32 1)))
+            (and
+              (and (or (eq (var cap_kind) (i32 0)) (eq (var cap_kind) (i32 1)))
+                   (and (or (eq (var is_user_response) (i32 0)) (eq (var is_user_response) (i32 1)))
+                        (or (neq (var cap_kind) (i32 1)) (eq (var is_user_response) (i32 0)))))
+              (and
+                (and (neq (var requested_op_bit) (u64 0))
+                     (and (eq (& (var requested_op_bit) (sub (var requested_op_bit) (u64 1))) (u64 0))
+                          (eq (& (var allowed_op_mask) (var requested_op_bit)) (var requested_op_bit))))
+                (and
+                  (and (gte (var now_us) (i64 0))
+                       (gt (var expires_at_us) (var now_us)))
+                  (and (gte (var cap_epoch) (i64 0))
+                       (and (gte (var min_epoch) (i64 0))
+                            (gte (var cap_epoch) (var min_epoch)))))))))))
+    (body
+      (if (neq (var mac_ok) (i32 1)) (then (ret (i32 0))))
+      (if (neq (var scope_ok) (i32 1)) (then (ret (i32 0))))
+      (if (and (neq (var cap_kind) (i32 0)) (neq (var cap_kind) (i32 1)))
+        (then (ret (i32 0))))
+      (if (and (neq (var is_user_response) (i32 0)) (neq (var is_user_response) (i32 1)))
+        (then (ret (i32 0))))
+      (if (and (eq (var cap_kind) (i32 1)) (neq (var is_user_response) (i32 0)))
+        (then (ret (i32 0))))
+      (if (eq (var requested_op_bit) (u64 0))
+        (then (ret (i32 0))))
+      (let prev u64 (sub (var requested_op_bit) (u64 1)))
+      (if (neq (& (var requested_op_bit) (var prev)) (u64 0))
+        (then (ret (i32 0))))
+      (if (neq (& (var allowed_op_mask) (var requested_op_bit)) (var requested_op_bit))
+        (then (ret (i32 0))))
+      (if (lt (var now_us) (i64 0))
+        (then (ret (i32 0))))
+      (if (lte (var expires_at_us) (var now_us))
+        (then (ret (i32 0))))
+      (if (or (lt (var cap_epoch) (i64 0)) (lt (var min_epoch) (i64 0)))
+        (then (ret (i32 0))))
+      (if (lt (var cap_epoch) (var min_epoch))
+        (then (ret (i32 0))))
+      (ret (i32 1))))
+
+  ;; Valid UserOp for user response
+  (test "test:cap_valid_user_response"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 2) (i64 1000) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 1) (i32 1))
+    (expect (i32 1)))
+
+  ;; Valid SystemOp for internal background work (is_user_response == 0)
+  (test "test:cap_valid_system_internal"
+    (target "fn:dendron_cap_admit")
+    (args (i32 1) (u64 8) (u64 8) (i64 1000) (i64 2000) (i64 6) (i64 5) (i32 1) (i32 1) (i32 0))
+    (expect (i32 1)))
+
+  ;; SystemOp MUST NEVER authorize user response
+  (test "test:cap_reject_system_user_response"
+    (target "fn:dendron_cap_admit")
+    (args (i32 1) (u64 15) (u64 1) (i64 1000) (i64 2000) (i64 6) (i64 5) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject bad MAC
+  (test "test:cap_reject_bad_mac"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 1) (i64 1000) (i64 2000) (i64 5) (i64 5) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject bad scope
+  (test "test:cap_reject_bad_scope"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 1) (i64 1000) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 0) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject unknown cap_kind
+  (test "test:cap_reject_unknown_kind"
+    (target "fn:dendron_cap_admit")
+    (args (i32 2) (u64 7) (u64 1) (i64 1000) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 1) (i32 0))
+    (expect (i32 0)))
+
+  ;; Reject unknown is_user_response
+  (test "test:cap_reject_unknown_user_resp"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 1) (i64 1000) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 1) (i32 2))
+    (expect (i32 0)))
+
+  ;; Reject zero requested_op_bit
+  (test "test:cap_reject_zero_op"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 0) (i64 1000) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject multi-bit requested_op_bit
+  (test "test:cap_reject_multibit_op"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 3) (i64 1000) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject disallowed op bit
+  (test "test:cap_reject_disallowed_op"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 5) (u64 2) (i64 1000) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject expired at boundary (now == expires_at)
+  (test "test:cap_reject_expired_boundary"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 1) (i64 2000) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject negative now_us
+  (test "test:cap_reject_neg_now"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 1) (i64 -1) (i64 2000) (i64 5) (i64 5) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject superseded epoch
+  (test "test:cap_reject_stale_epoch"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 1) (i64 1000) (i64 2000) (i64 4) (i64 5) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject negative epoch
+  (test "test:cap_reject_neg_epoch"
+    (target "fn:dendron_cap_admit")
+    (args (i32 0) (u64 7) (u64 1) (i64 1000) (i64 2000) (i64 -1) (i64 -1) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0))))

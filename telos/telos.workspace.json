@@ -62,6 +62,14 @@
     {
       "name": "dendron_codec_wire",
       "path": "modules/dendron_codec_wire.telos"
+    },
+    {
+      "name": "dendron_proofcert",
+      "path": "modules/dendron_proofcert.telos"
+    },
+    {
+      "name": "dendron_cap",
+      "path": "modules/dendron_cap.telos"
     }
   ],
   "schema_version": 1,

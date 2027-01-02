@@ -1,0 +1,224 @@
+(module "dendron_proofcert"
+  (ir_version 10)
+  (tier proven_kernel)
+
+  ;; Frozen dendron.proofcert@1 admission kernel.
+  ;; Proof tiers:
+  ;;   1 = verified_safe
+  ;;   2 = proven_policy
+  ;;   3 = proven_kernel
+  ;; Returns 1 iff all mandatory cryptographic, tier, VC, strength, TCB,
+  ;; solver-diversity, and Specular conditions hold; returns 0 fail-closed otherwise.
+  (fn "fn:dendron_proofcert_admit"
+    (name "dendron_proofcert_admit")
+    (export_c true)
+    (vis public)
+    (params
+      (cert_tier i32)
+      (min_tier i32)
+      (vcs_passed i64)
+      (vcs_failed i64)
+      (strong_cnt i64)
+      (partial_cnt i64)
+      (unconstrained_cnt i64)
+      (vacuous_cnt i64)
+      (uncontracted_tcb i64)
+      (solver_count i32)
+      (requires_specular i32)
+      (specular_ok i32)
+      (sig_ok i32)
+      (hash_ok i32))
+    (ret i32)
+    (effects)
+    (ensures
+      (and
+        (or (eq (var result) (i32 0)) (eq (var result) (i32 1)))
+        (eq
+          (eq (var result) (i32 1))
+          (and
+            (and (eq (var sig_ok) (i32 1))
+                 (eq (var hash_ok) (i32 1)))
+            (and
+              (and (and (gte (var cert_tier) (i32 1)) (lte (var cert_tier) (i32 3)))
+                   (and (and (gte (var min_tier) (i32 1)) (lte (var min_tier) (i32 3)))
+                        (gte (var cert_tier) (var min_tier))))
+              (and
+                (and (and (gt (var vcs_passed) (i64 0)) (eq (var vcs_failed) (i64 0)))
+                     (eq (var uncontracted_tcb) (i64 0)))
+                (and
+                  (and (and (gte (var strong_cnt) (i64 0)) (gte (var partial_cnt) (i64 0)))
+                       (and (gte (var unconstrained_cnt) (i64 0)) (gte (var vacuous_cnt) (i64 0))))
+                  (and
+                    (or
+                      (and (eq (var cert_tier) (i32 1))
+                           (gte (var solver_count) (i32 1)))
+                      (and (gte (var cert_tier) (i32 2))
+                           (and (gte (var solver_count) (i32 2))
+                                (and (gt (var strong_cnt) (i64 0))
+                                     (and (eq (var partial_cnt) (i64 0))
+                                          (and (eq (var unconstrained_cnt) (i64 0))
+                                               (eq (var vacuous_cnt) (i64 0))))))))
+                    (or (eq (var requires_specular) (i32 0))
+                        (and (eq (var requires_specular) (i32 1))
+                             (eq (var specular_ok) (i32 1))))))))))))
+    (body
+      (if (neq (var sig_ok) (i32 1)) (then (ret (i32 0))))
+      (if (neq (var hash_ok) (i32 1)) (then (ret (i32 0))))
+      (if (or (lt (var cert_tier) (i32 1)) (gt (var cert_tier) (i32 3)))
+        (then (ret (i32 0))))
+      (if (or (lt (var min_tier) (i32 1)) (gt (var min_tier) (i32 3)))
+        (then (ret (i32 0))))
+      (if (lt (var cert_tier) (var min_tier))
+        (then (ret (i32 0))))
+      (if (or (lte (var vcs_passed) (i64 0)) (neq (var vcs_failed) (i64 0)))
+        (then (ret (i32 0))))
+      (if (neq (var uncontracted_tcb) (i64 0))
+        (then (ret (i32 0))))
+      (if (or (lt (var strong_cnt) (i64 0)) (lt (var partial_cnt) (i64 0)))
+        (then (ret (i32 0))))
+      (if (or (lt (var unconstrained_cnt) (i64 0)) (lt (var vacuous_cnt) (i64 0)))
+        (then (ret (i32 0))))
+      (if (eq (var cert_tier) (i32 1))
+        (then
+          (if (lt (var solver_count) (i32 1))
+            (then (ret (i32 0)))))
+        (else
+          (if (lt (var solver_count) (i32 2))
+            (then (ret (i32 0))))
+          (if (lte (var strong_cnt) (i64 0))
+            (then (ret (i32 0))))
+          (if (or (neq (var partial_cnt) (i64 0))
+                  (or (neq (var unconstrained_cnt) (i64 0))
+                      (neq (var vacuous_cnt) (i64 0))))
+            (then (ret (i32 0))))))
+      (if (eq (var requires_specular) (i32 0))
+        (then (ret (i32 1))))
+      (if (and (eq (var requires_specular) (i32 1)) (eq (var specular_ok) (i32 1)))
+        (then (ret (i32 1))))
+      (ret (i32 0))))
+
+  ;; Valid proven_kernel with specular required and ok
+  (test "test:pc_valid_kernel_specular"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 168) (i64 0) (i64 8) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 1) (i32 1) (i32 1) (i32 1))
+    (expect (i32 1)))
+
+  ;; Valid proven_policy without specular
+  (test "test:pc_valid_policy_no_specular"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 2) (i32 2) (i64 42) (i64 0) (i64 3) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 1)))
+
+  ;; Valid verified_safe with single solver and partial contracts allowed at tier 1
+  (test "test:pc_valid_verified_safe"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 1) (i32 1) (i64 10) (i64 0) (i64 0) (i64 2) (i64 1) (i64 0) (i64 0) (i32 1) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 1)))
+
+  ;; Higher tier satisfies lower min_tier
+  (test "test:pc_kernel_satisfies_policy"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 2) (i64 20) (i64 0) (i64 2) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 1)))
+
+  ;; Reject bad signature
+  (test "test:pc_reject_bad_sig"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 0) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject bad hash
+  (test "test:pc_reject_bad_hash"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 0))
+    (expect (i32 0)))
+
+  ;; Reject downgraded tier
+  (test "test:pc_reject_downgraded_tier"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 1) (i32 3) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject out-of-range tier
+  (test "test:pc_reject_invalid_tier_high"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 4) (i32 1) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject out-of-range min_tier
+  (test "test:pc_reject_invalid_min_tier"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 0) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject zero vcs_passed
+  (test "test:pc_reject_zero_vcs"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 0) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject vcs_failed > 0
+  (test "test:pc_reject_vcs_failed"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 1) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject uncontracted TCB
+  (test "test:pc_reject_uncontracted_tcb"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 1) (i32 1) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 1) (i32 1) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject single solver on proven_kernel
+  (test "test:pc_reject_single_solver_kernel"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 1) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject zero solvers on verified_safe
+  (test "test:pc_reject_zero_solvers_safe"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 1) (i32 1) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 0) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject partial > 0 on proven_policy
+  (test "test:pc_reject_partial_policy"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 2) (i32 2) (i64 10) (i64 0) (i64 1) (i64 1) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject unconstrained > 0 on proven_kernel
+  (test "test:pc_reject_unconstrained_kernel"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 0) (i64 1) (i64 0) (i64 1) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject vacuous > 0 on proven_kernel
+  (test "test:pc_reject_vacuous_kernel"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 1) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject strong_cnt == 0 on proven_kernel
+  (test "test:pc_reject_zero_strong_kernel"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 0) (i64 0) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject negative strength count
+  (test "test:pc_reject_neg_strength"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 1) (i32 1) (i64 10) (i64 0) (i64 1) (i64 -1) (i64 0) (i64 0) (i64 0) (i32 1) (i32 0) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject missing specular verdict when required
+  (test "test:pc_reject_missing_specular"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 1) (i32 0) (i32 1) (i32 1))
+    (expect (i32 0)))
+
+  ;; Reject unknown requires_specular value (fail-closed)
+  (test "test:pc_reject_unknown_requires_specular"
+    (target "fn:dendron_proofcert_admit")
+    (args (i32 3) (i32 3) (i64 10) (i64 0) (i64 1) (i64 0) (i64 0) (i64 0) (i64 0) (i32 2) (i32 2) (i32 1) (i32 1) (i32 1))
+    (expect (i32 0))))
