@@ -394,6 +394,18 @@ if(DENDRON_BUILD_TESTS)
     )
     add_test(NAME test_modelcheck_tla COMMAND test_modelcheck_tla)
 
+    find_program(_dendron_python3 NAMES python3)
+    if(_dendron_python3)
+        add_test(NAME test_verify_stack_cli
+            COMMAND "${_dendron_python3}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_verify_stack_cli.py"
+                    "${_dendron_modelcheck_telos_bin}")
+    else()
+        add_test(NAME test_verify_stack_cli
+            COMMAND sh -c "echo 'SKIP: python3 not found'; exit 77")
+        set_tests_properties(test_verify_stack_cli PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     if(TARGET dendron_native)
         add_executable(test_native_lowering tests/test_native_lowering.cpp)
         target_link_libraries(test_native_lowering PRIVATE dendron_native)
