@@ -353,6 +353,14 @@ Reference downstream integrations in the ecosystem:
 
 ---
 
+## Assurance Scope
+
+[docs/ASSURANCE.md](docs/ASSURANCE.md) is the single source of truth for verification claims across the whole stack: what is proven, what is trusted, and the known gaps.
+
+- **Proven:** policy ASTs over all inputs (`dendron_smt_z3`); memory/bounds safety of the Telos core (1,358 VCs, 0 failed).
+- **Trusted, not proven:** ~35.7k LOC of hand-written C++ in `src/` + `include/` (AST engine, passes, lowering, `BytecodeVM` host), plus Z3, LLVM and TLC.
+- **Not claimed:** that Dendron's C++ is formally verified, or that a proven policy correctly encodes the regulation it targets.
+
 ## Security & Fail-Closed Contract
 
 | Boundary | Default Enforcement |
@@ -387,7 +395,9 @@ Reference downstream integrations in the ecosystem:
 | 3 | `dendron_active_shape` | `ActiveType` field-type & mixin-cycle shape checker | 9 / 9 | 1 | 2 | 4 |
 | 4 | `dendron_synth_policy` | Synthesis profile tier & `auto_approve_verified` policy gate | 15 / 15 | 1 | 3 | 4 |
 | 4 | `dendron_codec_wire` | Hex schema fingerprint parser & RFC-6901 JSON Pointer encoder | 13 / 13 | 1 | 4 | 3 |
-| **Total** | **14 Modules** | **100% Z3-Verified (`0` dead branches, `0` diagnostics)** | **1,358 / 1,358** | **42** | **441** | **36 / 36** |
+| **Total** | **14 Modules** | **All VCs pass (`0` dead branches, `0` diagnostics)** | **1,358 / 1,358** | **42** | **441** | **36 / 36** |
+
+> **Scope:** these VCs prove memory/bounds safety and termination for all 48 functions. Only 1 function carries a `strong` functional contract (3 `partial`, 44 safety-only). See [docs/ASSURANCE.md](docs/ASSURANCE.md).
 
 #### Release Parity Benchmarks (Telos + Morphe vs. Pure C++ `-O3`)
 
