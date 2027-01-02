@@ -76,3 +76,6 @@ compile_commands.json
 .idea/
 .superpowers/
 tools/specular/cache/
+
+__pycache__/
+*.pyc
