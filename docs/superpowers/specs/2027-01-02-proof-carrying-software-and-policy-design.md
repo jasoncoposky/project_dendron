@@ -123,6 +123,7 @@ Define frozen dialect **`dendron.proofcert@1`** encoded as deterministic Morphe 
   3. Recompute `BLAKE3(artifact_bytes)` and require exact constant-time equality with `artifact_blake3`.
   4. Enforce tier policy: `cert.tier >= min_tier`, `vcs_failed == 0`, `vcs_passed > 0`, `tcb_externs.uncontracted == 0`; for `proven_policy` / `proven_kernel`, require `solvers` contains `>= 2` distinct solvers (`z3` + `cvc5`) and `strength.partial == 0 && strength.unconstrained == 0 && strength.vacuous == 0`.
   5. Only after steps 1–4 pass does the loader invoke `dlopen` or swap the active policy pointer.
+- **Static Libraries (`libmorphe_telos.a`, `libconveyor`, etc.):** CMake `TelosMacros` verifies each static library's `.proofcert` signature and archive `BLAKE3` hash at **link time** before linking downstream targets, and embeds the verified `ProofCert` manifest into the final binary so `lithos_gatekeeper` attests its entire linked library tree at startup.
 
 ---
 
@@ -158,7 +159,7 @@ Split `lithos_server` into two cleanly separated binaries communicating over a m
 - **`lithos_frontend` (Untrusted Protocol Process):**
   - Serves HTTP, S3, FUSE, iRODS port-1247, and Web UI (`http_ui.cpp`).
   - Runs with **zero** direct vault, KMS, or MorpheKV write credentials.
-  - Forwards normalized Morphe-binary requests to `lithos_gatekeeper` and relays only allowed, already-redacted responses.
+  - Forwards normalized Morphe-binary control requests to `lithos_gatekeeper` over a local Unix domain socket / mTLS channel, and streams bulk S3/FUSE/iRODS object payloads through **`libconveyor`** (our 100% pure-Telos zero-copy async buffer) so isolation preserves full streaming throughput without extra payload copies.
 - **iRODS Plugin Boundary:** `irods_rule_engine_plugin_dendron` enforces `ProofCertLoader` + Telos extraction/decision inside `irodsAgent`; when paired with `irods_database_plugin_morphekvg`, out-of-process data isolation is enforced at the `morphekvg_server` / `lithos_gatekeeper` capability boundary.
 
 ---
