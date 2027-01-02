@@ -24,7 +24,7 @@ Today, we prove `T₁` (decision correctness over all inputs) on the policy AST.
 | **P4 — Memory Isolation** | Unverified protocol parsers cannot overwrite proven decisions or steal vault/KMS keys | **Process split (`lithos_frontend` ↔ `lithos_gatekeeper`)** using Morphe binary Unix-socket/mTLS IPC; duplicated `#ifndef USE_TELOS` C++ fallbacks moved to `legacy-cpp` branches |
 | **P5 — Toolchain & Proof Soundness** | A single solver or VCGen encoding bug cannot produce a false proof | **Independent dual-solver SMT-LIB2 cross-check (`Z3` + `cvc5`)**, mutant-kill contract auditing, and Ed25519-signed **`dendron.proofcert@1`** verified at `<1ms` runtime load time |
 
-**Explicitly Outside the Proof (Documented in `ASSURANCE.md`):** CPU/OS kernel correctness, Ed25519/BLAKE3 cryptographic assumptions, human mapping of legal statutes (e.g., HIPAA §164.312) to formal policy predicates (mitigated by an auditable traceability table), and upstream `irodsAgent`'s shared C++ process model (mitigated by out-of-process capability-gated `morphekvg_server` / `lithos_gatekeeper`).
+**Explicitly Outside the Proof (Documented in `ASSURANCE.md`):** CPU/OS kernel correctness, Ed25519/SHA-256 cryptographic assumptions, human mapping of legal statutes (e.g., HIPAA §164.312) to formal policy predicates (mitigated by an auditable traceability table), and upstream `irodsAgent`'s shared C++ process model (mitigated by out-of-process capability-gated `morphekvg_server` / `lithos_gatekeeper`).
 
 ---
 
@@ -39,7 +39,7 @@ flowchart TB
         VCG --> CVC5["cvc5 SMT (Independent)"]
         TIER --> MUT["Mutant-Kill Audit (telos ws explain)"]
         TIER --> SPEC["Specular Dual-Loop<br/>(Loop B TLC + Loop A Trace + Telos Replay)"]
-        Z3 & CVC5 & MUT & SPEC --> CERT["dendron.proofcert@1<br/>(BLAKE3 + Ed25519 Signed)"]
+        Z3 & CVC5 & MUT & SPEC --> CERT["dendron.proofcert@1<br/>(SHA-256 + Ed25519 Signed)"]
     end
 
     subgraph RUNTIME["2. Runtime Enforcement & Isolation (Lithos Flagship)"]
@@ -93,9 +93,9 @@ Define frozen dialect **`dendron.proofcert@1`** encoded as deterministic Morphe 
   "schema": "dendron.proofcert@1",
   "tier": "proven_kernel",
   "module_or_bundle": "lithos_federation",
-  "artifact_blake3": "<64-hex>",
-  "ast_blake3": "<64-hex>",
-  "smt2_bundle_blake3": "<64-hex>",
+  "artifact_sha256": "<64-hex>",
+  "ast_sha256": "<64-hex>",
+  "smt2_bundle_sha256": "<64-hex>",
   "solvers": ["z3-4.8.12", "cvc5-1.x"],
   "vcs_passed": 168,
   "vcs_failed": 0,
@@ -119,11 +119,11 @@ Define frozen dialect **`dendron.proofcert@1`** encoded as deterministic Morphe 
 - Exposes `verify_and_open_library(so_path, cert_path, trust_roots, min_tier)` and `verify_policy_bundle(bundle_bytes, cert_bytes, trust_roots, min_tier)`.
 - Verification sequence (`<1ms`, strictly fail-closed):
   1. Parse `dendron.proofcert@1` (bounds-checked Telos decoder).
-  2. Verify Ed25519 signature over canonical BLAKE3 digest of all fields except `signature_ed25519` against pinned trust roots.
-  3. Recompute `BLAKE3(artifact_bytes)` and require exact constant-time equality with `artifact_blake3`.
+  2. Verify Ed25519 signature over canonical SHA-256 digest of all fields except `signature_ed25519` against pinned trust roots.
+  3. Recompute `SHA-256(artifact_bytes)` and require exact constant-time equality with `artifact_sha256`.
   4. Enforce tier policy: `cert.tier >= min_tier`, `vcs_failed == 0`, `vcs_passed > 0`, `tcb_externs.uncontracted == 0`; for `proven_policy` / `proven_kernel`, require `solvers` contains `>= 2` distinct solvers (`z3` + `cvc5`) and `strength.partial == 0 && strength.unconstrained == 0 && strength.vacuous == 0`.
   5. Only after steps 1–4 pass does the loader invoke `dlopen` or swap the active policy pointer.
-- **Static Libraries (`libmorphe_telos.a`, `libconveyor`, etc.):** CMake `TelosMacros` verifies each static library's `.proofcert` signature and archive `BLAKE3` hash at **link time** before linking downstream targets, and embeds the verified `ProofCert` manifest into the final binary so `lithos_gatekeeper` attests its entire linked library tree at startup.
+- **Static Libraries (`libmorphe_telos.a`, `libconveyor`, etc.):** CMake `TelosMacros` verifies each static library's `.proofcert` signature and archive `SHA-256` hash at **link time** before linking downstream targets, and embeds the verified `ProofCert` manifest into the final binary so `lithos_gatekeeper` attests its entire linked library tree at startup.
 
 ---
 
@@ -200,7 +200,7 @@ Because this spans 8 repositories, implementation decomposes cleanly into **4 se
 
 1. **Sub-Project 1 — Proof-Carrying Engine (`project_telos` + `project_dendron`):**
    - Telos `(tier ...)` + contracted `(extern ...)` + `--emit-smt2` + `cvc5` dual-solver cross-check.
-   - `dendron.proofcert@1` + `dendron.cap@1` + `ProofCertLoader` (`<1ms` Ed25519 + BLAKE3 + tier gate) + `verify_stack.py` v2.
+   - `dendron.proofcert@1` + `dendron.cap@1` + `ProofCertLoader` (`<1ms` Ed25519 + SHA-256 + tier gate) + `verify_stack.py` v2.
 2. **Sub-Project 2 — `legacy-cpp` Hygiene, Critical `@proven_kernel` Promotions & Missing Model (`project_morphe`, `project_morphekv`, `project_morphekvg`, `project_dendron`):**
    - Cut `legacy-cpp` branches & strip duplicated `#ifndef USE_TELOS` fallbacks from `main`.
    - Contract all 13 `extern`s (`tcb_uncontracted = 0`), upgrade critical crypto/vm/wire/codec modules to `proven_kernel` (`100% strong`, dual-solver).

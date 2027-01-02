@@ -400,10 +400,18 @@ if(DENDRON_BUILD_TESTS)
             COMMAND "${_dendron_python3}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_verify_stack_cli.py"
                     "${_dendron_modelcheck_telos_bin}")
+        add_test(NAME test_dual_solver_cvc5
+            COMMAND "${_dendron_python3}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dual_solver_cvc5.py"
+                    "${_dendron_modelcheck_telos_bin}")
+        set_tests_properties(test_dual_solver_cvc5 PROPERTIES SKIP_RETURN_CODE 77)
     else()
         add_test(NAME test_verify_stack_cli
             COMMAND sh -c "echo 'SKIP: python3 not found'; exit 77")
         set_tests_properties(test_verify_stack_cli PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME test_dual_solver_cvc5
+            COMMAND sh -c "echo 'SKIP: python3 not found'; exit 77")
+        set_tests_properties(test_dual_solver_cvc5 PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     if(TARGET dendron_native)

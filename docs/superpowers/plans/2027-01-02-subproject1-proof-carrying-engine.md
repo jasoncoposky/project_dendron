@@ -4,7 +4,7 @@
 
 **Goal:** Build the intrinsic compile-time and runtime proof-carrying engine across `project_telos` and `project_dendron`—first-class module proof tiers, standalone SMT-LIB2 export with independent `cvc5` dual-solver cross-checking, frozen Ed25519-signed `dendron.proofcert@1` + `dendron.cap@1` Telos kernels & `<1ms` runtime `ProofCertLoader`, CMake link-time static-archive attestation, and `verify_stack.py` v2.
 
-**Architecture:** `project_telos` (self-hosted pure-Telos compiler) gains `(tier ...)` and `(protocol ...)` module metadata, `--emit-smt2 <dir>` VC export directly from `telos_sh_vc_smt.telos`, and intrinsic tier gating in `ws verify`/`ws build`. `project_dendron` gains SHA-256-pinned `fetch_cvc5.sh` + `dual_solver_check.py`, two `@proven_kernel` Telos modules (`dendron_proofcert.telos`, `dendron_cap.telos`), zero-solver C++20 `libdendron_proofcert` (`ProofCert` + `Capability` Morphe/JSON codec, OpenSSL Ed25519 signing/verification, BLAKE3/SHA-256 digesting, `ProofCertLoader` for `.so` / `.a` / policy bundles), `dendron-proofcert` CLI, CMake link-time attestation hooks in `TelosMacros.cmake`, and `verify_stack.py` v2.
+**Architecture:** `project_telos` (self-hosted pure-Telos compiler) gains `(tier ...)` and `(protocol ...)` module metadata, `--emit-smt2 <dir>` VC export directly from `telos_sh_vc_smt.telos`, and intrinsic tier gating in `ws verify`/`ws build`. `project_dendron` gains SHA-256-pinned `fetch_cvc5.sh` + `dual_solver_check.py`, two `@proven_kernel` Telos modules (`dendron_proofcert.telos`, `dendron_cap.telos`), zero-solver C++20 `libdendron_proofcert` (`ProofCert` + `Capability` Morphe/JSON codec, OpenSSL Ed25519 signing/verification, SHA-256 digesting matching pure-Telos `telos_sh_hash`/`dendron_crypto`, `ProofCertLoader` for `.so` / `.a` / policy bundles), `dendron-proofcert` CLI, CMake link-time attestation hooks in `TelosMacros.cmake`, and `verify_stack.py` v2.
 
 **Architecture Diagram:**
 
@@ -20,7 +20,7 @@ flowchart LR
 
     subgraph DENDRON["project_dendron (ProofCert &amp; Capability Engine)"]
         SMT2 --> CVC5["dual_solver_check.py<br/>(pinned cache/cvc5)"]
-        PK["dendron_proofcert.telos<br/>dendron_cap.telos"] --> LIB["libdendron_proofcert<br/>(Ed25519 + BLAKE3 + Loader)"]
+        PK["dendron_proofcert.telos<br/>dendron_cap.telos"] --> LIB["libdendron_proofcert<br/>(Ed25519 + SHA-256 + Loader)"]
         CVC5 --> CLI["dendron-proofcert CLI<br/>(keygen / issue / verify)"]
         GATE --> CLI
         LIB --> CLI
@@ -187,7 +187,7 @@ git commit -m "feat(tiers): add first-class (tier)/(protocol) module declaration
 **Interfaces:**
 - Consumes: Task 1 `(tier ...)` metadata on `IrModule`.
 - Produces:
-  - `telos ws verify --dir <ws> --emit-smt2 <out_dir>` (writes deterministic `<out_dir>/<mod>__<fn>__vc<idx>.smt2` with `(check-sat)\n` + `<out_dir>/manifest.json` containing `{ "schema_version": 1, "smt2_bundle_blake3": "...", "files": [...] }`, bypassing proof-cache skip for file emission so every VC is emitted cleanly).
+  - `telos ws verify --dir <ws> --emit-smt2 <out_dir>` (writes deterministic `<out_dir>/<mod>__<fn>__vc<idx>.smt2` with `(check-sat)\n` + `<out_dir>/manifest.json` containing `{ "schema_version": 1, "digest_alg": "sha256", "smt2_bundle_sha256": "...", "files": [...] }`, bypassing proof-cache skip for file emission so every VC is emitted cleanly).
   - `project_dendron/tools/specular/fetch_cvc5.sh` (downloads pinned-SHA-256 `cvc5` Linux `x86_64` static release to `tools/specular/cache/cvc5` with verify-before-`mv`).
   - `project_dendron/tools/specular/dual_solver_check.py --smt2-dir <dir> [--cvc5 <bin>] [--workers N] [--timeout-ms 5000] --json` returning `{ "ok": bool, "solver": "cvc5", "solver_version": "...", "checked": N, "unsat": N, "disagreements": [...] }`.
 
@@ -335,7 +335,7 @@ Tests covering:
 
 - [ ] **Step 3: Implement `libdendron_proofcert` (`proofcert.{hpp,cpp}`, `capability.{hpp,cpp}`) and wire into `project_dendron/CMakeLists.txt`**
 
-- Use `OpenSSL::Crypto` (`EVP_PKEY_ED25519` + `EVP_DigestSign`/`EVP_DigestVerify` + `HMAC`), `BLAKE3` (or `EVP_sha256` fallback if BLAKE3 header absent — link `llvm-c/blake3` or vendored 1-file C BLAKE3 so hashes match Lithos/Morphe bit-for-bit!), and `morphe::Buffer`.
+- Use `OpenSSL::Crypto` (`EVP_PKEY_ED25519` + `EVP_DigestSign`/`EVP_DigestVerify` + `HMAC` + `EVP_sha256`, matching pure-Telos `telos_sh_hash.telos` and `dendron_crypto.telos` with zero third-party hash dependencies), and `morphe::Buffer`.
 - Keep `dendron_proofcert` strictly free of Z3/cvc5/JVM dependencies (`ldd` / link-library verified!).
 
 - [ ] **Step 4: Build & run `test_proofcert_and_cap` + full `project_dendron` CTest**
