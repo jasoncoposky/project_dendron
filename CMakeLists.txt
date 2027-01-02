@@ -337,7 +337,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_dendron_is_top_level ON)
 endif()
 option(DENDRON_BUILD_TESTS "Build project_dendron tests, demos, and benchmarks" ${_dendron_is_top_level})
-option(DENDRON_BUILD_CLI "Build dendron-synth CLI/MCP tool" ${_dendron_is_top_level})
+option(DENDRON_BUILD_CLI "Build dendron-synth and dendron-proofcert CLI tools" ${_dendron_is_top_level})
 
 if(DENDRON_BUILD_CLI)
     add_executable(dendron-synth src/synth/cli_main.cpp)
@@ -347,6 +347,27 @@ if(DENDRON_BUILD_CLI)
         target_compile_definitions(dendron-synth PRIVATE DENDRON_SYNTH_HAS_Z3=1)
     endif()
     target_compile_options(dendron-synth PRIVATE
+        -fno-rtti
+        -Wall
+        -Wextra
+    )
+
+    add_executable(dendron-proofcert src/proofcert/cli_main.cpp)
+    target_link_libraries(dendron-proofcert PRIVATE dendron_proofcert OpenSSL::Crypto)
+    target_compile_definitions(dendron-proofcert PRIVATE
+        DENDRON_DEFAULT_DUAL_SOLVER_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/tools/specular/dual_solver_check.py"
+        DENDRON_DEFAULT_CVC5_BIN="${CMAKE_CURRENT_SOURCE_DIR}/tools/specular/cache/cvc5"
+    )
+    if(DEFINED TELOS_BIN AND EXISTS "${TELOS_BIN}")
+        target_compile_definitions(dendron-proofcert PRIVATE
+            DENDRON_DEFAULT_TELOS_BIN="${TELOS_BIN}"
+        )
+    elseif(DEFINED TELOS_ROOT AND NOT "${TELOS_ROOT}" STREQUAL "")
+        target_compile_definitions(dendron-proofcert PRIVATE
+            DENDRON_DEFAULT_TELOS_BIN="${TELOS_ROOT}/build/telos"
+        )
+    endif()
+    target_compile_options(dendron-proofcert PRIVATE
         -fno-rtti
         -Wall
         -Wextra
@@ -434,7 +455,26 @@ if(DENDRON_BUILD_TESTS)
             COMMAND "${_dendron_python3}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dual_solver_cvc5.py"
                     "${_dendron_modelcheck_telos_bin}")
-        set_tests_properties(test_dual_solver_cvc5 PROPERTIES SKIP_RETURN_CODE 77)
+        set_tests_properties(test_dual_solver_cvc5 PROPERTIES
+            SKIP_RETURN_CODE 77
+            RESOURCE_LOCK dendron_telos_ws)
+        if(TARGET dendron-proofcert)
+            set(_dendron_proofcert_archive "")
+            if(TARGET dendron_telos)
+                set(_dendron_proofcert_archive "$<TARGET_FILE:dendron_telos>")
+            endif()
+            add_test(NAME test_proofcert_cli
+                COMMAND "${_dendron_python3}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_proofcert_cli.py"
+                        "$<TARGET_FILE:dendron-proofcert>"
+                        "${_dendron_modelcheck_telos_bin}"
+                        "${_dendron_proofcert_archive}"
+                        "${CMAKE_CURRENT_BINARY_DIR}"
+                        "$<TARGET_FILE:morphe>")
+            set_tests_properties(test_proofcert_cli PROPERTIES
+                SKIP_RETURN_CODE 77
+                RESOURCE_LOCK dendron_telos_ws)
+        endif()
     else()
         add_test(NAME test_verify_stack_cli
             COMMAND sh -c "echo 'SKIP: python3 not found'; exit 77")
@@ -442,6 +482,11 @@ if(DENDRON_BUILD_TESTS)
         add_test(NAME test_dual_solver_cvc5
             COMMAND sh -c "echo 'SKIP: python3 not found'; exit 77")
         set_tests_properties(test_dual_solver_cvc5 PROPERTIES SKIP_RETURN_CODE 77)
+        if(TARGET dendron-proofcert)
+            add_test(NAME test_proofcert_cli
+                COMMAND sh -c "echo 'SKIP: python3 not found'; exit 77")
+            set_tests_properties(test_proofcert_cli PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
     endif()
 
     if(TARGET dendron_native)
